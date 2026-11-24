@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+    <title>Super Codex</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #111313;
+        --text: #e6e6e6;
+        --dim: #9a9a9a;
+        --faint: #6b6b6b;
+        --line: #2c2c2c;
+        --blue: #5aa2f5;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.6 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif;
+        -webkit-app-region: drag;
+        user-select: none;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .lights {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        display: flex;
+        gap: 8px;
+        -webkit-app-region: no-drag;
+      }
+      .lights button {
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        border: 0;
+        padding: 0;
+        cursor: pointer;
+        transition: filter 0.15s ease, transform 0.15s ease;
+      }
+      .lights button:hover {
+        filter: brightness(1.15);
+      }
+      .lights button:active {
+        transform: scale(0.9);
+      }
+      .lights .c {
+        background: #ff5f57;
+      }
+      .lights .m {
+        background: #febc2e;
+      }
+      .lights .z {
+        background: #28c840;
+      }
+      body.darwin .lights {
+        display: none;
+      }
+      main {
+        width: min(560px, 86vw);
+        text-align: center;
+        animation: rise 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+      }
+      @keyframes rise {
+        from {
+          opacity: 0;
+          transform: translateY(8px);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      .glyph {
+        width: 68px;
+        height: 68px;
+        border-radius: 17px;
+        background: #1f1f1f;
+        box-shadow: 0 0 0 1px #2e2e2e, 0 18px 40px rgba(0, 0, 0, 0.45);
+        margin: 0 auto 22px;
+        display: grid;
+        place-items: center;
+      }
+      body.busy .glyph {
+        animation: breathe 2.4s ease-in-out infinite;
+      }
+      @keyframes breathe {
+        0%,
+        100% {
+          transform: scale(1);
+          box-shadow: 0 0 0 1px #2e2e2e, 0 18px 40px rgba(0, 0, 0, 0.45);
+        }
+        50% {
+          transform: scale(1.035);
+          box-shadow: 0 0 0 1px #37506e, 0 18px 46px rgba(90, 162, 245, 0.14);
+        }
+      }
+      h1 {
+        font-size: 17px;
+        font-weight: 600;
+        margin: 0 0 6px;
+        letter-spacing: 0.2px;
+      }
+      #status {
+        color: var(--dim);
+        min-height: 21px;
+      }
+      .bar {
+        width: 150px;
+        height: 2px;
+        margin: 20px auto 0;
+        border-radius: 2px;
+        background: #262626;
+        overflow: hidden;
+        position: relative;
+      }
+      .bar::after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        width: 40%;
+        border-radius: 2px;
+        background: linear-gradient(90deg, transparent, var(--blue), transparent);
+        animation: slide 1.25s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+      }
+      @keyframes slide {
+        from {
+          transform: translateX(-110%);
+        }
+        to {
+          transform: translateX(270%);
+        }
+      }
+      body:not(.busy) .bar {
+        display: none;
+      }
+      #error {
+        display: none;
+        text-align: left;
+        margin-top: 18px;
+        -webkit-app-region: no-drag;
+        user-select: text;
+      }
+      body.failed #error {
+        display: block;
+        animation: rise 0.35s ease both;
+      }
+      #message {
+        color: #f0a8a8;
+        white-space: pre-wrap;
+        word-break: break-word;
+        margin-bottom: 10px;
+      }
+      pre {
+        margin: 0;
+        max-height: 34vh;
+        overflow: auto;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: #121212;
+        border: 1px solid var(--line);
+        color: #b9b9b9;
+        font: 12px/1.5 'Cascadia Code', Consolas, 'Microsoft YaHei UI', monospace;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      pre:empty {
+        display: none;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        justify-content: center;
+        margin-top: 14px;
+      }
+      .actions button {
+        font: inherit;
+        color: var(--text);
+        background: #262626;
+        border: 1px solid #353535;
+        border-radius: 8px;
+        padding: 5px 14px;
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+      }
+      .actions button:hover {
+        background: #2f2f2f;
+        border-color: #444;
+      }
+      .actions button:active {
+        transform: scale(0.97);
+      }
+      .actions button.primary {
+        background: #e6e6e6;
+        color: #111;
+        border-color: #e6e6e6;
+      }
+      .actions button.primary:hover {
+        background: #fff;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body class="busy">
+    <div class="lights" aria-hidden="true">
+      <button class="c" id="l-close" title="Close"></button>
+      <button class="m" id="l-min" title="Minimize"></button>
+      <button class="z" id="l-max" title="Zoom"></button>
+    </div>
+    <main>
+      <div class="glyph">
+        <svg width="40" height="40" viewBox="0 0 512 512" aria-hidden="true">
+          <g fill="none" stroke="#f2f2f2" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M176 196l-72 60 72 60" />
+            <path d="M336 196l72 60-72 60" />
+          </g>
+          <path d="M286 132l-60 248" stroke="#5aa2f5" stroke-width="40" stroke-linecap="round" fill="none" />
+        </svg>
+      </div>
+      <h1>Super Codex</h1>
+      <div id="status"></div>
+      <div class="bar"></div>
+      <div id="error">
+        <div id="message"></div>
+        <pre id="log"></pre>
+        <div class="actions">
+          <button class="primary" id="retry"></button>
+          <button id="openlog"></button>
+          <button id="quit"></button>
+        </div>
+      </div>
+    </main>
+    <script>
+      (function () {
+        var lang = (navigator.language || 'en').toLowerCase();
+        var L = lang.indexOf('zh') === 0 ? 'zh' : lang.indexOf('fr') === 0 ? 'fr' : 'en';
+        var T = {
+          zh: { starting: '正在启动服务…', connecting: '正在连接…', failed: '无法启动', stopped: '服务已停止', retry: '重试', log: '打开日志', quit: '退出' },
+          fr: { starting: 'Démarrage du serveur…', connecting: 'Connexion…', failed: 'Échec du démarrage', stopped: 'Le serveur s’est arrêté', retry: 'Réessayer', log: 'Ouvrir le journal', quit: 'Quitter' },
+          en: { starting: 'Starting the server…', connecting: 'Connecting…', failed: 'Could not start', stopped: 'The server stopped', retry: 'Retry', log: 'Open log', quit: 'Quit' },
+        }[L];
+        document.documentElement.lang = L === 'zh' ? 'zh-CN' : L;
+        var $ = function (id) {
+          return document.getElementById(id);
+        };
+        var d = window.scDesktop;
+        if (d && d.platform === 'darwin') document.body.classList.add('darwin');
+        $('status').textContent = T.starting;
+        $('retry').textContent = T.retry;
+        $('openlog').textContent = T.log;
+        $('quit').textContent = T.quit;
+        $('l-close').onclick = function () {
+          d && d.close();
+        };
+        $('l-min').onclick = function () {
+          d && d.minimize();
+        };
+        $('l-max').onclick = function () {
+          d && d.toggleMaximize();
+        };
+        var s = window.scShell;
+        $('retry').onclick = function () {
+          document.body.className = 'busy';
+          $('status').textContent = T.starting;
+          s && s.retry();
+        };
+        $('openlog').onclick = function () {
+          s && s.openLog();
+        };
+        $('quit').onclick = function () {
+          s && s.quit();
+        };
+        // Called by the shell: { state: 'starting' | 'connecting' | 'failed' | 'stopped', message?, log? }
+        s &&
+          s.onStatus(function (st) {
+            if (!st) return;
+            if (st.state === 'failed' || st.state === 'stopped') {
+              document.body.className = 'failed';
+              $('status').textContent = st.state === 'stopped' ? T.stopped : T.failed;
+              $('message').textContent = st.message || '';
+              $('log').textContent = st.log || '';
+              var pre = $('log');
+              pre.scrollTop = pre.scrollHeight;
+            } else {
+              document.body.className = 'busy';
+              $('status').textContent = st.state === 'connecting' ? T.connecting : T.starting;
+            }
+          });
+      })();
+    </script>
+  </body>
+</html>

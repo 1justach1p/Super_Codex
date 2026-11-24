@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#181818" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <title>Super Codex · import conversations (dev)</title>
+    <style>
+      .dev-bg { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-3); font-size: 13px; text-align: center; padding: 24px; }
+      .dev-bg b { color: var(--text-2); }
+      .dev-panel { position: fixed; z-index: 2000; left: 8px; top: 8px; width: 232px; max-height: calc(100dvh - 16px); overflow: auto; padding: 8px; border-radius: 10px; background: var(--bg-pop); box-shadow: var(--shadow-pop); font-size: 11.5px; color: var(--text-2); display: flex; flex-direction: column; gap: 6px; }
+      .dev-panel.min { width: auto; }
+      .dev-panel .grp { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+      .dev-panel .grp > span { width: 100%; color: var(--text-3); font-size: 10.5px; }
+      .dev-panel button { padding: 2px 7px; border-radius: 6px; border: 1px solid var(--border-strong); font-size: 11.5px; }
+      .dev-panel button.on { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+      .dev-panel .active { color: var(--text); word-break: break-word; }
+      @media (max-width: 760px) { .dev-panel { left: auto; right: 6px; top: auto; bottom: 6px; } }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/dev/importer.tsx"></script>
+  </body>
+</html>

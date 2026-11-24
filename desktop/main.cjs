@@ -1,0 +1,768 @@
+'use strict';
+
+// Super Codex desktop shell.
+//
+// A frameless Electron window around the web UI served by the local Node server. The shell
+// finds a running server or starts one (and then owns its lifetime), exposes a small bridge
+// to the page (`window.scDesktop`, see shared/desktop.ts) and keeps Chromium configured so
+// that MacType can render the text (see chromium-flags.cjs and docs/desktop.md).
+
+const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, screen, session, shell } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const { fileURLToPath, pathToFileURL } = require('node:url');
+const { ROOT, IS_WIN, dataHome, readJson, writeJson, readSettings, ensureServer } = require('./server-control.cjs');
+const flags = require('./chromium-flags.cjs');
+
+const HOME = dataHome();
+const STATE_FILE = path.join(HOME, 'desktop.json');
+const SPLASH = path.join(__dirname, 'splash.html');
+const ICON = path.join(__dirname, IS_WIN ? 'icon.ico' : 'icon.png');
+const VERSION = readJson(path.join(ROOT, 'package.json'), {}).version || '0.0.0';
+const APP_ID = 'com.supercodex.desktop';
+const BG = '#111313';
+const IS_MAC = process.platform === 'darwin';
+
+// Test hooks: a directory to write self-test results into, and an alternative URL to load.
+const SELFTEST_DIR = process.env.SUPER_CODEX_DESKTOP_SELFTEST || '';
+const URL_OVERRIDE = process.env.SUPER_CODEX_DESKTOP_URL || '';
+
+/** @type {{bounds?: {x?: number, y?: number, width: number, height: number}, maximized?: boolean, controls?: 'mac'|'native', mactype?: boolean, zoom?: number, allowNotifications?: boolean}} */
+let state = readJson(STATE_FILE, {});
+if (!state || typeof state !== 'object') state = {};
+
+// ───────────── identity and Chromium switches (must happen before `ready`) ─────────────
+
+app.setName('Super Codex');
+// Keep the browser profile next to the rest of the app's data instead of %APPDATA%\Electron.
+app.setPath('userData', path.join(HOME, 'desktop-profile'));
+if (IS_WIN) app.setAppUserModelId(APP_ID);
+const appliedSwitches = flags.applyToElectron(app, state);
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  process.exit(0);
+}
+
+/** @type {BrowserWindow | null} */
+let win = null;
+/** @type {Tray | null} */
+let tray = null;
+/** @type {Awaited<ReturnType<typeof ensureServer>> | null} */
+let server = null;
+let appOrigin = '';
+let quitting = false;
+let swapping = false;
+let starting = false;
+/**
+ * Closed to the tray with its window let go: the app (and the server behind it) keeps running
+ * without a page, which is what takes most of a window's memory.
+ */
+let parked = false;
+let releaseTimer;
+/** A window closed to the tray is kept this long (opening it again is instant), then released. */
+const RELEASE_AFTER_MS = Math.max(0, Number(process.env.SUPER_CODEX_TRAY_RELEASE_MS ?? 60_000) || 0);
+/** Last status shown on the start-up page, replayed when that page (re)loads. */
+let shellStatus = { state: 'starting' };
+
+function saveState(patch) {
+  state = { ...state, ...patch };
+  writeJson(STATE_FILE, state);
+}
+
+function settings() {
+  return readSettings() || {};
+}
+
+/** Window-button style: the server-side setting wins, then what the page last asked for. */
+function controlsStyle() {
+  if (IS_MAC) return 'mac';
+  const s = settings()?.desktop?.controls;
+  if (s === 'mac' || s === 'native') return s;
+  return state.controls === 'native' ? 'native' : 'mac';
+}
+
+let currentControls = 'mac';
+
+function uiLanguage() {
+  const s = settings()?.locale;
+  const l = String(s && s !== 'auto' ? s : app.getLocale()).toLowerCase();
+  return l.startsWith('zh') ? 'zh' : l.startsWith('fr') ? 'fr' : 'en';
+}
+
+const TEXT = {
+  zh: { cut: '剪切', copy: '复制', paste: '粘贴', selectAll: '全选', copyLink: '复制链接', openLink: '在浏览器中打开链接', inspect: '检查元素', open: '打开 Super Codex', quit: '退出', pickFolder: '选择文件夹' },
+  fr: { cut: 'Couper', copy: 'Copier', paste: 'Coller', selectAll: 'Tout sélectionner', copyLink: 'Copier le lien', openLink: 'Ouvrir le lien dans le navigateur', inspect: 'Inspecter', open: 'Ouvrir Super Codex', quit: 'Quitter', pickFolder: 'Choisir un dossier' },
+  en: { cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select all', copyLink: 'Copy link', openLink: 'Open link in browser', inspect: 'Inspect element', open: 'Open Super Codex', quit: 'Quit', pickFolder: 'Choose a folder' },
+};
+const t = (key) => TEXT[uiLanguage()][key];
+
+// ───────────── URL policy ─────────────
+
+function originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+function isAppUrl(url) {
+  return !!appOrigin && originOf(url) === appOrigin;
+}
+
+function isApiUrl(url) {
+  try {
+    return new URL(String(url)).pathname.startsWith('/api/');
+  } catch {
+    return false;
+  }
+}
+
+function isSplashUrl(url) {
+  try {
+    if (!String(url).startsWith('file:')) return false;
+    const a = path.resolve(fileURLToPath(String(url).split(/[?#]/)[0]));
+    const b = path.resolve(SPLASH);
+    return IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedFrame(frame) {
+  const url = frame?.url || '';
+  return isAppUrl(url) || isSplashUrl(url);
+}
+
+function openExternalSafe(url) {
+  try {
+    const u = new URL(String(url));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (SELFTEST_DIR) selftest.external.push(u.toString());
+    else void shell.openExternal(u.toString());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ───────────── window ─────────────
+
+function initialBounds() {
+  const b = state.bounds;
+  const fallback = { width: 1200, height: 780 };
+  if (!b || !Number.isFinite(b.width) || !Number.isFinite(b.height)) return fallback;
+  const width = Math.max(420, Math.round(b.width));
+  const height = Math.max(480, Math.round(b.height));
+  if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) return { width, height };
+  // Only restore the position when the window would still be on a connected display.
+  const visible = screen.getAllDisplays().some((d) => {
+    const a = d.workArea;
+    return b.x + width > a.x + 60 && b.x < a.x + a.width - 60 && b.y >= a.y - 10 && b.y < a.y + a.height - 60;
+  });
+  return visible ? { x: Math.round(b.x), y: Math.round(b.y), width, height } : { width, height };
+}
+
+let saveTimer;
+function rememberBounds() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    if (!win || win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+    saveState({ bounds: win.getNormalBounds(), maximized: win.isMaximized() });
+  }, 400);
+}
+
+function createWindow(style = controlsStyle()) {
+  currentControls = IS_MAC ? 'mac' : style;
+  /** @type {Electron.BrowserWindowConstructorOptions} */
+  const opts = {
+    ...initialBounds(),
+    minWidth: 420,
+    minHeight: 480,
+    show: false,
+    backgroundColor: BG,
+    title: 'Super Codex',
+    icon: ICON,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      webviewTag: false,
+      additionalArguments: [`--sc-version=${VERSION}`],
+    },
+  };
+  if (IS_MAC) {
+    // macOS draws its own traffic lights inside the page's title bar.
+    opts.titleBarStyle = 'hiddenInset';
+    opts.trafficLightPosition = { x: 14, y: 13 };
+  } else if (currentControls === 'native') {
+    // OS-drawn caption buttons floating over the page (Window Controls Overlay).
+    opts.titleBarStyle = 'hidden';
+    opts.titleBarOverlay = { color: BG, symbolColor: '#cfcfcf', height: 40 };
+  } else {
+    // Fully frameless: the page draws the traffic lights and calls the bridge.
+    opts.frame = false;
+  }
+
+  const w = new BrowserWindow(opts);
+  w.setMenuBarVisibility(false);
+  if (IS_WIN) {
+    // Pinning the running window to the taskbar must relaunch *this* app, not a bare electron.exe.
+    try {
+      w.setAppDetails({ appId: APP_ID, appIconPath: ICON, appIconIndex: 0, relaunchCommand: `"${process.execPath}" "${__dirname}"`, relaunchDisplayName: 'Super Codex' });
+    } catch {
+      /* cosmetic */
+    }
+  }
+
+  w.once('ready-to-show', () => {
+    if (state.maximized) w.maximize();
+    w.show();
+  });
+  w.on('resize', rememberBounds);
+  w.on('move', rememberBounds);
+  const notifyMax = () => {
+    if (!w.isDestroyed()) w.webContents.send('sc:maximize-change', w.isMaximized());
+    rememberBounds();
+  };
+  w.on('maximize', notifyMax);
+  w.on('unmaximize', notifyMax);
+  w.on('enter-full-screen', notifyMax);
+  w.on('leave-full-screen', notifyMax);
+
+  w.on('close', (e) => {
+    if (quitting || swapping) return;
+    if (!w.isMinimized() && !w.isFullScreen()) saveState({ bounds: w.getNormalBounds(), maximized: w.isMaximized() });
+    if (settings()?.desktop?.closeToTray && ensureTray()) {
+      e.preventDefault();
+      w.hide();
+      // Hidden, the page would go on holding its memory for nothing. It is kept for a moment
+      // (so that opening the window again right away is instant) and then let go; the server
+      // keeps running, a phone stays connected, and the window is rebuilt when it is asked for.
+      clearTimeout(releaseTimer);
+      releaseTimer = setTimeout(() => {
+        if (quitting || w.isDestroyed() || w.isVisible()) return;
+        parked = true;
+        w.destroy();
+      }, RELEASE_AFTER_MS);
+    }
+  });
+  w.on('show', () => clearTimeout(releaseTimer));
+  w.on('closed', () => {
+    if (win === w) win = null;
+  });
+
+  const wc = w.webContents;
+  // The window only ever shows the app itself (or the shell's own start-up page).
+  // A file the app serves (a picture, a song, a download under /api/) never replaces the app:
+  // the window has no back button, so there would be no way out of it.
+  wc.setWindowOpenHandler(({ url }) => {
+    if (isAppUrl(url)) {
+      if (!isApiUrl(url)) void wc.loadURL(url);
+    } else openExternalSafe(url);
+    return { action: 'deny' };
+  });
+  const guard = (e, url) => {
+    if ((isAppUrl(url) && !isApiUrl(url)) || isSplashUrl(url)) return;
+    e.preventDefault();
+    if (!isAppUrl(url)) openExternalSafe(url);
+  };
+  wc.on('will-navigate', guard);
+  wc.on('will-redirect', guard);
+  wc.on('will-attach-webview', (e) => e.preventDefault());
+
+  wc.on('did-finish-load', () => {
+    if (Number.isFinite(state.zoom) && isAppUrl(wc.getURL())) wc.setZoomLevel(state.zoom);
+    wc.send('sc:maximize-change', w.isMaximized());
+  });
+  wc.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    // -3 is ERR_ABORTED (a navigation we replaced ourselves).
+    if (!isMainFrame || code === -3 || quitting || !isAppUrl(url)) return;
+    showFailure('stopped', `${desc} (${code})`);
+  });
+  wc.on('render-process-gone', (_e, details) => {
+    if (quitting || details.reason === 'clean-exit') return;
+    setTimeout(() => {
+      if (!w.isDestroyed()) wc.reload();
+    }, 300);
+  });
+
+  wc.on('before-input-event', (e, input) => {
+    if (input.type !== 'keyDown') return;
+    const mod = IS_MAC ? input.meta : input.control;
+    const key = String(input.key || '').toLowerCase();
+    // Match on the character *and* the physical key, so zoom works on AZERTY too (Ctrl+0 there is the "à" key).
+    const code = String(input.code || '');
+    const isPlus = key === '=' || key === '+' || code === 'NumpadAdd' || code === 'Equal';
+    const isMinus = key === '-' || code === 'NumpadSubtract';
+    const isZero = key === '0' || code === 'Digit0' || code === 'Numpad0';
+    const zoomBy = (delta) => {
+      const z = delta === 0 ? 0 : Math.max(-3, Math.min(4, wc.getZoomLevel() + delta));
+      wc.setZoomLevel(z);
+      saveState({ zoom: z });
+    };
+    if ((mod && !input.shift && !input.alt && key === 'r') || key === 'f5') {
+      e.preventDefault();
+      wc.reload();
+    } else if (mod && input.shift && key === 'r') {
+      e.preventDefault();
+      wc.reloadIgnoringCache();
+    } else if ((mod && input.shift && key === 'i') || key === 'f12') {
+      e.preventDefault();
+      wc.toggleDevTools();
+    } else if (key === 'f11') {
+      e.preventDefault();
+      w.setFullScreen(!w.isFullScreen());
+    } else if (mod && !input.alt && isPlus) {
+      e.preventDefault();
+      zoomBy(0.5);
+    } else if (mod && !input.alt && isMinus) {
+      e.preventDefault();
+      zoomBy(-0.5);
+    } else if (mod && !input.alt && isZero) {
+      e.preventDefault();
+      zoomBy(0);
+    }
+  });
+
+  wc.on('context-menu', (_e, p) => {
+    /** @type {Electron.MenuItemConstructorOptions[]} */
+    const items = [];
+    if (p.linkURL && /^https?:/i.test(p.linkURL)) {
+      items.push({ label: t('openLink'), click: () => openExternalSafe(p.linkURL) }, { label: t('copyLink'), click: () => clipboard.writeText(p.linkURL) }, { type: 'separator' });
+    }
+    if (p.isEditable) {
+      items.push({ label: t('cut'), role: 'cut', enabled: p.editFlags.canCut }, { label: t('copy'), role: 'copy', enabled: p.editFlags.canCopy }, { label: t('paste'), role: 'paste', enabled: p.editFlags.canPaste }, { type: 'separator' }, { label: t('selectAll'), role: 'selectAll' });
+    } else if (p.selectionText && p.selectionText.trim()) {
+      items.push({ label: t('copy'), role: 'copy' }, { type: 'separator' }, { label: t('selectAll'), role: 'selectAll' });
+    }
+    if (wc.isDevToolsOpened()) {
+      if (items.length) items.push({ type: 'separator' });
+      items.push({ label: t('inspect'), click: () => wc.inspectElement(p.x, p.y) });
+    }
+    if (items.length) Menu.buildFromTemplate(items).popup({ window: w });
+  });
+
+  return w;
+}
+
+/** Replace the window (used when the window-button style changes, which is a creation-time option). */
+function recreateWindow(style) {
+  if (!win || win.isDestroyed()) return;
+  const old = win;
+  const url = old.webContents.getURL();
+  saveState({ bounds: old.getNormalBounds(), maximized: old.isMaximized() });
+  swapping = true;
+  win = createWindow(style);
+  void win.loadURL(url || SPLASH_URL());
+  win.once('show', () => {
+    old.destroy();
+    swapping = false;
+  });
+}
+
+function SPLASH_URL() {
+  return pathToFileURL(SPLASH).toString();
+}
+
+function sendShellStatus(status) {
+  shellStatus = status;
+  if (win && !win.isDestroyed() && isSplashUrl(win.webContents.getURL())) win.webContents.send('sc:shell-status', status);
+}
+
+function showFailure(kind, message, log) {
+  shellStatus = { state: kind, message, log: log ?? (server ? server.logTail() : '') };
+  if (!win || win.isDestroyed()) {
+    // Sitting in the tray without a window: something the user has to know about brings one back.
+    if (!parked || quitting) return;
+    parked = false;
+    win = createWindow();
+    void win.loadFile(SPLASH);
+    return;
+  }
+  if (isSplashUrl(win.webContents.getURL())) win.webContents.send('sc:shell-status', shellStatus);
+  else void win.loadFile(SPLASH);
+}
+
+/** Bring the window to the front, building it again when it was let go while in the tray. */
+function showWindow() {
+  if (quitting) return;
+  if (!win || win.isDestroyed()) {
+    parked = false;
+    win = createWindow();
+    const url = URL_OVERRIDE || (server ? `${server.url}/` : '');
+    if (url) void win.loadURL(url);
+    else void win.loadFile(SPLASH).then(() => start());
+    return;
+  }
+  if (!win.isVisible()) win.show();
+  if (win.isMinimized()) win.restore();
+  win.focus();
+}
+
+function ensureTray() {
+  if (tray) return tray;
+  try {
+    tray = new Tray(nativeImage.createFromPath(ICON));
+    tray.setToolTip('Super Codex');
+    const show = () => showWindow();
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: t('open'), click: show },
+        { type: 'separator' },
+        {
+          label: t('quit'),
+          click: () => {
+            quitting = true;
+            app.quit();
+          },
+        },
+      ]),
+    );
+    tray.on('click', show);
+  } catch {
+    tray = null;
+  }
+  return tray;
+}
+
+// ───────────── server ─────────────
+
+async function start() {
+  if (starting) return;
+  starting = true;
+  sendShellStatus({ state: 'starting' });
+  try {
+    if (URL_OVERRIDE) {
+      appOrigin = originOf(URL_OVERRIDE);
+      await win.loadURL(URL_OVERRIDE);
+    } else {
+      server = await ensureServer({ args: SELFTEST_DIR ? selftestServerArgs() : [] });
+      appOrigin = originOf(server.url);
+      server.onExit((code) => {
+        if (quitting) return;
+        const tail = server ? server.logTail() : '';
+        server = null;
+        showFailure('stopped', `exit code ${code}`, tail);
+      });
+      sendShellStatus({ state: 'connecting' });
+      if (win && !win.isDestroyed()) await win.loadURL(`${server.url}/`);
+    }
+    if (SELFTEST_DIR) void runSelfTest();
+  } catch (e) {
+    showFailure('failed', String((e && e.message) || e), e && e.logTail);
+    if (SELFTEST_DIR) void selfTestFailure(e);
+  } finally {
+    starting = false;
+  }
+}
+
+let serverStopped = false;
+async function stopServer() {
+  if (serverStopped) return;
+  serverStopped = true;
+  const s = server;
+  server = null;
+  if (s && s.owned) await s.stop();
+}
+
+// ───────────── bridge (window.scDesktop) ─────────────
+
+function senderWindow(e) {
+  return BrowserWindow.fromWebContents(e.sender);
+}
+
+ipcMain.on('sc:minimize', (e) => senderWindow(e)?.minimize());
+ipcMain.on('sc:toggle-maximize', (e) => {
+  const w = senderWindow(e);
+  if (!w) return;
+  if (w.isFullScreen()) w.setFullScreen(false);
+  else if (w.isMaximized()) w.unmaximize();
+  else w.maximize();
+});
+ipcMain.on('sc:close', (e) => senderWindow(e)?.close());
+ipcMain.handle('sc:is-maximized', (e) => !!senderWindow(e)?.isMaximized());
+
+ipcMain.handle('sc:pick-folder', async (e, defaultPath) => {
+  if (!isTrustedFrame(e.senderFrame)) return null;
+  if (SELFTEST_DIR) return selftest.pickFolderResult;
+  const w = senderWindow(e);
+  const options = {
+    title: t('pickFolder'),
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: typeof defaultPath === 'string' && defaultPath && fs.existsSync(defaultPath) ? defaultPath : undefined,
+  };
+  const r = w ? await dialog.showOpenDialog(w, options) : await dialog.showOpenDialog(options);
+  return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+});
+
+ipcMain.on('sc:open-external', (e, url) => {
+  if (isTrustedFrame(e.senderFrame)) openExternalSafe(url);
+});
+
+ipcMain.on('sc:show-in-folder', (e, target) => {
+  if (!isTrustedFrame(e.senderFrame) || typeof target !== 'string' || !target) return;
+  const p = path.resolve(target);
+  if (!fs.existsSync(p)) return;
+  if (SELFTEST_DIR) selftest.shown.push(p);
+  else shell.showItemInFolder(p);
+});
+
+ipcMain.on('sc:set-controls', (e, style) => {
+  if (!isTrustedFrame(e.senderFrame) || IS_MAC) return;
+  const next = style === 'native' ? 'native' : 'mac';
+  if (state.controls !== next) saveState({ controls: next });
+  // The frame is fixed when a window is created, so switching styles swaps the window. The
+  // page's call is authoritative: the server writes the same choice to settings.json a little
+  // later (debounced), so reading that file here would still see the old value.
+  if (next !== currentControls) recreateWindow(next);
+});
+
+// Start-up page only.
+ipcMain.on('sc:shell-ready', (e) => {
+  if (isSplashUrl(e.senderFrame?.url || '')) e.sender.send('sc:shell-status', shellStatus);
+});
+ipcMain.on('sc:shell-retry', (e) => {
+  if (isSplashUrl(e.senderFrame?.url || '')) void start();
+});
+ipcMain.on('sc:shell-quit', (e) => {
+  if (!isSplashUrl(e.senderFrame?.url || '')) return;
+  quitting = true;
+  app.quit();
+});
+ipcMain.on('sc:shell-open-log', (e) => {
+  if (!isSplashUrl(e.senderFrame?.url || '')) return;
+  const file = path.join(HOME, 'logs', 'server.log');
+  if (fs.existsSync(file)) void shell.openPath(file);
+});
+
+// ───────────── self-test (SUPER_CODEX_DESKTOP_SELFTEST=<dir>) ─────────────
+
+const selftest = { external: [], shown: [], secondInstance: 0, pickFolderResult: path.join(ROOT, 'desktop') };
+
+/** Extra server arguments for the self-test (JSON array), e.g. to exercise the error page. */
+function selftestServerArgs() {
+  try {
+    const v = JSON.parse(process.env.SUPER_CODEX_DESKTOP_SELFTEST_SERVER_ARGS || '[]');
+    return Array.isArray(v) ? v.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function processList() {
+  return app.getAppMetrics().map((m) => ({ pid: m.pid, type: m.type, name: m.name || m.serviceName || '', sandboxed: m.sandboxed, integrity: m.integrityLevel }));
+}
+
+async function capture(file) {
+  const image = await win.webContents.capturePage();
+  fs.mkdirSync(SELFTEST_DIR, { recursive: true });
+  fs.writeFileSync(path.join(SELFTEST_DIR, file), image.toPNG());
+  return image.getSize();
+}
+
+async function selfTestFailure(e) {
+  const out = { ok: false, failurePath: true, error: String((e && e.message) || e), logTail: String((e && e.logTail) || '').slice(-1500), switches: appliedSwitches };
+  try {
+    await wait(1500);
+    out.splashUrl = win.webContents.getURL();
+    out.splashState = await win.webContents.executeJavaScript('document.body.className + " | " + document.getElementById("status").textContent + " | " + document.getElementById("message").textContent', true);
+    out.logShown = (await win.webContents.executeJavaScript('document.getElementById("log").textContent.length', true)) > 0;
+    out.captureSize = await capture('capture-error.png');
+  } catch (err) {
+    out.captureError = String(err);
+  }
+  writeSelfTest(out);
+  quitting = true;
+  app.quit();
+}
+
+function writeSelfTest(result) {
+  try {
+    fs.mkdirSync(SELFTEST_DIR, { recursive: true });
+    fs.writeFileSync(path.join(SELFTEST_DIR, 'result.json'), JSON.stringify(result, null, 1));
+  } catch (e) {
+    console.error('[selftest]', e);
+  }
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function runSelfTest() {
+  const out = { ok: false, switches: appliedSwitches, electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node, controls: currentControls, url: '', serverOwned: !!(server && server.owned), checks: {}, processes: [] };
+  try {
+    const wc = win.webContents;
+    await wait(1200);
+    out.url = wc.getURL();
+    const js = (code) => wc.executeJavaScript(code, true);
+    const c = out.checks;
+    c.bridgeType = await js('typeof window.scDesktop');
+    c.platform = await js('window.scDesktop.platform');
+    c.version = await js('window.scDesktop.version');
+    c.methods = await js('["minimize","toggleMaximize","close","isMaximized","onMaximizeChange","pickFolder","openExternal","showInFolder","setControls"].filter(function(k){return typeof window.scDesktop[k]!=="function"})');
+    c.nodeLeak = await js('typeof require + "/" + typeof process');
+    await js('window.__max = []; window.__off = window.scDesktop.onMaximizeChange(function(v){ window.__max.push(v); }); 1');
+    const before = win.isMaximized();
+    await js('window.scDesktop.toggleMaximize(); 1');
+    await wait(900);
+    c.toggledOnce = win.isMaximized() !== before;
+    c.isMaximizedMatches = (await js('window.scDesktop.isMaximized()')) === win.isMaximized();
+    await js('window.scDesktop.toggleMaximize(); 1');
+    await wait(900);
+    c.toggledBack = win.isMaximized() === before;
+    c.maximizeEvents = await js('window.__max.slice()');
+    c.unsubscribeIsFunction = (await js('typeof window.__off')) === 'function';
+    // After unsubscribing, a further change must not reach the callback.
+    await js('window.__off(); window.scDesktop.toggleMaximize(); 1');
+    await wait(900);
+    c.unsubscribed = (await js('window.__max.length')) === c.maximizeEvents.length;
+    await js('window.scDesktop.toggleMaximize(); 1');
+    await wait(900);
+    await js('window.scDesktop.minimize(); 1');
+    await wait(700);
+    c.minimized = win.isMinimized();
+    win.restore();
+    await wait(500);
+    c.pickFolder = await js('window.scDesktop.pickFolder()');
+    await js('window.scDesktop.openExternal("https://example.com/x"); window.scDesktop.openExternal("file:///C:/Windows/win.ini"); window.scDesktop.openExternal("javascript:alert(1)"); 1');
+    await js(`window.scDesktop.showInFolder(${JSON.stringify(path.join(ROOT, 'package.json'))}); window.scDesktop.showInFolder("Z:/definitely/not/here"); 1`);
+    await js('window.scDesktop.setControls("mac"); 1');
+    await wait(300);
+    c.externalOpened = selftest.external.slice();
+    c.shownInFolder = selftest.shown.slice();
+    // Navigation must stay inside the app; an outside link is handed to the browser instead.
+    await js('location.href = "https://example.org/outside"; 1');
+    await wait(500);
+    c.stayedInApp = wc.getURL() === out.url;
+    c.externalAfterNav = selftest.external.slice();
+    // Informational: how the page uses the frameless window (drag regions, its own window buttons).
+    c.page = await js(`(function(){
+      var region = function(el){ var cs = getComputedStyle(el); return cs.getPropertyValue('app-region') || cs.getPropertyValue('-webkit-app-region') || ''; };
+      var out = { bodyClass: document.body.className, drag: [], lights: null };
+      var all = document.querySelectorAll('body *');
+      for (var i = 0; i < all.length && out.drag.length < 12; i++) {
+        if (region(all[i]) !== 'drag' || (all[i].parentElement && region(all[i].parentElement) === 'drag')) continue;
+        var r = all[i].getBoundingClientRect();
+        out.drag.push((all[i].tagName.toLowerCase() + '.' + String(all[i].className).split(' ').join('.')).slice(0, 50) + ' @' + Math.round(r.x) + ',' + Math.round(r.y) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+      }
+      var t = document.querySelector('.traffic');
+      if (t) { var b = t.getBoundingClientRect(); out.lights = { region: region(t), x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) }; }
+      return out;
+    })()`);
+    // Permissions as the page sees them: microphone yes, the rest no.
+    c.permissions = await js(`Promise.all(["microphone","camera","geolocation","notifications"].map(function(n){return navigator.permissions.query({name:n}).then(function(s){return n+"="+s.state},function(e){return n+"=error"})}))`);
+    // A second launch must hand over to this instance and exit.
+    // (Asynchronously: the first instance's main thread has to answer the second one.)
+    const { spawn } = require('node:child_process');
+    const env = { ...process.env };
+    delete env.SUPER_CODEX_DESKTOP_SELFTEST;
+    const t0 = Date.now();
+    const secondExit = await new Promise((resolve) => {
+      const p = spawn(process.execPath, [__dirname], { env, windowsHide: true, stdio: 'ignore' });
+      const timer = setTimeout(() => {
+        p.kill();
+        resolve('timeout');
+      }, 20_000);
+      p.on('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      p.on('error', () => resolve('spawn-error'));
+    });
+    await wait(500);
+    c.secondInstance = { exitCode: secondExit, ms: Date.now() - t0, handedOver: selftest.secondInstance > 0 };
+    win.focus();
+    await wait(400);
+    c.captureSize = await capture('capture.png');
+    out.processes = processList();
+    out.bounds = win.getBounds();
+    // Switching the window-button style swaps the window (frameless <-> Windows caption-button overlay).
+    if (!IS_MAC) {
+      const swapTo = async (style) => {
+        const before = win;
+        await win.webContents.executeJavaScript(`window.scDesktop.setControls(${JSON.stringify(style)}); 1`, true);
+        for (let i = 0; i < 40 && (win === before || swapping); i++) await wait(150);
+        await wait(600);
+        return { swapped: win !== before && before.isDestroyed(), visible: win.isVisible(), controls: currentControls, saved: state.controls, bridge: await win.webContents.executeJavaScript('typeof window.scDesktop', true), url: win.webContents.getURL() === out.url };
+      };
+      c.swapNative = await swapTo('native');
+      c.nativeCaptureSize = await capture('capture-native.png');
+      c.swapMac = await swapTo('mac');
+    }
+    out.ok = c.bridgeType === 'object' && c.methods.length === 0 && c.nodeLeak === 'undefined/undefined' && c.toggledOnce && c.toggledBack && c.isMaximizedMatches && c.unsubscribed && c.minimized && c.stayedInApp && c.secondInstance.handedOver && c.secondInstance.exitCode === 0;
+  } catch (e) {
+    out.error = String((e && e.stack) || e);
+  }
+  writeSelfTest(out);
+  const hold = Number(process.env.SUPER_CODEX_DESKTOP_SELFTEST_HOLD || 0);
+  if (hold > 0) await wait(hold);
+  if (process.env.SUPER_CODEX_DESKTOP_SELFTEST_KEEP === '1') return;
+  // Close the way a user would: through the page's own close button.
+  try {
+    await win.webContents.executeJavaScript('window.scDesktop.close(); 1', true);
+  } catch {
+    app.quit();
+  }
+}
+
+// ───────────── lifecycle ─────────────
+
+app.on('second-instance', () => {
+  selftest.secondInstance++;
+  // Started again while sitting in the tray (the shortcut, usually): that is asking for the window.
+  showWindow();
+});
+
+app.on('web-contents-created', (_e, contents) => {
+  contents.on('will-attach-webview', (e) => e.preventDefault());
+});
+
+app.whenReady().then(() => {
+  if (IS_MAC) {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }]),
+    );
+  } else Menu.setApplicationMenu(null);
+
+  // Only the app itself may ask for anything, and only for what it needs: the microphone
+  // (dictation), writing to the clipboard (copy buttons) and element fullscreen. Everything
+  // else — camera, screen capture, location, notifications, devices… — is denied.
+  // Notifications can be opted into with `"allowNotifications": true` in desktop.json.
+  const allowed = (permission, url, details) => {
+    if (!isAppUrl(url)) return false;
+    if (permission === 'media') {
+      const types = details?.mediaTypes ?? (details?.mediaType ? [details.mediaType] : []);
+      return types.length > 0 && types.every((x) => x === 'audio');
+    }
+    if (permission === 'notifications') return state.allowNotifications === true;
+    return permission === 'fullscreen' || permission === 'clipboard-sanitized-write';
+  };
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => callback(allowed(permission, details?.requestingUrl || wc?.getURL() || '', details)));
+  session.defaultSession.setPermissionCheckHandler((wc, permission, origin, details) => allowed(permission, origin || details?.requestingUrl || wc?.getURL() || '', details));
+  session.defaultSession.setDevicePermissionHandler(() => false);
+
+  if (settings()?.desktop?.closeToTray) ensureTray();
+  win = createWindow();
+  void win.loadFile(SPLASH).then(() => start());
+});
+
+app.on('window-all-closed', () => {
+  // No window is not the end when one is being swapped, or when the app sits in the tray.
+  if (swapping || (parked && tray && !quitting)) return;
+  app.quit();
+});
+
+app.on('before-quit', () => {
+  quitting = true;
+});
+
+app.on('will-quit', (e) => {
+  if (serverStopped || !server || !server.owned) return;
+  // Give the server the chance to flush its state before the process tree goes away.
+  e.preventDefault();
+  stopServer().finally(() => app.exit(0));
+});

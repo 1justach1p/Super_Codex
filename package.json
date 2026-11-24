@@ -1,0 +1,58 @@
+{
+  "name": "super-codex",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Super Codex — a multi-model coding-agent harness with a desktop/mobile web UI (GPT, Claude, Gemini, Kimi, DeepSeek…), official account authorization and provider profiles.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "super-codex": "bin/super-codex.mjs"
+  },
+  "scripts": {
+    "start": "node bin/super-codex.mjs",
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "node --watch server/main.ts --dev",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build": "vite build --config web/vite.config.ts && node scripts/build-server.mjs",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build:server": "node scripts/build-server.mjs",
+    "footprint": "node scripts/footprint.mjs --desktop",
+    "typecheck": "tsc -p server/tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "desktop": "electron desktop/main.cjs",
+    "desktop:install": "install-electron",
+    "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/create-shortcut.ps1",
+    "icons": "node scripts/make-icons.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.10.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "diff": "^9.0.0",
+    "qrcode": "^1.5.4",
+    "smol-toml": "^1.9.1",
+    "undici": "^8.12.4"
+  },
+  "optionalDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.328",
+    "@openai/codex": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.4.1",
+    "highlight.js": "^11.12.0",
+    "lucide-react": "^1.76.0",
+    "marked": "^18.2.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "zustand": "^5.1.0"
+  }
+}

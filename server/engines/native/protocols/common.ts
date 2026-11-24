@@ -1,0 +1,192 @@
+import fsp from 'node:fs/promises';
+import type { Provider } from '../../../../shared/types.ts';
+import { ProviderError, dispatcherFor, errorFromResponse, hasVersionSuffix, httpRequest, joinUrl } from '../../../net.ts';
+import { appVersion } from '../../../paths.ts';
+import type { ModelRequest, Quirks } from './types.ts';
+
+export const USER_AGENT = `SuperCodex/${appVersion()} (${process.platform}; ${process.arch}) node/${process.versions.node}`;
+
+/**
+ * Headers every request to a provider carries: `base`, then one `user-agent` (the provider's
+ * own when it sets one, as the `userAgent` option or as a header in any letter case; ours
+ * otherwise), then the provider's extra headers.
+ */
+export function providerHeaders(provider: Pick<Provider, 'headers' | 'options'>, base: Record<string, string> = {}): Record<string, string> {
+  const extra: Record<string, string> = {};
+  let own = provider.options?.userAgent?.trim() || '';
+  for (const [k, v] of Object.entries(provider.headers ?? {})) {
+    if (k.toLowerCase() === 'user-agent') own ||= String(v).trim();
+    else extra[k] = v;
+  }
+  return { ...base, 'user-agent': own || USER_AGENT, ...extra };
+}
+
+const imageCache = new Map<string, string>();
+
+/** Read an attachment as base64, cached because the same image is re-sent on every request. */
+export async function imageBase64(file: string): Promise<string> {
+  const hit = imageCache.get(file);
+  if (hit) return hit;
+  const b64 = (await fsp.readFile(file)).toString('base64');
+  if (imageCache.size > 64) imageCache.delete(imageCache.keys().next().value!);
+  imageCache.set(file, b64);
+  return b64;
+}
+
+export async function imageDataUrl(file: string, mediaType: string): Promise<string> {
+  return `data:${mediaType};base64,${await imageBase64(file)}`;
+}
+
+/**
+ * Candidate URLs for an OpenAI-style endpoint. Bases are accepted with or without the
+ * version segment ("https://host", "https://host/v1"), because relays document both.
+ */
+export function endpointCandidates(base: string, tail: string, version = 'v1'): string[] {
+  const b = base.replace(/\/+$/, '');
+  if (hasVersionSuffix(b)) return [joinUrl(b, tail)];
+  return [joinUrl(b, `${version}/${tail}`), joinUrl(b, tail)];
+}
+
+// ── Full-URL mode (`options.fullUrl = 'on'`, CC Switch's `isFullUrl`): `baseUrl` is the complete
+// request URL and is used verbatim; only query parameters the adapter needs (`alt=sse`…) are
+// added when the URL does not set them. Model listing derives its URL from it.
+
+export function isFullUrl(provider: Pick<Provider, 'options'>): boolean {
+  return provider.options?.fullUrl === 'on';
+}
+
+/** Model-listing URL for a full request URL (CC Switch: `…/v1/…` → `…/v1/models`, else the parent path + `/v1/models`). */
+export function modelsUrlFromFullUrl(full: string): string {
+  let u: URL;
+  try {
+    u = new URL(full.trim());
+  } catch {
+    throw new ProviderError('INVALID_REQUEST', `Invalid full request URL: ${full}`);
+  }
+  const path = u.pathname.replace(/\/+$/, '');
+  for (const version of ['/v1/', '/v1beta/']) {
+    const i = path.indexOf(version);
+    if (i >= 0) return `${u.origin}${path.slice(0, i)}${version}models`;
+  }
+  const slash = path.lastIndexOf('/');
+  if (slash < 0 || !path) throw new ProviderError('INVALID_REQUEST', 'Cannot derive the model-listing URL from this full URL; set a models URL instead.');
+  return `${u.origin}${path.slice(0, slash)}/v1/models`;
+}
+
+function withQueryOf(target: string, built: string): string {
+  let t: URL;
+  let b: URL;
+  try {
+    t = new URL(target);
+    b = new URL(built);
+  } catch {
+    return target;
+  }
+  for (const [k, v] of b.searchParams) if (!t.searchParams.has(k)) t.searchParams.append(k, v);
+  return t.toString();
+}
+
+/** The URL to call: `built` normally; in full-URL mode the provider's own URL (or, for `models`, the derived listing URL). */
+export function requestUrl(provider: Provider, built: string, kind: 'request' | 'models' = 'request'): string {
+  if (!isFullUrl(provider)) return built;
+  const full = requireBase(provider).trim();
+  return withQueryOf(kind === 'models' ? modelsUrlFromFullUrl(full) : full, built);
+}
+
+/** OpenAI-style URL candidates for `tail` (`responses`, `chat/completions`, `models`), honouring full-URL mode. */
+export function providerUrls(provider: Provider, tail: string): string[] {
+  if (isFullUrl(provider)) return [tail === 'models' ? modelsUrlFromFullUrl(requireBase(provider)) : requireBase(provider).trim()];
+  return endpointCandidates(requireBase(provider), tail);
+}
+
+/** For SDK clients that build their own paths: in full-URL mode, requests go to the provider's URL instead. */
+export function fullUrlFetch(provider: Provider, f: typeof fetch): typeof fetch {
+  if (!isFullUrl(provider)) return f;
+  return ((input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    let path = '';
+    try {
+      path = new URL(raw).pathname;
+    } catch {
+      return f(input, init);
+    }
+    const kind = /\/models(\/|$)/.test(path) ? 'models' : 'request';
+    return f(requestUrl(provider, raw, kind), init);
+  }) as typeof fetch;
+}
+
+/** POST a JSON body, probing URL shapes on 404/405 and remembering the one that works. */
+export async function postJson(
+  req: Pick<ModelRequest, 'provider' | 'settings' | 'signal'>,
+  quirks: Quirks,
+  candidates: string[],
+  headers: Record<string, string>,
+  body: unknown,
+): Promise<Response> {
+  // A remembered URL only applies while it is still one of the candidates (e.g. full-URL mode toggled).
+  const urls = quirks.url && candidates.includes(quirks.url) ? [quirks.url] : candidates;
+  let lastErr: ProviderError | undefined;
+  for (const url of urls) {
+    const res = await httpRequest({
+      url,
+      headers: providerHeaders(req.provider, { 'content-type': 'application/json', accept: 'text/event-stream', ...headers }),
+      body,
+      signal: req.signal,
+      dispatcher: dispatcherFor(req.settings, req.provider),
+    });
+    if (res.ok) {
+      quirks.url = url;
+      return res;
+    }
+    const err = await errorFromResponse(res);
+    lastErr = err;
+    // Only a "no such route" answer justifies trying the next URL shape.
+    if (!(res.status === 404 || res.status === 405) || urls.length === 1) throw err;
+  }
+  throw lastErr ?? new ProviderError('NOT_FOUND', 'Endpoint not found');
+}
+
+export function requireKey(provider: Provider): string {
+  if (provider.apiKey) return provider.apiKey;
+  // Local runtimes (Ollama, LM Studio) accept any token.
+  try {
+    const h = new URL(provider.baseUrl ?? '').hostname;
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return 'local';
+  } catch {
+    /* fall through */
+  }
+  throw new ProviderError('AUTH', `No API key configured for “${provider.name}”.`);
+}
+
+export function requireBase(provider: Provider): string {
+  if (!provider.baseUrl) throw new ProviderError('INVALID_REQUEST', `No base URL configured for “${provider.name}”.`);
+  return provider.baseUrl;
+}
+
+/** Parse tool-call arguments; models occasionally emit an empty string for no-arg calls. */
+export function parseArgs(raw: string | undefined | null): { args: Record<string, unknown>; ok: boolean } {
+  if (!raw || !raw.trim()) return { args: {}, ok: true };
+  try {
+    const v = JSON.parse(raw);
+    return v && typeof v === 'object' && !Array.isArray(v) ? { args: v as Record<string, unknown>, ok: true } : { args: { value: v }, ok: true };
+  } catch {
+    return { args: { __raw: raw }, ok: false };
+  }
+}
+
+/** Lowest-cost reasoning setting for auxiliary calls. */
+export function minimalEffort(efforts: string[] | undefined): string | null {
+  if (!efforts?.length) return null;
+  for (const e of ['none', 'off', 'minimal', 'low']) if (efforts.includes(e)) return e;
+  return efforts[0];
+}
+
+export function effectiveEffort(req: ModelRequest): string | null {
+  if (req.purpose && req.purpose !== 'turn') return minimalEffort(req.model.efforts);
+  const e = req.effort ?? req.model.defaultEffort ?? null;
+  if (!e) return null;
+  const list = req.model.efforts;
+  // A level the model does not list is still sent as-is only when the list is unknown.
+  if (list && list.length && !list.includes(e)) return req.model.defaultEffort ?? null;
+  return e;
+}

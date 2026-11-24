@@ -1,0 +1,491 @@
+/* Settings → MCP servers, and the rewind popover's file list. Tokens only: both themes. */
+
+.mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-empty-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.mcp-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--st-card);
+  transition:
+    border-color var(--t-med) var(--ease-out),
+    background var(--t-med) var(--ease-out);
+  animation: mcp-in 260ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 28ms);
+}
+.mcp-card:hover,
+.mcp-card.open {
+  border-color: var(--border-strong);
+}
+.mcp-card.disabled {
+  opacity: 0.72;
+}
+@keyframes mcp-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+.mcp-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px 4px 4px;
+}
+.mcp-card-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  color: var(--text);
+}
+.mcp-card-main:hover {
+  background: var(--bg-hover);
+}
+.mcp-chev {
+  flex: none;
+  color: var(--text-3);
+  transition: transform var(--t-med) var(--ease-out);
+}
+.mcp-card.open .mcp-chev {
+  transform: rotate(90deg);
+}
+.mcp-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-4);
+  display: grid;
+  place-items: center;
+  transition: background var(--t-med) var(--ease-out);
+}
+.mcp-dot.ready {
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-bg);
+}
+.mcp-dot.error {
+  background: var(--red);
+  box-shadow: 0 0 0 3px var(--red-bg);
+}
+.mcp-dot.connecting {
+  background: transparent;
+  width: 12px;
+  height: 12px;
+}
+.mcp-card-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mcp-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mcp-name {
+  font-weight: 600;
+}
+.mcp-sub {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.mcp-state.ready {
+  color: var(--green);
+}
+.mcp-state.error {
+  color: var(--red);
+}
+.mcp-cmd {
+  font-size: 11.5px;
+}
+.mcp-card-body {
+  padding: 2px 14px 12px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mcp-error {
+  color: var(--red);
+  background: var(--red-bg);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.mcp-tools-title {
+  font-size: 12px;
+  color: var(--text-2);
+  font-weight: 600;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.mcp-server-info {
+  font-weight: 400;
+  color: var(--text-3);
+}
+.mcp-tools,
+.mcp-cands {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.mcp-tool,
+.mcp-cand {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease-out);
+}
+.mcp-tool + .mcp-tool,
+.mcp-cand + .mcp-cand {
+  border-top: 1px solid var(--border);
+}
+.mcp-tool:hover,
+.mcp-cand:hover {
+  background: var(--bg-hover);
+}
+.mcp-tool.off .mcp-tool-text,
+.mcp-cand.exists .mcp-tool-text {
+  opacity: 0.55;
+}
+.mcp-tool-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: opacity var(--t-med) var(--ease-out);
+}
+.mcp-tool-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+.mcp-tool-desc {
+  font-size: 12px;
+  color: var(--text-3);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.mcp-tool-desc.mono {
+  display: block;
+  font-size: 11.5px;
+}
+.mcp-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mcp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 560px;
+}
+
+/* Rewind: files that would be put back. */
+/* Rewind confirmation (popover on a user message). */
+.rw-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px 12px;
+  width: min(340px, calc(100vw - 32px));
+  font-size: 13px;
+}
+.rw-title {
+  font-weight: 600;
+  color: var(--text);
+}
+.rw-text {
+  margin-top: -4px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.rw-loading {
+  display: flex;
+  align-items: center;
+  height: 20px;
+  color: var(--text-3);
+}
+.rw-muted {
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+  animation: fade-in var(--t-med) ease backwards;
+}
+.rw-option {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+  animation: fade-in var(--t-med) ease backwards;
+}
+.rw-option input {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--accent-strong);
+}
+.rw-files {
+  max-height: 132px;
+  overflow: auto;
+  margin-top: -2px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  padding: 4px 0;
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  transition: opacity var(--t-med) ease;
+  animation: fade-up var(--t-med) var(--ease-out) backwards;
+}
+.rw-files.off {
+  opacity: 0.45;
+}
+.rw-file {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 9px;
+  line-height: 1.6;
+}
+/* Long paths lose their start, not their file name. */
+.rw-file .path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  color: var(--text-2);
+}
+.rw-file .act {
+  flex: none;
+  color: var(--text-3);
+  font-family: var(--font-ui);
+}
+.rw-file .act.delete {
+  color: var(--diff-minus);
+}
+.rw-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+@media (max-width: 760px) {
+  .rw-pop {
+    font-size: 15px;
+    gap: 12px;
+    padding: 16px;
+  }
+  .rw-text,
+  .rw-option,
+  .rw-muted {
+    font-size: 14px;
+  }
+  .rw-files {
+    font-size: 12.5px;
+  }
+  .rw-foot .btn {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 760px) {
+  .mcp-card-body {
+    padding-left: 14px;
+  }
+  .mcp-cmd {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mcp-card {
+    animation: none;
+  }
+}
+
+/* Standing goal (`/goal …`), as in Codex: a pill that says how it stands, a card with the objective. */
+.pill.goal {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(360px, 62vw);
+}
+.pill.goal.active {
+  color: var(--accent);
+}
+.pill.goal.complete {
+  color: var(--green);
+}
+.pill.goal.paused {
+  color: var(--text-2);
+}
+.pill.goal.blocked,
+.pill.goal.usageLimited,
+.pill.goal.budgetLimited,
+.pill.goal.stalled {
+  color: var(--orange);
+}
+.pill.goal.open {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 45%, transparent), 0 2px 10px color-mix(in srgb, var(--bg) 70%, transparent);
+}
+.goal-pulse {
+  animation: goal-pulse 1.8s var(--ease-in-out) infinite;
+}
+@keyframes goal-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+.goal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px 12px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.goal-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.goal-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-3);
+}
+.goal-dot.active {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-bg);
+}
+.goal-dot.complete {
+  background: var(--green);
+}
+.goal-dot.blocked,
+.goal-dot.usageLimited,
+.goal-dot.budgetLimited,
+.goal-dot.stalled {
+  background: var(--orange);
+}
+.goal-card-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-card-objective {
+  max-height: 168px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  font-size: 13px;
+  color: var(--text);
+}
+.goal-card-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.goal-card .ctx-bar {
+  margin: 0;
+}
+.goal-card-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.goal-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.goal-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--bg-hover);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+.goal-btn:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.goal-btn.primary {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.goal-btn.primary:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.goal-btn.danger {
+  margin-left: auto;
+  color: var(--text-2);
+}
+.goal-btn.danger:hover {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.input.prompt-area {
+  width: 100%;
+  min-height: 112px;
+  resize: vertical;
+  line-height: 1.55;
+  padding: 8px 10px;
+  font: inherit;
+}

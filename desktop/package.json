@@ -1,0 +1,8 @@
+{
+  "name": "super-codex-desktop",
+  "productName": "Super Codex",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop shell for Super Codex",
+  "main": "main.cjs"
+}

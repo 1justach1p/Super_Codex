@@ -1,0 +1,2023 @@
+/* Import conversations from other agents (components/importer). Tokens from base.css only;
+   the transcript preview mirrors the classes of chat.css under an `imp-` prefix. */
+
+/* ───────────── Shell ───────────── */
+.modal.imp-modal {
+  --imp-rail-w: 190px;
+  --imp-row-h: 54px;
+  /* Glyphs drawn on the accent fill, as on .btn.accent and .switch. */
+  --imp-on-accent: #fff;
+  position: relative;
+  width: min(980px, 100%);
+  height: min(640px, calc(100dvh - 48px));
+  max-height: none;
+  outline: none;
+}
+.imp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 12px 10px 16px;
+  flex: none;
+}
+.imp-head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  flex: none;
+}
+.imp-head .btn.ghost {
+  color: var(--text-2);
+}
+.imp-head .btn.ghost:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.imp-body {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--imp-rail-w) minmax(0, 1.12fr) minmax(0, 1fr);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.imp-modal.narrow .imp-body {
+  grid-template-columns: var(--imp-rail-w) minmax(0, 1fr);
+}
+.imp-panes {
+  display: contents;
+}
+.imp-body.busy .imp-rail,
+.imp-body.busy .imp-toolbar,
+.imp-body.busy .imp-listhead {
+  opacity: 0.55;
+  transition: opacity var(--t-med) ease;
+}
+
+/* ───────────── Source rail ───────────── */
+.imp-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 6px 10px;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--border);
+}
+.imp-rail-head {
+  padding: 4px 10px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+}
+.imp-src {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 8px 5px 9px;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: left;
+  flex: none;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) var(--ease-out);
+  animation: imp-rise 240ms var(--ease-out) backwards;
+  animation-delay: calc(min(var(--i, 0), 10) * 22ms);
+}
+.imp-src:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.imp-src:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.imp-src.on {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+.imp-src:disabled {
+  cursor: default;
+}
+.imp-src-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  flex: none;
+  color: var(--text-2);
+}
+.imp-src-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  line-height: 1.3;
+}
+.imp-src-label {
+  font-weight: 500;
+}
+.imp-src-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.imp-src.missing {
+  color: var(--text-3);
+}
+.imp-src.missing .imp-src-glyph {
+  color: var(--text-4);
+}
+.imp-src.missing .imp-src-label {
+  font-weight: 400;
+}
+.imp-src.broken .imp-src-sub,
+.imp-src-warn {
+  color: var(--orange);
+}
+.imp-src-count {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.imp-src-picked {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--accent-strong);
+  color: var(--imp-on-accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  animation: imp-pop 260ms var(--ease-spring) backwards;
+}
+.imp-src-skel {
+  pointer-events: none;
+  animation: imp-fade 240ms ease backwards;
+  animation-delay: calc(100ms + var(--i, 0) * 30ms);
+}
+.imp-rail-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.imp-rail-error > svg {
+  color: var(--orange);
+}
+
+/* ───────────── List pane ───────────── */
+.imp-listpane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+}
+.imp-modal.narrow .imp-listpane {
+  border-right: 0;
+}
+.imp-listpane > .empty {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 30px 22px;
+}
+.imp-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.imp-break {
+  overflow-wrap: anywhere;
+}
+
+.imp-intro-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 10px 10px 2px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--green-bg);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  flex: none;
+  animation: imp-rise 260ms var(--ease-out) backwards;
+}
+.imp-intro-note > svg {
+  color: var(--green);
+  margin-top: 2px;
+  flex: none;
+}
+.imp-link {
+  flex: none;
+  align-self: center;
+  color: var(--accent);
+  font-weight: 500;
+  padding: 2px 4px;
+  border-radius: 5px;
+}
+.imp-link:hover {
+  background: var(--accent-bg);
+}
+
+.imp-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 8px;
+  flex: none;
+}
+.imp-search {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 5px 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-3);
+  cursor: text;
+  transition: border-color var(--t-fast) ease, box-shadow var(--t-fast) ease;
+}
+.imp-search:hover {
+  border-color: color-mix(in srgb, var(--text-3) 60%, var(--border-strong));
+}
+.imp-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-bg);
+}
+.imp-search-input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+.imp-search-input::placeholder {
+  color: var(--text-3);
+}
+.imp-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+.imp-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg-active);
+  color: var(--text-2);
+  flex: none;
+  opacity: 0;
+  transform: scale(0.6);
+  pointer-events: none;
+  transition: opacity var(--t-fast) ease, transform var(--t-med) var(--ease-out), background var(--t-fast) ease;
+}
+.imp-search-clear.show {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+.imp-search-clear:hover {
+  color: var(--text);
+  background: var(--border-strong);
+}
+.imp-folder-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  max-width: 42%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 7px 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+.imp-folder-btn:hover:not(:disabled),
+.imp-folder-btn.open {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.imp-folder-btn.set {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-bg);
+}
+.imp-folder-btn:disabled {
+  opacity: 0.5;
+}
+.imp-caret {
+  flex: none;
+  color: var(--text-3);
+  transition: transform var(--t-med) var(--ease-out);
+}
+.open > .imp-caret {
+  transform: rotate(180deg);
+}
+
+/* Folder menu */
+.imp-folders-pop {
+  max-height: min(60vh, 440px);
+}
+.imp-fm-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 7px;
+  color: var(--text);
+  text-align: left;
+  outline: none;
+  transition: background 70ms ease;
+}
+.imp-fm-item > svg {
+  color: var(--text-3);
+  margin-top: 1px;
+  flex: none;
+}
+.imp-fm-item:hover,
+.imp-fm-item:focus-visible {
+  background: var(--bg-hover);
+}
+.imp-fm-item:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.imp-fm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.imp-fm-name {
+  font-size: 13px;
+  line-height: 1.35;
+}
+.imp-fm-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  /* Cut long paths at their start: the end is the part that tells folders apart. */
+  direction: rtl;
+  text-align: left;
+}
+.imp-fm-count {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin-top: 1px;
+}
+.imp-fm-check {
+  flex: none;
+  color: var(--accent);
+  margin-top: 1px;
+}
+.popover.sheet .imp-fm-item {
+  padding: 9px 12px;
+}
+.popover.sheet .imp-fm-name {
+  font-size: 15px;
+}
+
+/* List header */
+.imp-listhead {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 12px 0 16px;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.imp-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 0 1 auto;
+  height: 26px;
+  padding-right: 4px;
+  border-radius: 6px;
+  color: var(--text-2);
+  transition: color var(--t-fast) ease;
+}
+.imp-all:hover:not(:disabled) {
+  color: var(--text);
+}
+.imp-all:disabled {
+  opacity: 0.5;
+}
+.imp-listhead-count {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.imp-hide {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  max-width: 50%;
+  cursor: pointer;
+  color: var(--text-2);
+}
+.imp-hide .switch {
+  transform: scale(0.88);
+  transform-origin: right center;
+}
+/* A thin sweep under the header while a new query replaces the rows shown. */
+.imp-listpane:has(> .imp-list.stale) > .imp-listhead::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  width: 34%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: imp-sweep 1.1s var(--ease-in-out) infinite;
+}
+
+/* Check boxes */
+.imp-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4.5px;
+  border: 1.5px solid var(--border-strong);
+  background: transparent;
+  color: var(--imp-on-accent);
+  transition: background var(--t-fast) ease, border-color var(--t-fast) ease, transform var(--t-med) var(--ease-spring);
+}
+.imp-check > svg {
+  transform: scale(0);
+  transition: transform var(--t-med) var(--ease-spring);
+}
+.imp-check.on,
+.imp-check.mixed {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+.imp-check.on > svg,
+.imp-check.mixed > svg {
+  transform: none;
+}
+.imp-row:hover .imp-check:not(.on),
+.imp-all:hover .imp-check:not(.on):not(.mixed),
+.imp-more-opt:hover .imp-check:not(.on),
+.imp-pv-select:hover .imp-check:not(.on) {
+  border-color: var(--text-3);
+}
+.imp-row-check:active .imp-check,
+.imp-all:active .imp-check {
+  transform: scale(0.86);
+}
+
+/* The list itself */
+.imp-list {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  outline: none;
+  scrollbar-gutter: stable;
+}
+.imp-list > .empty {
+  min-height: 100%;
+  padding: 30px 22px;
+}
+.imp-list-inner {
+  position: relative;
+  margin-top: 4px;
+  transition: opacity var(--t-med) ease;
+}
+.imp-list.stale .imp-list-inner {
+  opacity: 0.5;
+}
+.imp-row {
+  position: absolute;
+  left: 6px;
+  right: 4px;
+  height: calc(var(--imp-row-h) - 2px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 0 2px;
+  border-radius: 9px;
+  color: var(--text);
+  cursor: default;
+  contain: layout style;
+  transition: background var(--t-fast) ease, box-shadow var(--t-fast) ease;
+}
+.imp-row:hover {
+  background: var(--bg-hover);
+}
+.imp-row.checked {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.imp-row.previewing {
+  background: var(--bg-active);
+}
+.imp-row.checked.previewing {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.imp-list.kb-nav:focus .imp-row.cursor {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.imp-row.in-stagger {
+  animation: imp-rise 220ms var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 16ms);
+}
+.imp-row.in-fade {
+  animation: imp-fade 220ms ease backwards;
+}
+.imp-row-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  width: 30px;
+  flex: none;
+  cursor: pointer;
+}
+.imp-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.imp-row-top {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.imp-row-title {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.imp-row.imported .imp-row-title {
+  color: var(--text-2);
+}
+.imp-row-time {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.imp-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 18px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow: hidden;
+}
+.imp-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 46%;
+  height: 18px;
+  padding: 0 6px 0 5px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+  color: var(--text-2);
+}
+.imp-folder > svg {
+  color: var(--text-3);
+}
+.imp-meta-n {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+.imp-size {
+  color: var(--orange);
+}
+.imp-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 36%;
+}
+.imp-tag {
+  flex: none;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-active);
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+.imp-imported {
+  display: inline-grid;
+  flex: none;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--green-bg);
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 500;
+  overflow: hidden;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+.imp-imported > span {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  transition: opacity var(--t-fast) ease, transform var(--t-med) var(--ease-out);
+}
+.imp-imported-b {
+  opacity: 0;
+  transform: translateY(5px);
+}
+.imp-row:hover .imp-imported {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.imp-row:hover .imp-imported-a {
+  opacity: 0;
+  transform: translateY(-5px);
+}
+.imp-row:hover .imp-imported-b {
+  opacity: 1;
+  transform: none;
+}
+.imp-row.imported.in-fade .imp-imported,
+.imp-row.imported .imp-imported {
+  animation: imp-pop 300ms var(--ease-spring) backwards;
+}
+.imp-row-skel {
+  pointer-events: none;
+  animation: imp-fade 240ms ease backwards;
+  animation-delay: calc(120ms + var(--i, 0) * 24ms);
+}
+.imp-row-skel .imp-row-top,
+.imp-row-skel .imp-row-meta {
+  justify-content: space-between;
+  align-items: center;
+}
+.imp-row-error {
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.imp-row-error > svg {
+  color: var(--red);
+  flex: none;
+}
+
+/* Skeletons */
+.imp-skel {
+  display: block;
+  border-radius: 5px;
+  background: linear-gradient(90deg, var(--bg-hover) 0%, var(--bg-hover) 30%, var(--bg-active) 50%, var(--bg-hover) 70%, var(--bg-hover) 100%);
+  background-size: 260% 100%;
+  animation: imp-shimmer 1.5s linear infinite;
+}
+.imp-skel-line {
+  height: 10px;
+}
+.imp-skel-line.sm {
+  height: 8px;
+}
+.imp-skel-box {
+  width: 16px;
+  height: 16px;
+  border-radius: 4.5px;
+}
+.imp-skel-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  flex: none;
+}
+.imp-skel-bubble {
+  height: 34px;
+  border-radius: 16px;
+  align-self: flex-end;
+}
+.imp-src-skel .imp-skel-line {
+  height: 9px;
+}
+
+/* ───────────── Preview ───────────── */
+.imp-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-pop);
+}
+.imp-preview.placeholder {
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+}
+.imp-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 330px;
+  text-align: center;
+  animation: imp-rise 320ms var(--ease-out) 80ms backwards;
+}
+.imp-intro-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: var(--green-bg);
+  color: var(--green);
+  margin-bottom: 2px;
+}
+.imp-intro-text {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.imp-intro-hint {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.imp-keys {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 14px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.imp-keys .kbd {
+  margin-right: 2px;
+}
+
+.imp-preview.drill {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: var(--imp-rail-w);
+  z-index: 5;
+  box-shadow: -1px 0 0 var(--border);
+  animation: imp-drill-in 240ms var(--ease-out) backwards;
+}
+.imp-preview.drill.leaving {
+  animation: imp-drill-out 170ms ease-in both;
+}
+.imp-pv-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px 10px 16px;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+}
+.imp-pv-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  height: 28px;
+  margin: -4px 0 0 -6px;
+  padding: 0 8px 0 4px;
+  border-radius: 7px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background var(--t-fast) ease;
+}
+.imp-pv-back:hover {
+  background: var(--accent-bg);
+}
+.imp-pv-titlerow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.imp-pv-title {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.imp-pv-open {
+  flex: none;
+}
+.imp-pv-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background var(--t-fast) ease, border-color var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) var(--ease-out);
+}
+.imp-pv-select:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.imp-pv-select:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.imp-pv-select.on {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.imp-pv-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.imp-pv-meta .imp-folder {
+  max-width: 100%;
+}
+.imp-pv-meta .imp-model {
+  max-width: 100%;
+}
+.imp-pv-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.imp-pv-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.imp-pv-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+.imp-pv-scroll > .empty {
+  min-height: 100%;
+}
+.imp-pv-body {
+  padding: 14px 14px 26px 16px;
+  font-size: calc(var(--font-size) * 0.96);
+  animation: imp-fade 200ms ease backwards;
+}
+.imp-pv-trunc {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.imp-pv-trunc > svg {
+  flex: none;
+}
+.imp-pv-first {
+  margin-bottom: 16px;
+  padding: 2px 0 2px 11px;
+  border-left: 2px solid var(--border-strong);
+}
+.imp-pv-first-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+  margin-bottom: 3px;
+}
+.imp-pv-first-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.imp-pv-skel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 18px 16px;
+  animation: imp-fade 240ms ease 140ms backwards;
+}
+
+/* ───────────── Read-only transcript (mirrors chat.css) ───────────── */
+.imp-transcript {
+  display: flex;
+  flex-direction: column;
+}
+.imp-transcript .md-fileref {
+  cursor: text;
+}
+.imp-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-bottom: 12px;
+}
+.imp-user {
+  display: flex;
+  justify-content: flex-end;
+  margin: 4px 0 6px;
+}
+.imp-user-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 88%;
+  min-width: 0;
+}
+.imp-bubble {
+  position: relative;
+  background: var(--bubble);
+  border-radius: 18px;
+  padding: 8px 14px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.imp-bubble.clamped {
+  max-height: 220px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 70%, transparent);
+  mask-image: linear-gradient(#000 70%, transparent);
+}
+.imp-bubble-more {
+  position: absolute;
+  right: 10px;
+  bottom: 6px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--bg-pop);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 18px;
+}
+.imp-bubble:not(.clamped) .imp-bubble-more {
+  position: static;
+  display: inline-block;
+  margin-left: 8px;
+}
+.imp-attach {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.imp-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--bg-hover);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.imp-assistant {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.imp-tool {
+  min-width: 0;
+}
+.imp-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 24px;
+  padding: 1px 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+}
+.imp-tool-row.clickable {
+  cursor: pointer;
+}
+.imp-tool-icon {
+  flex: none;
+  color: var(--text-3);
+  transition: color var(--t-fast) ease;
+}
+.imp-tool-name {
+  flex: none;
+  font-weight: 500;
+  color: var(--text-2);
+  transition: color var(--t-fast) ease;
+}
+.imp-tool-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--text-3);
+  transition: color var(--t-fast) ease;
+}
+.imp-tool-row.clickable:hover .imp-tool-title,
+.imp-tool-row.clickable:hover .imp-tool-icon {
+  color: var(--text-2);
+}
+.imp-tool-row.clickable:hover .imp-tool-name {
+  color: var(--text);
+}
+.imp-tool-meta {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.imp-tool-chev {
+  flex: none;
+  color: var(--text-4);
+  opacity: 0;
+  transition: transform var(--t-med) var(--ease-out), opacity var(--t-fast) ease;
+}
+.imp-tool-chev.open {
+  transform: rotate(90deg);
+  opacity: 1;
+}
+.imp-tool-row:hover .imp-tool-chev,
+.imp-rule-line:hover .imp-tool-chev,
+.imp-tool-row:focus-visible .imp-tool-chev {
+  opacity: 1;
+}
+.imp-tool.failed .imp-tool-icon {
+  color: var(--red);
+}
+.imp-tool.muted .imp-tool-title {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-4);
+}
+.imp-tool-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 0 8px 22px;
+}
+.imp-tool-body.reasoning {
+  color: var(--text-2);
+  font-size: 0.94em;
+  border-left: 2px solid var(--border);
+  margin-left: 6px;
+  padding-left: 14px;
+}
+.imp-tool-body.reasoning .md {
+  color: var(--text-2);
+}
+.imp-cmd,
+.imp-out {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--code-block);
+  box-shadow: inset 0 0 0 1px var(--border);
+  font-family: var(--font-mono);
+  font-size: calc(var(--code-font-size) - 0.5px);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.imp-out {
+  max-height: 280px;
+  overflow: auto;
+  color: var(--text-2);
+}
+.imp-out.err {
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+.imp-tool-empty {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.imp-diff {
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.imp-diff .diff {
+  border-radius: 0;
+}
+.imp-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 30px;
+  padding: 0 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.imp-todo {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  box-shadow: inset 0 0 0 1px var(--border);
+  font-size: 13px;
+}
+.imp-todo-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.imp-todo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.imp-todo-row svg {
+  margin-top: 2px;
+  flex: none;
+  color: var(--text-3);
+}
+.imp-todo-row.completed {
+  color: var(--text-3);
+  text-decoration: line-through;
+  text-decoration-color: var(--text-4);
+}
+.imp-todo-row.completed svg {
+  color: var(--green);
+}
+.imp-todo-row.in_progress svg {
+  color: var(--accent);
+}
+.imp-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.imp-notice svg {
+  margin-top: 2px;
+  flex: none;
+}
+.imp-notice.warn svg {
+  color: var(--orange);
+}
+.imp-notice.error {
+  color: var(--text);
+}
+.imp-notice.error svg {
+  color: var(--red);
+}
+.imp-rule-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.imp-rule-line .rule,
+.imp-turn-end .rule {
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--border);
+}
+.imp-turn-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 2px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.imp-turn-end.interrupted .imp-turn-end-label {
+  color: var(--orange);
+}
+.imp-turn-end.failed .imp-turn-end-label {
+  color: var(--red);
+}
+.imp-turn-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--red-bg);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.imp-turn-error > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--red);
+}
+.imp-transcript-more {
+  height: 40px;
+}
+
+/* ───────────── Result ───────────── */
+.imp-result-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  justify-content: center;
+  overflow-y: auto;
+  background: var(--bg-pop);
+  animation: imp-cover 260ms var(--ease-out) backwards;
+}
+.imp-result {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: min(640px, 100%);
+  padding: 28px 24px 24px;
+}
+.imp-result-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.imp-result-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  border-radius: 50%;
+  animation: imp-pop 380ms var(--ease-spring) 60ms backwards;
+}
+.imp-result-icon.ok {
+  background: var(--green-bg);
+  color: var(--green);
+}
+.imp-result-icon.warn {
+  background: var(--orange-bg);
+  color: var(--orange);
+}
+.imp-result-icon.bad {
+  background: var(--red-bg);
+  color: var(--red);
+}
+.imp-result-title {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+.imp-result-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.imp-result-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.imp-stat {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--bg-active);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.imp-stat.ok {
+  background: var(--green-bg);
+  color: var(--green);
+}
+.imp-stat.bad {
+  background: var(--red-bg);
+  color: var(--red);
+}
+.imp-result-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--red-bg);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.imp-result-error > svg {
+  color: var(--red);
+  flex: none;
+  margin-top: 2px;
+}
+.imp-result-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.imp-rs {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  animation: imp-rise 260ms var(--ease-out) backwards;
+  animation-delay: calc(80ms + var(--i, 0) * 50ms);
+}
+.imp-rs-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 4px 6px 4px 4px;
+}
+.imp-rs-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px 0 6px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  transition: background var(--t-fast) ease;
+}
+.imp-rs-toggle:hover {
+  background: var(--bg-hover);
+}
+.imp-rs-chev {
+  color: var(--text-3);
+  transition: transform var(--t-med) var(--ease-out);
+}
+.imp-rs.open .imp-rs-chev {
+  transform: rotate(90deg);
+}
+.imp-rs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 6px 8px;
+  max-height: 232px;
+  overflow-y: auto;
+}
+.imp-ri {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 5px 4px 5px 8px;
+  border-radius: 7px;
+}
+.imp-ri:hover {
+  background: var(--bg-hover);
+}
+.imp-ri-icon {
+  flex: none;
+  color: var(--text-3);
+}
+.imp-ri-icon.ok {
+  color: var(--green);
+}
+.imp-ri-icon.bad {
+  color: var(--red);
+}
+.imp-ri-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.imp-ri-title {
+  font-size: 13px;
+}
+.imp-ri-reason {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.imp-ri-ws {
+  font-size: 11.5px;
+  max-width: 100%;
+}
+.imp-ri-open {
+  flex: none;
+}
+.imp-result-note {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 0 2px;
+}
+
+/* ───────────── Drop target ───────────── */
+.imp-drop {
+  position: absolute;
+  inset: 6px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed color-mix(in srgb, var(--accent) 70%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-pop) 86%, transparent);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  pointer-events: none;
+  animation: imp-fade 150ms ease backwards;
+}
+.imp-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  color: var(--accent);
+  animation: imp-pop 260ms var(--ease-spring) backwards;
+}
+.imp-drop-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.imp-drop-text {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+/* ───────────── Footer ───────────── */
+.imp-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 60px;
+  padding: 10px 14px 11px 16px;
+  flex: none;
+  animation: imp-fade 200ms ease backwards;
+}
+.imp-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+}
+.imp-target-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.imp-ws {
+  width: 168px;
+  height: 30px;
+  font-size: 12.5px;
+  animation: imp-slide-x 200ms var(--ease-out) backwards;
+}
+.imp-modal.narrow .imp-target-label {
+  display: none;
+}
+.imp-modal.narrow .imp-ws {
+  width: 136px;
+}
+.imp-target-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+  cursor: help;
+  transition: color var(--t-fast) ease;
+}
+.imp-target-hint:hover {
+  color: var(--text-2);
+}
+.imp-foot-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.imp-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.imp-summary.none {
+  color: var(--text-3);
+}
+.imp-summary-clear {
+  color: var(--text-3);
+}
+.imp-go {
+  min-width: 92px;
+}
+.imp-more-btn {
+  position: relative;
+  gap: 4px;
+  color: var(--text-2);
+  flex: none;
+}
+.imp-more-btn:hover:not(:disabled),
+.imp-more-btn.open {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.imp-more-btn.on {
+  color: var(--accent);
+}
+.imp-more-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: imp-pop 260ms var(--ease-spring) backwards;
+}
+.imp-more {
+  padding: 5px;
+}
+.imp-more-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background 70ms ease;
+}
+.imp-more-opt:hover {
+  background: var(--bg-hover);
+}
+.imp-more-opt .imp-check {
+  margin-top: 1px;
+}
+.imp-more-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* Progress */
+.imp-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.imp-progress-top {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.imp-progress-label {
+  font-weight: 600;
+  min-width: 0;
+}
+.imp-progress-count {
+  margin-left: auto;
+  flex: none;
+  color: var(--text-3);
+}
+.imp-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 6px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+.imp-bar > span {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transform-origin: left center;
+  transition: transform 260ms var(--ease-out);
+}
+.imp-bar-fill {
+  background: var(--accent-strong);
+}
+.imp-bar-next {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 22%, transparent) 0%, color-mix(in srgb, var(--accent) 45%, transparent) 50%, color-mix(in srgb, var(--accent) 22%, transparent) 100%);
+  background-size: 200% 100%;
+  animation: imp-shimmer 1.3s linear infinite;
+}
+.imp-bar.indeterminate .imp-bar-fill {
+  right: auto;
+  width: 34%;
+  animation: imp-indet 1.3s var(--ease-in-out) infinite;
+}
+.imp-progress-current {
+  font-size: 12px;
+  color: var(--text-3);
+  min-height: 17px;
+}
+
+/* ───────────── Phones: a full-height sheet with drill-in pages ───────────── */
+.modal-backdrop.imp-backdrop.mobile {
+  padding: 0;
+  align-items: stretch;
+}
+.modal.imp-modal.mobile {
+  --imp-row-h: 64px;
+  width: 100%;
+  height: 100dvh;
+  border-radius: 0;
+  box-shadow: none;
+  padding-top: var(--safe-top);
+  animation: imp-sheet-up 300ms var(--ease-out) backwards;
+}
+.imp-modal.mobile .imp-head {
+  padding: 8px 8px 8px 14px;
+}
+.imp-modal.mobile .modal-title {
+  font-size: 16px;
+}
+.imp-modal.mobile .imp-body {
+  display: flex;
+  flex-direction: column;
+}
+.imp-rail.chips {
+  flex: none;
+  flex-direction: row;
+  gap: 6px;
+  padding: 9px 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: transparent;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.imp-rail.chips::-webkit-scrollbar {
+  display: none;
+}
+.imp-rail.chips .imp-src {
+  width: auto;
+  height: 32px;
+  min-height: 0;
+  gap: 6px;
+  padding: 0 11px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  font-size: 13.5px;
+}
+.imp-rail.chips .imp-src.on {
+  border-color: color-mix(in srgb, var(--text) 32%, transparent);
+}
+.imp-rail.chips .imp-src.missing {
+  border-style: dashed;
+}
+.imp-rail.chips .imp-src-text {
+  flex: none;
+}
+.imp-rail.chips .imp-src-glyph {
+  width: auto;
+}
+.imp-rail.chips .imp-rail-error {
+  flex-direction: row;
+  align-items: center;
+  padding: 0;
+  width: 100%;
+}
+.imp-modal.mobile .imp-listpane {
+  flex: 1 1 0;
+  border-right: 0;
+}
+.imp-modal.mobile .imp-preview.drill {
+  left: 0;
+  box-shadow: none;
+}
+.imp-modal.mobile .imp-toolbar {
+  padding: 10px 12px 8px;
+}
+.imp-modal.mobile .imp-search,
+.imp-modal.mobile .imp-folder-btn {
+  height: 36px;
+}
+.imp-modal.mobile .imp-search-input,
+.imp-modal.mobile .imp-ws {
+  font-size: 16px;
+}
+.imp-modal.mobile .imp-listhead {
+  height: 40px;
+  padding: 0 12px 0 18px;
+  font-size: 13px;
+}
+.imp-modal.mobile .imp-row {
+  left: 4px;
+  right: 4px;
+}
+.imp-modal.mobile .imp-row-check {
+  width: 40px;
+}
+.imp-modal.mobile .imp-row-title {
+  font-size: 14.5px;
+}
+.imp-modal.mobile .imp-row-meta,
+.imp-modal.mobile .imp-row-time {
+  font-size: 12px;
+}
+.imp-modal.mobile .imp-check {
+  width: 18px;
+  height: 18px;
+}
+.imp-modal.mobile .imp-pv-head {
+  padding: 10px 14px 10px;
+}
+.imp-modal.mobile .imp-pv-title {
+  font-size: 16px;
+}
+.imp-modal.mobile .imp-pv-select {
+  height: 32px;
+}
+.imp-modal.mobile .imp-foot {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px calc(10px + var(--safe-bottom));
+}
+.imp-modal.mobile .imp-target {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+}
+.imp-modal.mobile .imp-target .seg {
+  display: flex;
+  flex: 1 1 100%;
+}
+.imp-modal.mobile .imp-target .seg > button {
+  flex: 1 1 0;
+  height: 30px;
+  padding: 0 6px;
+}
+.imp-modal.mobile .imp-ws {
+  width: 100%;
+  height: 36px;
+}
+.imp-modal.mobile .imp-foot-end {
+  flex: 1 1 100%;
+}
+.imp-modal.mobile .imp-foot .btn {
+  height: 38px;
+}
+.imp-modal.mobile .imp-foot .btn.sm {
+  height: 32px;
+}
+.imp-modal.mobile .imp-summary {
+  margin-right: auto;
+  font-size: 13px;
+}
+.imp-modal.mobile .imp-result {
+  padding: 22px 16px 20px;
+}
+
+/* ───────────── Motion ───────────── */
+@keyframes imp-rise {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes imp-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes imp-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes imp-shimmer {
+  from {
+    background-position: 130% 0;
+  }
+  to {
+    background-position: -130% 0;
+  }
+}
+@keyframes imp-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+@keyframes imp-indet {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+@keyframes imp-drill-in {
+  from {
+    opacity: 0;
+    transform: translateX(26px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes imp-drill-out {
+  to {
+    opacity: 0;
+    transform: translateX(26px);
+  }
+}
+@keyframes imp-cover {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes imp-slide-x {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes imp-sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .imp-modal *,
+  .imp-modal,
+  .imp-folders-pop *,
+  .imp-more-pop * {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+  /* Loading stays visible without movement. */
+  .imp-skel,
+  .imp-bar-next {
+    animation: none !important;
+  }
+  .imp-bar.indeterminate .imp-bar-fill {
+    animation: none !important;
+    width: 100%;
+    opacity: 0.45;
+  }
+  .imp-listpane:has(> .imp-list.stale) > .imp-listhead::after {
+    animation: none !important;
+    width: 100%;
+    opacity: 0.4;
+  }
+}

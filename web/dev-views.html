@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#181818" />
+    <title>Super Codex — views (dev)</title>
+    <style>
+      .dev-app { display: flex; height: 100%; }
+      .dev-side { width: var(--sidebar-w); flex: none; background: var(--bg-side); border-right: 1px solid var(--border); padding: 10px; display: flex; flex-direction: column; gap: 4px; z-index: 50; }
+      .dev-side button { text-align: left; padding: 6px 10px; border-radius: 7px; color: var(--text-2); }
+      .dev-side button.on, .dev-side button:hover { background: var(--bg-hover); color: var(--text); }
+      .dev-side hr { border: 0; border-top: 1px solid var(--border); width: 100%; margin: 8px 0; }
+      .dev-main { flex: 1; min-width: 0; height: 100%; }
+      .dev-chat { padding: 60px 24px; color: var(--text-2); text-align: center; }
+      @media (max-width: 760px) {
+        .dev-side { position: fixed; inset: 0 auto 0 0; width: 280px; box-shadow: var(--shadow-pop); }
+        .dev-backdrop { position: fixed; inset: 0; background: var(--backdrop); z-index: 40; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/dev/views.tsx"></script>
+  </body>
+</html>

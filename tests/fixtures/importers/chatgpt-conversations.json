@@ -1,0 +1,28 @@
+[
+  {
+    "title": "Synthetic ChatGPT chat",
+    "create_time": 1767348000.5,
+    "update_time": 1767348100.0,
+    "conversation_id": "cg-conv-1",
+    "current_node": "n4",
+    "mapping": {
+      "root": { "id": "root", "message": null, "parent": null, "children": ["n1"] },
+      "n1": { "id": "n1", "parent": "root", "children": ["n2", "n2b"], "message": { "id": "n1", "author": { "role": "user" }, "create_time": 1767348001, "content": { "content_type": "text", "parts": ["What is 2+2?"] } } },
+      "n2b": { "id": "n2b", "parent": "n1", "children": [], "message": { "id": "n2b", "author": { "role": "assistant" }, "create_time": 1767348002, "content": { "content_type": "text", "parts": ["An abandoned answer"] } } },
+      "n2": { "id": "n2", "parent": "n1", "children": ["n3"], "message": { "id": "n2", "author": { "role": "assistant" }, "recipient": "python", "create_time": 1767348003, "content": { "content_type": "code", "text": "print(2+2)" }, "metadata": { "model_slug": "gpt-4o" } } },
+      "n3": { "id": "n3", "parent": "n2", "children": ["n4"], "message": { "id": "n3", "author": { "role": "tool", "name": "python" }, "create_time": 1767348004, "content": { "content_type": "execution_output", "text": "4" } } },
+      "n4": { "id": "n4", "parent": "n3", "children": [], "message": { "id": "n4", "author": { "role": "assistant" }, "create_time": 1767348005, "content": { "content_type": "text", "parts": ["It is 4."] }, "metadata": { "model_slug": "gpt-4o" } } }
+    }
+  },
+  {
+    "title": "Second chat",
+    "create_time": 1767349000,
+    "update_time": 1767349010,
+    "id": "cg-conv-2",
+    "current_node": "m2",
+    "mapping": {
+      "m1": { "id": "m1", "parent": null, "children": ["m2"], "message": { "id": "m1", "author": { "role": "user" }, "create_time": 1767349001, "content": { "content_type": "text", "parts": ["Bonjour"] } } },
+      "m2": { "id": "m2", "parent": "m1", "children": [], "message": { "id": "m2", "author": { "role": "assistant" }, "create_time": 1767349002, "content": { "content_type": "text", "parts": ["Salut !"] } } }
+    }
+  }
+]

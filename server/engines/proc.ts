@@ -1,0 +1,328 @@
+import { spawn } from 'node:child_process';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Settings } from '../../shared/types.ts';
+import { APP_ROOT } from '../paths.ts';
+import { errMessage, isWindows, which } from '../util.ts';
+
+// Helpers shared by the engines that drive an official CLI as a child process.
+
+export interface ResolvedCli {
+  file: string;
+  /** Arguments that must precede the caller's own (e.g. the script path when run through node). */
+  prefix: string[];
+  /** The path the command resolved to, for display. */
+  resolved: string;
+}
+
+/**
+ * Locate a CLI and work out how to start it without a shell.
+ * On Windows, npm installs `.cmd` shims that Node refuses to spawn directly; we read the shim
+ * to find the JavaScript entry point and run that with our own Node instead.
+ */
+/** CLIs that are not on PATH but ship inside their vendor's desktop app, under another file name. */
+function bundledCli(command: string): string | undefined {
+  const name = path.basename(command).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+  const candidates: string[] = [];
+  const localAppData = process.env.LOCALAPPDATA;
+  if (name === 'opencode' && isWindows && localAppData) candidates.push(path.join(localAppData, 'Programs', '@opencode-aidesktop', 'resources', 'opencode-cli.exe'));
+  return candidates.find((c) => fs.existsSync(c));
+}
+
+export function resolveCli(command: string, extraDirs: string[] = []): ResolvedCli | undefined {
+  const local = path.join(APP_ROOT, 'node_modules', '.bin');
+  const found = path.isAbsolute(command) && fs.existsSync(command) ? command : (which(command, [...extraDirs, local]) ?? bundledCli(command));
+  if (!found) return undefined;
+  if (!isWindows) return { file: found, prefix: [], resolved: found };
+  const ext = path.extname(found).toLowerCase();
+  if (ext === '.exe' || ext === '.com') return { file: found, prefix: [], resolved: found };
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return { file: process.execPath, prefix: [found], resolved: found };
+  // npm shim (`foo.cmd`, or the extensionless sh script next to it).
+  const cmdFile = ext === '.cmd' || ext === '.bat' ? found : fs.existsSync(`${found}.cmd`) ? `${found}.cmd` : undefined;
+  if (cmdFile) {
+    try {
+      const text = fs.readFileSync(cmdFile, 'utf8');
+      const m = text.match(/"%(?:~dp0|dp0%)\\?([^"]+?\.(?:c?js|mjs))"/i) ?? text.match(/%~dp0\\?([^\s"]+?\.(?:c?js|mjs))/i);
+      if (m) {
+        const script = path.resolve(path.dirname(cmdFile), m[1]);
+        if (fs.existsSync(script)) return { file: process.execPath, prefix: [script], resolved: script };
+      }
+      const exe = text.match(/"%(?:~dp0|dp0%)\\?([^"]+?\.exe)"/i);
+      if (exe) {
+        const target = path.resolve(path.dirname(cmdFile), exe[1]);
+        if (fs.existsSync(target)) return { file: target, prefix: [], resolved: target };
+      }
+    } catch {
+      /* fall through to the shell */
+    }
+    // Last resort: let cmd.exe interpret the shim.
+    return { file: process.env.ComSpec || 'cmd.exe', prefix: ['/d', '/s', '/c', cmdFile], resolved: cmdFile };
+  }
+  return { file: found, prefix: [], resolved: found };
+}
+
+export function spawnCli(cli: ResolvedCli, args: string[], opts: SpawnOptions = {}): ChildProcess {
+  return spawn(cli.file, [...cli.prefix, ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], ...opts });
+}
+
+/** Run a CLI briefly and capture its output (version checks and the like). */
+export function runCli(cli: ResolvedCli, args: string[], opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv; cwd?: string } = {}): Promise<{ code: number | null; out: string; err: string }> {
+  return new Promise((resolve) => {
+    let out = '';
+    let err = '';
+    let proc: ChildProcess;
+    try {
+      proc = spawnCli(cli, args, { env: opts.env, cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      resolve({ code: null, out: '', err: errMessage(e) });
+      return;
+    }
+    const timer = setTimeout(() => proc.kill(), opts.timeoutMs ?? 15_000);
+    proc.stdout?.on('data', (d: Buffer) => (out += d.toString('utf8')));
+    proc.stderr?.on('data', (d: Buffer) => (err += d.toString('utf8')));
+    proc.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ code: null, out, err: err + e.message });
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, out, err });
+    });
+  });
+}
+
+/**
+ * Environment for a child CLI: the user's environment, minus the variables matching `strip`,
+ * with the app's proxy setting applied and `extra` on top (undefined removes a variable).
+ */
+export function childEnv(settings: Settings, extra: Record<string, string | undefined> = {}, strip: RegExp[] = []): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined || strip.some((re) => re.test(k))) continue;
+    env[k] = v;
+  }
+  const proxyVars = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+  if (settings.proxy.mode === 'none') for (const k of proxyVars) delete env[k];
+  else if (settings.proxy.mode === 'custom' && settings.proxy.url) {
+    for (const k of proxyVars) delete env[k];
+    env.HTTP_PROXY = settings.proxy.url;
+    env.HTTPS_PROXY = settings.proxy.url;
+  }
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
+export class RpcError extends Error {
+  code: number;
+  data?: unknown;
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.name = 'RpcError';
+    this.code = code;
+    this.data = data;
+  }
+}
+
+export interface RpcPeerOptions {
+  name: string;
+  /** Add `"jsonrpc": "2.0"` to outgoing messages (ACP requires it; the Codex app-server omits it). */
+  jsonrpc?: boolean;
+  onNotification(method: string, params: any): void;
+  /** Requests initiated by the child; the returned value becomes the result, a thrown RpcError the error. */
+  onRequest(method: string, params: any): Promise<unknown> | unknown;
+  onExit(code: number | null, stderrTail: string): void;
+  onStderr?(line: string): void;
+}
+
+/**
+ * Protocol trace for working out what an agent really sends: set `SUPER_CODEX_RPC_TRACE` to a
+ * file path and every message to and from the official CLIs is appended to it, one per line.
+ * Credentials never reach the file, and long strings are cut, so it stays readable.
+ */
+const TRACE_FILE = process.env.SUPER_CODEX_RPC_TRACE?.trim() || '';
+const SECRET_KEY = /api[-_]?key|authori[sz]ation|secret|passw(or)?d|cookie|credential|token/i;
+/** Token *counts* (`inputTokens`, `max_tokens`) are numbers, not secrets. */
+const isCount = (key: string, value: unknown) => typeof value === 'number' && /tokens$/i.test(key);
+
+/** `sent` is true for what goes to the agent: only there does `_meta` carry an API key. */
+export function redactForTrace(value: unknown, sent = false, depth = 0): unknown {
+  if (typeof value === 'string') return value.length > 600 ? `${value.slice(0, 600)}… (${value.length} chars)` : value;
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 12) return '…';
+  if (Array.isArray(value)) {
+    const shown = value.slice(0, 40).map((v) => redactForTrace(v, sent, depth + 1));
+    return value.length > 40 ? [...shown, `… (${value.length} items)`] : shown;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    // `env` holds a launch environment; `_meta` is where an API key travels during `authenticate`.
+    const secret = (SECRET_KEY.test(k) && !isCount(k, v)) || k === 'env' || (sent && k === '_meta');
+    if (secret) out[k] = v === undefined || v === null ? v : '[redacted]';
+    else out[k] = redactForTrace(v, sent, depth + 1);
+  }
+  return out;
+}
+
+function trace(name: string, dir: '>' | '<', msg: unknown): void {
+  if (!TRACE_FILE) return;
+  try {
+    fs.appendFileSync(TRACE_FILE, `${new Date().toISOString()} ${name} ${dir} ${JSON.stringify(redactForTrace(msg, dir === '>'))}\n`);
+  } catch {
+    /* a trace must never break the conversation */
+  }
+}
+
+/** Newline-delimited JSON-RPC 2.0 over a child process's stdio, in both directions. */
+export class RpcPeer {
+  private nextId = 1;
+  private pending = new Map<number | string, { resolve(v: any): void; reject(e: Error): void; timer?: NodeJS.Timeout; method: string }>();
+  private buf = '';
+  private stderrTail = '';
+  private closed = false;
+  readonly proc: ChildProcess;
+  private readonly opts: RpcPeerOptions;
+
+  constructor(proc: ChildProcess, opts: RpcPeerOptions) {
+    this.proc = proc;
+    this.opts = opts;
+    const dec = new TextDecoder('utf-8');
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      this.buf += dec.decode(chunk, { stream: true });
+      let nl: number;
+      while ((nl = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        if (line) this.handleLine(line);
+      }
+    });
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const s = chunk.toString('utf8');
+      this.stderrTail = (this.stderrTail + s).slice(-4000);
+      if (opts.onStderr) for (const l of s.split(/\r?\n/)) if (l.trim()) opts.onStderr(l);
+    });
+    const end = (code: number | null) => {
+      if (this.closed) return;
+      this.closed = true;
+      for (const p of this.pending.values()) {
+        if (p.timer) clearTimeout(p.timer);
+        p.reject(new Error(`${opts.name} exited${code === null ? '' : ` with code ${code}`} while waiting for ${p.method}${this.stderrTail.trim() ? `: ${this.stderrTail.trim().split('\n').slice(-3).join(' | ')}` : ''}`));
+      }
+      this.pending.clear();
+      opts.onExit(code, this.stderrTail);
+    };
+    proc.on('error', (e) => {
+      this.stderrTail += `\n${e.message}`;
+      end(null);
+    });
+    proc.on('close', (code) => end(code));
+    proc.stdin?.on('error', () => {});
+  }
+
+  get alive(): boolean {
+    return !this.closed && this.proc.exitCode === null;
+  }
+
+  private handleLine(line: string): void {
+    let msg: any;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      // Some CLIs print banners on stdout before speaking the protocol.
+      this.opts.onStderr?.(line);
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+    trace(this.opts.name, '<', msg);
+    if (msg.method !== undefined) {
+      if (msg.id !== undefined && msg.id !== null) {
+        Promise.resolve()
+          .then(() => this.opts.onRequest(msg.method, msg.params))
+          .then((result) => this.write({ id: msg.id, result: result ?? null }))
+          .catch((e) => this.write({ id: msg.id, error: { code: e instanceof RpcError ? e.code : -32603, message: errMessage(e), data: e instanceof RpcError ? e.data : undefined } }));
+      } else {
+        try {
+          this.opts.onNotification(msg.method, msg.params);
+        } catch (e) {
+          console.error(`[${this.opts.name}] notification handler failed:`, errMessage(e));
+        }
+      }
+      return;
+    }
+    const p = this.pending.get(msg.id);
+    if (!p) return;
+    this.pending.delete(msg.id);
+    if (p.timer) clearTimeout(p.timer);
+    if (msg.error) p.reject(new RpcError(msg.error.code ?? -32000, msg.error.message ?? 'Request failed', msg.error.data));
+    else p.resolve(msg.result);
+  }
+
+  private write(msg: Record<string, unknown>): void {
+    if (!this.alive || !this.proc.stdin?.writable) return;
+    trace(this.opts.name, '>', msg);
+    this.proc.stdin.write(JSON.stringify(this.opts.jsonrpc ? { jsonrpc: '2.0', ...msg } : msg) + '\n');
+  }
+
+  request<T = any>(method: string, params?: unknown, timeoutMs = 0): Promise<T> {
+    if (!this.alive) return Promise.reject(new Error(`${this.opts.name} is not running`));
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const entry: { resolve(v: any): void; reject(e: Error): void; timer?: NodeJS.Timeout; method: string } = { resolve, reject, method };
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`${this.opts.name}: ${method} timed out after ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs);
+      }
+      this.pending.set(id, entry);
+      this.write(params === undefined ? { id, method } : { id, method, params });
+    });
+  }
+
+  notify(method: string, params?: unknown): void {
+    this.write(params === undefined ? { method } : { method, params });
+  }
+
+  /** Stop the child; pending requests are rejected through the exit handler. */
+  close(): void {
+    if (this.proc.exitCode !== null) return;
+    try {
+      this.proc.stdin?.end();
+    } catch {
+      /* already closed */
+    }
+    const t = setTimeout(() => {
+      if (this.proc.exitCode === null) this.proc.kill();
+    }, 1500);
+    t.unref();
+  }
+}
+
+/** Open a visible console window running a command, for login flows the vendor's CLI drives itself. */
+export function openTerminal(cli: ResolvedCli, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; title?: string } = {}): boolean {
+  try {
+    if (isWindows) {
+      const quoted = [cli.file, ...cli.prefix, ...args].map((a) => (/[\s&()^|<>"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
+      // `start` only treats its first argument as the window title when it is quoted.
+      const title = `"${(opts.title ?? 'Super Codex').replace(/["%]/g, '')}"`;
+      spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'start', title, 'cmd', '/k', quoted], { cwd: opts.cwd, env: opts.env, detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
+      return true;
+    }
+    const line = [cli.file, ...cli.prefix, ...args].map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(' ');
+    if (process.platform === 'darwin') {
+      spawn('osascript', ['-e', `tell application "Terminal" to do script "${line.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`, '-e', 'tell application "Terminal" to activate'], { detached: true, stdio: 'ignore' }).unref();
+      return true;
+    }
+    for (const term of ['x-terminal-emulator', 'gnome-terminal', 'konsole', 'xterm']) {
+      if (!which(term)) continue;
+      spawn(term, term === 'gnome-terminal' ? ['--', 'sh', '-c', line] : ['-e', `sh -c ${JSON.stringify(line)}`], { cwd: opts.cwd, env: opts.env, detached: true, stdio: 'ignore' }).unref();
+      return true;
+    }
+  } catch {
+    /* report failure below */
+  }
+  return false;
+}
