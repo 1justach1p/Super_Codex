@@ -20,6 +20,11 @@ export interface Segment {
 
 const QUOTE_LINE = /^ {0,3}>/;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+/** A closing fence: the opening one's character, at least as many, nothing after them (no info string). */
+const closesFence = (line: string, open: string) => {
+  const m = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  return !!m && m[1][0] === open[0] && m[1].length >= open.length;
+};
 
 const unquote = (line: string) => line.replace(/^ {0,3}> ?/, '');
 const blank = (line: string) => !line.trim();
@@ -76,19 +81,25 @@ export function messageSegments(body: string): Segment[] {
     if (s.trim()) out.push({ kind: 'text', text: s });
     text = [];
   };
+  // Only a quote with something in it counts: a message of bare `>` lines is shown as typed.
+  const flushQuote = (q: string[]) => {
+    const s = trimLines(q);
+    if (!s.trim()) return;
+    out.push({ kind: 'quote', text: s });
+    quoted = true;
+  };
   for (const line of lines) {
     if (quote) {
       if (QUOTE_LINE.test(line)) {
         quote.push(unquote(line));
         continue;
       }
-      const s = trimLines(quote);
-      if (s.trim()) out.push({ kind: 'quote', text: s });
+      flushQuote(quote);
       quote = null;
     }
     if (fence) {
       text.push(line);
-      if (line.trim().startsWith(fence)) fence = null;
+      if (closesFence(line, fence)) fence = null;
       afterBlank = false;
       continue;
     }
@@ -102,16 +113,12 @@ export function messageSegments(body: string): Segment[] {
     if (afterBlank && QUOTE_LINE.test(line)) {
       flushText();
       quote = [unquote(line)];
-      quoted = true;
       continue;
     }
     text.push(line);
     afterBlank = blank(line);
   }
-  if (quote) {
-    const s = trimLines(quote);
-    if (s.trim()) out.push({ kind: 'quote', text: s });
-  }
+  if (quote) flushQuote(quote);
   flushText();
   return quoted ? out : [{ kind: 'text', text: body }];
 }

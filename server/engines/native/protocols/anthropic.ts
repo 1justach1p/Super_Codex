@@ -20,6 +20,8 @@ import { learnFromBadRequest, quirksFor } from './types.ts';
 const DROPPABLE = ['fallbacks', 'speed', 'eager_input_streaming', 'output_config', 'thinking.block_binding', 'thinking', 'cache_control', 'web_search', 'metadata'];
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
 const BINDING_BETA = 'thinking-binding-controls-2026-08-01';
+/** The setting each beta is sent for: refusing the beta costs that setting alone. */
+const BETA_FIELDS: Record<string, string> = { [BINDING_BETA]: 'thinking.block_binding', [FALLBACK_BETA]: 'fallbacks' };
 const CLAUDE_API = 'https://api.anthropic.com';
 const CLAUDE_API_VERSION = '2026-10-21';
 
@@ -286,6 +288,22 @@ export async function buildParams(req: ModelRequest, q: Quirks): Promise<{ param
   return { params, beta: betas.length > 0 };
 }
 
+/**
+ * A 400 refusing a beta the request sent (``Unexpected value(s) `…` for the `anthropic-beta`
+ * header``) drops the setting that beta is for. Left to `learnFromBadRequest`, the beta's name
+ * (`thinking-binding-controls-…`) would cost `thinking` itself.
+ */
+export function learnFromBeta(q: Quirks, message: string, params: Record<string, unknown> | undefined): string | undefined {
+  const sent = Array.isArray(params?.betas) ? (params.betas as string[]) : [];
+  for (const beta of sent) {
+    const field = BETA_FIELDS[beta];
+    if (!field || q.drop.has(field) || !message.includes(beta)) continue;
+    q.drop.add(field);
+    return field;
+  }
+  return undefined;
+}
+
 /** The provider's own words: the SDK's message is the status followed by the whole JSON body. */
 function said(e: { message: string; error?: unknown }): string {
   const body = e.error as { error?: { message?: unknown }; message?: unknown } | undefined;
@@ -447,7 +465,7 @@ async function* stream(req: ModelRequest, access?: OfficialAccess): AsyncGenerat
     } catch (e) {
       const err = mapError(e, req.signal);
       // Retry transparently only if nothing was shown yet and the endpoint rejected a field we can omit.
-      if (!yielded && err instanceof ProviderError && err.code === 'INVALID_REQUEST' && attempt < 6 && learnFromBadRequest(q, err.message, DROPPABLE, built?.params)) continue;
+      if (!yielded && err instanceof ProviderError && err.code === 'INVALID_REQUEST' && attempt < 6 && (learnFromBeta(q, err.message, built?.params) ?? learnFromBadRequest(q, err.message, DROPPABLE, built?.params))) continue;
       throw err;
     }
   }

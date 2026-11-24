@@ -37,16 +37,21 @@ function selectionIn(root: HTMLElement): { text: string; first: DOMRect; anchor:
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const range = sel.getRangeAt(0);
+  // Firefox cuts a selection into several ranges around what cannot be selected (a code block's
+  // header): the selection ends where the last one does.
+  const end = sel.getRangeAt(sel.rangeCount - 1);
   const inside = (n: Node | null) => !!n && root.contains(n) && !(n instanceof HTMLElement ? n : n.parentElement)?.closest('input, textarea, button, [contenteditable="true"]');
-  if (!inside(range.startContainer) || !inside(range.endContainer)) return null;
+  if (!inside(range.startContainer) || !inside(end.endContainer)) return null;
   const text = sel.toString().trim();
   if (!text) return null;
-  const rects = [...range.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
-  if (!rects.length) return null;
+  const shown = (r: Range) => [...r.getClientRects()].filter((x) => x.width > 0 && x.height > 0);
+  const rects = shown(range);
+  const tail = end === range ? rects : shown(end);
+  if (!rects.length || !tail.length) return null;
   // The bar sits over the selection's first line (under it when that line is near the top); the
   // reply box opens under its last line, from where it starts.
   const first = rects[0];
-  const last = rects[rects.length - 1];
+  const last = tail[tail.length - 1];
   return { text, first, anchor: { top: first.top, bottom: last.bottom, left: Math.min(first.left, last.left) } };
 }
 
@@ -251,8 +256,12 @@ export function SelectionReply({ threadId, scroller }: { threadId: ID; scroller:
     };
   }, [scroller, threadId]);
 
-  // Another conversation: a box left open for the last one goes.
-  useEffect(() => setBox(null), [threadId]);
+  // Another conversation: a box left open for the last one goes, and so does a bar over its
+  // passage (its Reply would put that passage into this conversation's message).
+  useEffect(() => {
+    setBox(null);
+    setSpot(null);
+  }, [threadId]);
 
   const closeBox = useCallback(() => setBox(null), []);
 
@@ -271,7 +280,9 @@ export function SelectionReply({ threadId, scroller }: { threadId: ID; scroller:
 
   return (
     <>
-      {spot
+      {/* Not over an open reply box: where a field keeps its own selection (Firefox), typing in the
+          box would bring the bar back over the passage. */}
+      {spot && !box
         ? createPortal(
             <div className={`sel-reply${spot.below ? ' below' : ''}`} style={{ top: spot.top, left: spot.left }} role="toolbar" aria-label={t('chat.selection')}>
               <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={reply}>

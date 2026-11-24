@@ -39,6 +39,27 @@ test('a > line inside a code fence or in the middle of a paragraph is not a quot
   assert.deepEqual(messageSegments(fenced), [{ kind: 'text', text: fenced }]);
   const inline = 'a line\n> still text';
   assert.deepEqual(messageSegments(inline), [{ kind: 'text', text: inline }]);
+  // A line with an info string does not close a fence (CommonMark): what follows is still code.
+  const info = '```\ncode\n```js\n\n> not a quote\n```';
+  assert.deepEqual(messageSegments(info), [{ kind: 'text', text: info }]);
+  // A longer run of the same character closes it; the other character does not.
+  assert.deepEqual(messageSegments('```\nx\n````\n\n> q'), [
+    { kind: 'text', text: '```\nx\n````' },
+    { kind: 'quote', text: 'q' },
+  ]);
+  const tilde = '```\n~~~\n\n> not a quote\n```';
+  assert.deepEqual(messageSegments(tilde), [{ kind: 'text', text: tilde }]);
+});
+
+test('bare > lines are no quote: the message is shown as typed, not as an empty bubble', () => {
+  assert.deepEqual(messageSegments('>'), [{ kind: 'text', text: '>' }]);
+  assert.deepEqual(messageSegments('> \n>\n\nhello'), [{ kind: 'text', text: '> \n>\n\nhello' }]);
+  assert.deepEqual(splitQuoted('>'), { quotes: [], text: '>' });
+  // Beside a real quote, an empty one is simply left out.
+  assert.deepEqual(messageSegments('>\n\n> q\n\nr'), [
+    { kind: 'quote', text: 'q' },
+    { kind: 'text', text: 'r' },
+  ]);
 });
 
 test('a quote in the middle of a message', () => {

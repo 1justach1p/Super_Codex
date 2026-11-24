@@ -330,6 +330,9 @@ defineStrings(
     'question.keys': '1–{n} to choose · Enter to go on',
     'question.noAnswer': 'No answer',
     'approval.expired': 'No longer waiting',
+    'approval.autoSkip': 'Skipped automatically in {s} s if nobody answers',
+    'approval.autoSkipNow': 'Skipping: nobody answered in time',
+    'tool.skippedTimeout': 'Skipped (no answer)',
     'approval.waiting': 'Waiting for your approval',
 
     'turn.worked': 'Worked for {d}',
@@ -782,6 +785,9 @@ defineStrings(
       'question.keys': '按 1–{n} 选择 · Enter 继续',
       'question.noAnswer': '未回答',
       'approval.expired': '已不再等待',
+      'approval.autoSkip': '{s} 秒内无人审批将自动跳过',
+      'approval.autoSkipNow': '无人及时审批，正在跳过',
+      'tool.skippedTimeout': '已跳过（无人审批）',
       'approval.waiting': '等待你的确认',
 
       'turn.worked': '工作了 {d}',
@@ -1228,6 +1234,9 @@ defineStrings(
       'question.keys': '1 à {n} pour choisir · Entrée pour continuer',
       'question.noAnswer': 'Sans réponse',
       'approval.expired': 'N’attend plus de réponse',
+      'approval.autoSkip': 'Ignoré automatiquement dans {s} s sans réponse',
+      'approval.autoSkipNow': 'Ignoré : personne n’a répondu à temps',
+      'tool.skippedTimeout': 'Ignoré (sans réponse)',
       'approval.waiting': 'En attente de votre validation',
 
       'turn.worked': 'A travaillé pendant {d}',

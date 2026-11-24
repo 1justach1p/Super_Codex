@@ -68,6 +68,9 @@ export function findProgram(command: string, cwd: string): string | undefined {
     });
   } else found = which(command, [], [path.join(APP_ROOT, 'node_modules', '.bin')]);
   if (found && isWindows && /\\windows\\(system32|sysnative)\\(bash|wsl)(\.exe)?$/i.test(found)) return undefined;
+  // Windows starts programs, batch files and (through Node) scripts, not a shell script such as
+  // `./gradlew` or `run.sh` (spawning one fails with EFTYPE): those are the shell's to run.
+  if (found && isWindows && !/\.(exe|com|bat|cmd|c?js|mjs)$/i.test(found) && !fs.existsSync(`${found}.cmd`)) return undefined;
   return found;
 }
 

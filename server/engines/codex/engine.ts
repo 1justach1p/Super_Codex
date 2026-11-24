@@ -716,7 +716,7 @@ class TurnRun {
 
 function legacyDecision(out: ApprovalOutcome | 'cancel'): ReviewDecision {
   if (out === 'cancel') return 'abort';
-  if (out.decision === 'deny') return { denied: { rejection: 'The user declined this action.' } };
+  if (out.decision === 'deny') return { denied: { rejection: out.timedOut ? 'Nobody answered the approval request within a minute, so this action was skipped.' : 'The user declined this action.' } };
   return out.decision === 'allow' ? 'approved' : 'approved_for_session';
 }
 

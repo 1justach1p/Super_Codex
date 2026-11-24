@@ -578,6 +578,9 @@
   color: var(--text-3);
   font-size: 11.5px;
   border-bottom: 1px solid var(--border);
+  /* Not part of a selection across the block (a quoted or copied passage gets the code alone). */
+  user-select: none;
+  -webkit-user-select: none;
 }
 .md-code-lang {
   font-family: var(--font-mono);
@@ -695,6 +698,9 @@
   line-height: 1.35;
   white-space: nowrap;
   pointer-events: none;
+  /* Hidden, but still text: without this a selection across the message would take "Copied" along. */
+  user-select: none;
+  -webkit-user-select: none;
   opacity: 0;
   transform: translate(-50%, 4px) scale(0.9);
   transition: opacity var(--t-fast) ease, transform var(--t-med) var(--ease-spring);
@@ -710,6 +716,8 @@
 .md-code-copied {
   max-width: 0;
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
   opacity: 0;
   white-space: nowrap;
   font-size: 11.5px;

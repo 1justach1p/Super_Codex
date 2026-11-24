@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import type { Provider, Settings } from '../shared/types.ts';
 import { ProviderError } from '../server/net.ts';
-import { buildParams, toolUseId } from '../server/engines/native/protocols/anthropic.ts';
+import { buildParams, learnFromBeta, toolUseId } from '../server/engines/native/protocols/anthropic.ts';
 import { imageBase64, parseArgs } from '../server/engines/native/protocols/common.ts';
 import { refineGoogleError } from '../server/engines/native/protocols/gemini.ts';
 import { streamModel } from '../server/engines/native/protocols/index.ts';
@@ -143,6 +143,23 @@ test('Anthropic: thinking whose conversation changed since is dropped by the API
   assert.equal((after.params.thinking as any).type, 'adaptive');
   assert.equal((after.params.thinking as any).block_binding, undefined);
   assert.ok(!(after.params.betas as string[]).includes('thinking-binding-controls-2026-08-01'));
+});
+
+test('Anthropic: an endpoint refusing a beta loses the setting it is for, not thinking', async () => {
+  const q = { drop: new Set<string>() };
+  const req = request('anthropic', 'claude-opus-5-5', USER, 'https://api.anthropic.com');
+  const body = (await buildParams(req, q)).params;
+  const refused = (beta: string) => `Unexpected value(s) \`${beta}\` for the \`anthropic-beta\` header. Please consult our documentation or try again without the header.`;
+  assert.equal(learnFromBeta(q, refused('thinking-binding-controls-2026-08-01'), body), 'thinking.block_binding');
+  const next = (await buildParams(req, q)).params;
+  assert.equal((next.thinking as any).type, 'adaptive', 'thinking stays');
+  assert.equal((next.thinking as any).block_binding, undefined);
+  assert.deepEqual(next.betas, ['server-side-fallback-2026-07-01']);
+  assert.equal(learnFromBeta(q, refused('server-side-fallback-2026-07-01'), next), 'fallbacks');
+  const last = await buildParams(req, q);
+  assert.deepEqual([last.beta, last.params.betas, last.params.fallbacks, (last.params.thinking as any).type], [false, undefined, undefined, 'adaptive']);
+  // Anything else is left to the field rules.
+  assert.equal(learnFromBeta({ drop: new Set() }, 'Unsupported parameter: speed', body), undefined);
 });
 
 test('parseArgs takes arguments a gateway sent as an object', () => {

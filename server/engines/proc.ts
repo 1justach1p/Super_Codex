@@ -45,6 +45,30 @@ function bundledCli(command: string): string | undefined {
   return candidates.find((c) => fs.existsSync(c));
 }
 
+const SHIM_JS = /\.(?:c?js|mjs)$/i;
+
+/**
+ * The script (relative to the shim's folder) a `.cmd` shim runs with Node. The line that passes the
+ * arguments on (`%*`) decides: Node's own `npm.cmd` / `npx.cmd` first run `npm-prefix.js` to find
+ * the prefix, and name their scripts through variables (`SET "NPX_CLI_JS=%~dp0\…\npx-cli.js"`).
+ */
+export function shimScript(text: string): string | undefined {
+  const vars = new Map<string, string>();
+  for (const m of text.matchAll(/^\s*SET\s+"?([A-Za-z_][\w]*)=%(?:~dp0|dp0%)\\?([^"\r\n]+?)"?\s*$/gim)) vars.set(m[1].toUpperCase(), m[2]);
+  for (const line of text.split(/\r?\n/).filter((l) => l.includes('%*'))) {
+    for (const q of line.matchAll(/"([^"]+)"/g)) {
+      const direct = /^%(?:~dp0|dp0%)\\?(.+)$/i.exec(q[1]);
+      if (direct && SHIM_JS.test(direct[1])) return direct[1];
+      const named = /^%([A-Za-z_]\w*)%$/.exec(q[1]);
+      const value = named && vars.get(named[1].toUpperCase());
+      if (value && SHIM_JS.test(value)) return value;
+    }
+  }
+  // Older or hand-written shims: the first script named after the shim's folder.
+  const m = text.match(/"%(?:~dp0|dp0%)\\?([^"]+?\.(?:c?js|mjs))"/i) ?? text.match(/%~dp0\\?([^\s"]+?\.(?:c?js|mjs))/i);
+  return m?.[1];
+}
+
 export function resolveCli(command: string, extraDirs: string[] = []): ResolvedCli | undefined {
   const local = path.join(APP_ROOT, 'node_modules', '.bin');
   const found = path.isAbsolute(command) && fs.existsSync(command) ? command : (which(command, [...extraDirs, local]) ?? bundledCli(command));
@@ -58,9 +82,9 @@ export function resolveCli(command: string, extraDirs: string[] = []): ResolvedC
   if (cmdFile) {
     try {
       const text = fs.readFileSync(cmdFile, 'utf8');
-      const m = text.match(/"%(?:~dp0|dp0%)\\?([^"]+?\.(?:c?js|mjs))"/i) ?? text.match(/%~dp0\\?([^\s"]+?\.(?:c?js|mjs))/i);
-      if (m) {
-        const script = path.resolve(path.dirname(cmdFile), m[1]);
+      const rel = shimScript(text);
+      if (rel) {
+        const script = path.resolve(path.dirname(cmdFile), rel);
         if (fs.existsSync(script)) return { file: process.execPath, prefix: [script], resolved: script };
       }
       const exe = text.match(/"%(?:~dp0|dp0%)\\?([^"]+?\.exe)"/i);

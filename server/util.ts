@@ -98,9 +98,17 @@ export function writeFileAtomicSync(file: string, data: string): void {
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+  } catch (e) {
+    // (A full disk, say: no half-written temp file is left behind, as in `writeFileAtomic`.)
+    try {
+      fs.closeSync(fd);
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* the error that matters is the write's */
+    }
+    throw e;
   }
+  fs.closeSync(fd);
   try {
     fs.renameSync(tmp, file);
   } catch {
@@ -243,8 +251,10 @@ export function firstExisting(candidates: (string | undefined | null)[]): string
   return undefined;
 }
 
-/** Locate an executable on PATH (handles PATHEXT on Windows). */
-/** `skipDirs`: folders on PATH not to look in (e.g. Super Codex's own node_modules/.bin, which `npm start` puts there). */
+/**
+ * Locate an executable on PATH (handles PATHEXT on Windows). `skipDirs`: folders on PATH not to
+ * look in (e.g. Super Codex's own node_modules/.bin, which `npm start` puts there).
+ */
 export function which(cmd: string, extraDirs: string[] = [], skipDirs: string[] = []): string | undefined {
   if (path.isAbsolute(cmd) && fs.existsSync(cmd)) return cmd;
   const exts = isWindows ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean) : [''];

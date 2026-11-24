@@ -312,7 +312,8 @@ export async function readFile(env: ToolEnv, a: { path: string; offset?: number;
   if (IMAGE_TYPES[ext]) {
     if (env.model.vision === false) throw new ToolError('This model cannot view images.');
     if (stat.size > 15 * 1024 * 1024) throw new ToolError('Image is larger than 15 MB.');
-    const copy = await keepImage(await fsp.readFile(file), ext);
+    // Without a copy (the data folder full or read-only) the file itself is shown, as before copies.
+    const copy = await keepImage(await fsp.readFile(file), ext).catch(() => file);
     return { output: `Image ${rel(env, file)} (${stat.size} bytes) attached.`, images: [{ mediaType: IMAGE_TYPES[ext], path: copy }] };
   }
   if (stat.size > 20 * 1024 * 1024) throw new ToolError(`File is too large to read (${stat.size} bytes). Search it or read a slice with shell tools.`);
@@ -503,6 +504,17 @@ export async function editFile(env: ToolEnv, a: { path: string; edits: EditSpec[
   return { output: `Edited ${rel(env, file)} (+${diff.added} -${diff.removed}).${note}`, diffs: [diff] };
 }
 
+/** Whether two existing paths name the same file. */
+function sameInode(a: string, b: string): boolean {
+  try {
+    const x = fs.statSync(a, { throwIfNoEntry: false });
+    const y = fs.statSync(b, { throwIfNoEntry: false });
+    return !!x && !!y && x.ino === y.ino && x.dev === y.dev;
+  } catch {
+    return false;
+  }
+}
+
 export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<ToolResult> {
   if (typeof a.patch !== 'string' || !a.patch.trim()) throw new ToolError('The patch is empty.');
   let ops;
@@ -555,7 +567,8 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
     } else {
       await fsp.mkdir(path.dirname(p.target), { recursive: true });
       // A move that only changes letter case (on a case-insensitive system) renames the file itself.
-      const sameFile = normPath(p.target) === normPath(p.file);
+      // (macOS disks are case-insensitive too, which `normPath` does not know: both names are then one file.)
+      const sameFile = normPath(p.target) === normPath(p.file) || (p.target.toLowerCase() === p.file.toLowerCase() && sameInode(p.file, p.target));
       if (sameFile && p.target !== p.file) await fsp.rename(p.file, p.target);
       await fsp.writeFile(p.target, p.after, 'utf8');
       if (!sameFile) await fsp.rm(p.file, { force: true });

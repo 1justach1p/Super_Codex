@@ -252,7 +252,10 @@ export interface ApprovalRequest {
   options?: ApprovalOption[];
   questions?: { id: string; question: string; header?: string; options?: { label: string; description?: string }[]; multiSelect?: boolean }[];
   state: 'pending' | 'approved' | 'denied' | 'expired';
+  /** Who answered (a device name); `timeout` when nobody did in time and the action was skipped. */
   decidedBy?: string;
+  /** When it is skipped if nobody has answered (ms since the epoch). Questions have none: they wait. */
+  expiresAt?: number;
 }
 
 export interface TodoEntry {

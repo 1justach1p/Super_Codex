@@ -526,6 +526,7 @@ export class ClaudeEngine implements Engine {
           return { behavior: 'deny', message: 'This session is read-only. Present the plan in your reply instead; the user will switch modes if they want it carried out.' };
         }
         const out = await ctx.requestApproval(item, { kind: 'tool', reason: 'Approve this plan and let Claude carry it out?' });
+        if (out.timedOut) return { behavior: 'deny', message: 'Nobody answered within a minute, so the plan was not approved and nothing was carried out. Stay in plan mode: end your turn with the plan for the user to approve later.' };
         if (out.decision === 'deny') {
           const note = out.answers?.feedback?.[0];
           return { behavior: 'deny', message: `The user did not approve the plan.${note ? ` Their note: ${note}` : ''} Revise it or ask what to change.` };
@@ -541,6 +542,7 @@ export class ClaudeEngine implements Engine {
 
       const kind = toolName === 'Bash' ? 'command' : ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'].includes(toolName) ? 'edit' : toolName === 'WebFetch' || toolName === 'WebSearch' ? 'network' : 'tool';
       const out = await ctx.requestApproval(item, { kind, reason: approvalReason(o, item.title) });
+      if (out.timedOut) return { behavior: 'deny', message: "Nobody answered the approval request within a minute, so this action was skipped (it did not run). Carry on without it if you can; otherwise finish your turn and say what needs the user's approval." };
       if (out.decision === 'deny') {
         const note = out.answers?.feedback?.[0];
         return { behavior: 'deny', message: `The user declined this action.${note ? ` Their note: ${note}` : ''} Do not attempt it again in another form; adjust your approach or ask how to proceed.` };

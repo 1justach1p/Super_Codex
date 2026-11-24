@@ -354,11 +354,27 @@ function MessageBody({ text }: { text: string }) {
   );
 }
 
+/**
+ * Whether a sent message is long enough to fold. A quote shows only a few lines of itself (a click
+ * opens it), so it counts for those: a long passage with a short reply under it is not folded,
+ * which would fade the reply out under the "…".
+ */
+function isLongMessage(text: string): boolean {
+  let chars = 0;
+  let lines = 0;
+  for (const s of messageSegments(text)) {
+    const shown = s.kind === 'quote' ? s.text.split('\n').slice(0, 4).join('\n').slice(0, 320) : s.text;
+    chars += shown.length;
+    lines += shown.split('\n').length;
+  }
+  return chars > 900 || lines > 14;
+}
+
 const UserBubble = memo(function UserBubble({ item, thread }: { item: UserItem; thread: Thread }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
-  const long = item.text.length > 900 || item.text.split('\n').length > 14;
+  const long = useMemo(() => isLongMessage(item.text), [item.text]);
   return (
     <div className="msg-user" data-item={item.id}>
       <div className="msg-user-col">
@@ -430,6 +446,18 @@ const ReasoningRow = memo(function ReasoningRow({ item }: { item: ReasoningItem 
   );
 });
 
+/** Seconds left before the host skips an unanswered approval (its clock; a phone's may differ a little). */
+function ApprovalCountdown({ expiresAt }: { expiresAt: number }) {
+  const t = useT();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const s = Math.max(0, Math.ceil((expiresAt - nowMs) / 1000));
+  return <div className="approval-reason">{s > 0 ? t('approval.autoSkip', { s }) : t('approval.autoSkipNow')}</div>;
+}
+
 function ApprovalCard({ item, thread }: { item: ToolItem; thread: Thread }) {
   const t = useT();
   const a = item.approval!;
@@ -449,6 +477,7 @@ function ApprovalCard({ item, thread }: { item: ToolItem; thread: Thread }) {
     <div className="approval">
       <div className="approval-title">{title}</div>
       {a.reason ? <div className="approval-reason">{t('approval.reason', { reason: approvalReason(a.reason, t) })}</div> : null}
+      {a.expiresAt ? <ApprovalCountdown expiresAt={a.expiresAt} /> : null}
       <div className="approval-actions">
         {a.options?.length ? (
           a.options.map((o) => (
@@ -561,7 +590,7 @@ const ToolRow = memo(function ToolRow({ item, thread, onOpen }: { item: ToolItem
             <span className="plus">+{stats.a}</span> <span className="minus">−{stats.r}</span>
           </span>
         ) : null}
-        {item.status === 'declined' ? <span className="badge">{t('tool.declined')}</span> : null}
+        {item.status === 'declined' ? <span className="badge">{item.approval?.decidedBy === 'timeout' ? t('tool.skippedTimeout') : t('tool.declined')}</span> : null}
         {item.status === 'cancelled' ? <span className="badge">{t('tool.cancelled')}</span> : null}
         {pending ? <span className="badge orange">{t('approval.waiting')}</span> : null}
         {failed && typeof item.exitCode === 'number' ? <span className="tool-meta">{t('tool.exit', { code: item.exitCode })}</span> : null}

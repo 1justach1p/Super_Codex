@@ -170,6 +170,22 @@ test('readFile: the history keeps the image the model saw, not what the file hol
   assert.deepEqual(fs.readdirSync(dataDir('tmp', 'images')).filter((n) => n.endsWith('.part')), [], 'no half-written copies left');
 });
 
+test('readFile: an image is still shown when no copy of it can be kept', async () => {
+  const { dir, env: e } = fresh();
+  // A data folder where the copies cannot go (`tmp` is a file).
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'tmp'), 'not a folder');
+  fs.writeFileSync(path.join(dir, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 3]));
+  setDataHome(home);
+  try {
+    const res = await readFile(e, { path: 'shot.png' });
+    assert.equal(res.images?.[0].path, path.join(dir, 'shot.png'));
+  } finally {
+    setDataHome(path.join(tmp, 'home'));
+  }
+});
+
 test('readFile: very long lines are truncated', async () => {
   const { dir, env: e } = fresh();
   fs.writeFileSync(path.join(dir, 'long.txt'), 'x'.repeat(5000) + '\n');
@@ -314,6 +330,16 @@ test('applyPatch: is atomic - a failing hunk leaves every file untouched', async
   assert.equal(fs.readFileSync(path.join(dir, 'one.txt'), 'utf8'), 'a\nb\n');
   assert.equal(fs.readFileSync(path.join(dir, 'two.txt'), 'utf8'), 'x\ny\n');
   assert.ok(!fs.existsSync(path.join(dir, 'new.txt')));
+});
+
+test('applyPatch: a move that only changes letter case keeps the file, under its new name', async () => {
+  const { dir, env: e } = fresh();
+  fs.writeFileSync(path.join(dir, 'readme.md'), 'one\ntwo\n');
+  const patch = ['*** Begin Patch', '*** Update File: readme.md', '*** Move to: README.md', '@@', '-one', '+ONE', '*** End Patch'].join('\n');
+  await applyPatch(e, { patch });
+  // On a case-insensitive disk (Windows, macOS) both names are one file: it must not be deleted after the write.
+  assert.deepEqual(fs.readdirSync(dir), ['README.md']);
+  assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), 'ONE\ntwo\n');
 });
 
 test('applyPatch: errors for missing targets, malformed and empty patches', async () => {

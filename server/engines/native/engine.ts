@@ -1080,6 +1080,7 @@ export class NativeEngine implements Engine {
     if (verdict.verdict === 'ask') {
       item.status = 'pending';
       const out = await ctx.requestApproval(item, { kind: mcp ? 'tool' : binding.access === 'shell' ? 'command' : binding.access === 'network' ? 'network' : 'edit', reason: verdict.reason });
+      if (out.timedOut) return fail("Nobody answered the approval request within a minute, so this action was skipped (it did not run). Carry on without it if you can; otherwise finish your turn and say what needs the user's approval.", 'declined');
       if (out.decision === 'deny') {
         const note = out.answers?.feedback?.[0];
         return fail(`The user declined this action.${note ? ` Their note: ${note}` : ''} Do not attempt it again in another form; adjust your approach or ask how to proceed.`, 'declined');

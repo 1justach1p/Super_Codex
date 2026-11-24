@@ -1291,12 +1291,23 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
 
   /** Take a queued message back into the field to change it (it leaves the queue). */
   const editQueued = (q: Thread['queued'][number]) => {
+    const id = thread.id;
     void api
-      .removeQueued(thread.id, q.id)
+      .removeQueued(id, q.id)
       .then(() => {
         // Its quotes come back as quote cards, the rest into the field.
         const back = splitQuoted(q.text);
-        for (const x of back.quotes) actions.addQuote(thread.id, x);
+        for (const x of back.quotes) actions.addQuote(id, x);
+        if (!showing(id)) {
+          // The field shows another conversation by now (or none): the text and files go back to
+          // their own conversation, with its quotes, not into the one on screen.
+          const cur = useStore.getState().drafts[id];
+          if (back.text) actions.setDraft(id, cur?.trim() ? `${cur.replace(/\s+$/, '')}\n\n${back.text}` : back.text);
+          if (q.attachments?.length) park(id, q.attachments);
+          return;
+        }
+        // (What is in the field now: something may have been typed while the request was out.)
+        const text = textRef.current;
         setText(text.trim() ? (back.text ? `${text.replace(/\s+$/, '')}\n\n${back.text}` : text) : back.text);
         if (q.attachments?.length) setAttachments((l) => [...l, ...q.attachments!]);
         requestAnimationFrame(() => {
@@ -1326,7 +1337,8 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
         e.preventDefault();
         const row = rows[Math.min(sel, rows.length - 1)];
         // As in Codex, Enter on a command that needs nothing more runs it; Tab only completes.
-        if (e.key === 'Enter' && row.run && suggest.kind === 'command' && !attachments.length) {
+        // (Not with files or quote cards waiting: sent with them it would only be text.)
+        if (e.key === 'Enter' && row.run && suggest.kind === 'command' && !attachments.length && !quotes.length) {
           setSuggest(null);
           void submit(row.insert.trim());
           return;

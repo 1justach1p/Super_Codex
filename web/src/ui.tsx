@@ -139,6 +139,9 @@ export function useEscape(active: boolean, onEscape: () => void): void {
     escapeLayers.push(layer);
     const h = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || escapeLayers[escapeLayers.length - 1] !== layer) return;
+      // Escape that cancels an input method's composition (Chinese, Japanese…) belongs to the field:
+      // it must not close the box (and throw away what is written in it).
+      if (e.isComposing || e.keyCode === 229) return;
       e.stopPropagation();
       onEscape();
     };

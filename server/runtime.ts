@@ -70,6 +70,14 @@ function withoutOutsideState(st: Thread['engineState']): Thread['engineState'] {
 }
 
 const DELTA_FLUSH_MS = 33;
+/**
+ * How long an approval request waits for an answer before the action is skipped (questions wait):
+ * a minute, or `SUPER_CODEX_APPROVAL_TIMEOUT_MS`.
+ */
+export function approvalTimeoutMs(): number {
+  const ms = Number(process.env.SUPER_CODEX_APPROVAL_TIMEOUT_MS);
+  return Number.isFinite(ms) && ms > 0 ? ms : 60_000;
+}
 
 /** The goal a turn pursues: its time and tokens count towards it. */
 interface GoalTrack {
@@ -1090,10 +1098,38 @@ export class Runtime {
       requestApproval(tool, req) {
         return new Promise<ApprovalOutcome>((resolve, reject) => {
           if (abort.signal.aborted) return reject(abortError());
-          const approval: ApprovalRequest = { ...req, id: newId('ap'), state: 'pending' };
+          // A question waits for its answer; anything else nobody answers within the minute is
+          // skipped (as if declined), so an unattended turn carries on instead of stalling.
+          const expires = req.kind !== 'question';
+          const wait = approvalTimeoutMs();
+          const approval: ApprovalRequest = { ...req, id: newId('ap'), state: 'pending', ...(expires ? { expiresAt: Date.now() + wait } : {}) };
           tool.approval = approval;
           tool.status = 'pending';
-          act.approvals.set(approval.id, { tool, resolve, reject });
+          let timer: NodeJS.Timeout | undefined;
+          act.approvals.set(approval.id, {
+            tool,
+            resolve: (o) => {
+              if (timer) clearTimeout(timer);
+              resolve(o);
+            },
+            reject: (e) => {
+              if (timer) clearTimeout(timer);
+              reject(e);
+            },
+          });
+          if (expires) {
+            timer = setTimeout(async () => {
+              const p = act.approvals.get(approval.id);
+              if (!p) return;
+              act.approvals.delete(approval.id);
+              if (p.tool.approval) p.tool.approval = { ...p.tool.approval, state: 'expired', decidedBy: 'timeout' };
+              await store.putItem(p.tool).catch(() => {});
+              const th = store.threads.get(threadId);
+              if (th && !act.approvals.size && th.status === 'waiting') store.updateThread(threadId, { status: 'running' });
+              p.resolve({ decision: 'deny', timedOut: true });
+            }, wait);
+            timer.unref?.();
+          }
           void store.putItem(tool);
           store.updateThread(threadId, { status: 'waiting' });
         });

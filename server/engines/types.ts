@@ -25,6 +25,8 @@ export interface ApprovalOutcome {
   optionId?: string;
   /** For question-type requests: question id → chosen labels / free text. */
   answers?: Record<string, string[]>;
+  /** Nobody answered in time: `decision` is `deny` and the action was skipped, not refused. */
+  timedOut?: boolean;
 }
 
 /** Fields an engine supplies when creating an item; ids and timestamps are filled in. */
