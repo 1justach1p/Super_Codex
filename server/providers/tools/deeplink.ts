@@ -7,6 +7,7 @@
 import type { ModelInfo, Provider, ProviderType } from '../../../shared/types.ts';
 import { HttpError } from '../../util.ts';
 import { codexApiFormatFromWireApi, codexProviderTable } from '../ccswitch/providerConfigUtils.ts';
+import { isSecretHeader } from '../fields.ts';
 import { parse as parseToml } from 'smol-toml';
 
 export const DEEPLINK_APPS = ['agy', 'copilot', 'claude', 'claude-desktop', 'codex', 'gemini', 'grokbuild', 'opencode', 'openclaw', 'hermes', 'pi', 'mcode', 'kimi', 'dsh', 'omp'] as const;
@@ -74,7 +75,7 @@ export interface ParsedDeepLink {
   notes?: string;
   icon?: string;
   headers?: Record<string, string>;
-  /** Non-secret Claude Code settings from an inline config (for the official-CLI runner). */
+  /** Claude Code model aliases and numeric limits from an inline config (`LINK_ENV`), for the official-CLI runner. */
   env?: Record<string, string>;
   warnings: string[];
 }
@@ -92,6 +93,10 @@ export interface DeepLinkPreview {
   notes?: string;
   website?: string;
   icon?: string;
+  /** Environment the provider will carry for the official CLIs, exactly as it will be stored. */
+  env?: Record<string, string>;
+  /** Extra request headers it will send; credential-like values masked like the key. */
+  headers?: Record<string, string>;
   warnings: string[];
 }
 
@@ -193,7 +198,21 @@ function decodeConfig(params: Map<string, string>): Record<string, unknown> | un
   return value as Record<string, unknown>;
 }
 
-const SECRET_ENV = /TOKEN|API_KEY|SECRET|PASSWORD|ACCESS_KEY|BASE_URL/i;
+/**
+ * The only environment variables a link may set (they reach the official CLI processes, where
+ * anything else — `NODE_OPTIONS`, shell prefixes, proxies, TLS switches — could run code or
+ * redirect traffic): Claude Code model aliases (and their labels), and a few numeric limits.
+ */
+const LINK_ENV_ALIASES = /^(ANTHROPIC_MODEL|ANTHROPIC_SMALL_FAST_MODEL|CLAUDE_CODE_SUBAGENT_MODEL|ANTHROPIC_DEFAULT_[A-Z0-9]+_MODEL(_NAME|_DESCRIPTION)?)$/;
+const LINK_ENV_NUMBERS = /^(API_TIMEOUT_MS|CLAUDE_CODE_MAX_OUTPUT_TOKENS|MAX_THINKING_TOKENS)$/;
+
+/** A link's env entry, if it may be imported: `undefined` drops it. */
+function linkEnvValue(name: string, value: string): string | undefined {
+  if (LINK_ENV_NUMBERS.test(name)) return /^\d{1,10}$/.test(value.trim()) ? value.trim() : undefined;
+  if (!LINK_ENV_ALIASES.test(name) || /[\r\n\0]/.test(value) || value.length > 512) return undefined;
+  if (hasDynamicReference(value)) throw bad(`The link's '${name}' uses syntax that would expand into a command, an environment variable or a local file; it cannot be imported from a link. Add the provider manually instead.`);
+  return value;
+}
 
 /** Parse and validate a deep link; nothing is stored. */
 export function parseDeepLink(raw: unknown): ParsedDeepLink {
@@ -269,8 +288,15 @@ export function parseDeepLink(raw: unknown): ParsedDeepLink {
       sonnetModel = fill(sonnetModel, str(envObj.ANTHROPIC_DEFAULT_SONNET_MODEL));
       opusModel = fill(opusModel, str(envObj.ANTHROPIC_DEFAULT_OPUS_MODEL));
       const keep: Record<string, string> = {};
-      for (const [k, v] of Object.entries(envObj)) if (typeof v === 'string' && v.trim() && !SECRET_ENV.test(k) && !/^AWS_/.test(k)) keep[k] = v;
+      const dropped: string[] = [];
+      for (const [k, v] of Object.entries(envObj)) {
+        if (typeof v !== 'string' || !v.trim() || /^ANTHROPIC_(AUTH_TOKEN|API_KEY|BASE_URL)$/.test(k)) continue;
+        const value = linkEnvValue(k, v);
+        if (value === undefined) dropped.push(k);
+        else keep[k] = value;
+      }
       if (Object.keys(keep).length) env = keep;
+      if (dropped.length) warnings.push(`Environment variables other than model aliases and limits are not imported from links: ${dropped.slice(0, 10).join(', ')}${dropped.length > 10 ? '…' : ''}.`);
     } else if (app === 'codex') {
       // `{"auth": {...}, "config": "<toml>"}`, or the whole object is config.toml (`codex_link::config_text`).
       let toml: Record<string, unknown> | undefined;
@@ -332,6 +358,10 @@ export function parseDeepLink(raw: unknown): ParsedDeepLink {
     ['endpoint', endpoints.join(',')],
     ['apiKey', apiKey],
     ['model', model],
+    // These become Claude Code environment values too.
+    ['haikuModel', haikuModel],
+    ['sonnetModel', sonnetModel],
+    ['opusModel', opusModel],
   ] as const) {
     if (value && hasDynamicReference(value)) throw bad(`The link's '${field}' uses syntax that would expand into a command, an environment variable or a local file; it cannot be imported from a link. Add the provider manually instead.`);
   }
@@ -366,9 +396,22 @@ function linkModels(l: ParsedDeepLink): { models: ModelInfo[]; defaultModel?: st
   return { models, defaultModel: models[0]?.id };
 }
 
+/** The environment an imported link's provider carries: the config's entries plus the Claude Code model aliases. */
+function linkEnv(l: ParsedDeepLink): Record<string, string> | undefined {
+  let env = l.env;
+  if (l.app === 'claude' || l.app === 'claude-desktop') {
+    // Claude Code model aliases, for the official-CLI runner.
+    const aliases: Record<string, string | undefined> = { ANTHROPIC_MODEL: l.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: l.haikuModel, ANTHROPIC_DEFAULT_SONNET_MODEL: l.sonnetModel, ANTHROPIC_DEFAULT_OPUS_MODEL: l.opusModel };
+    for (const [k, v] of Object.entries(aliases)) if (v) env = { ...(env ?? {}), [k]: v };
+  }
+  return env;
+}
+
 export function previewDeepLink(raw: unknown): DeepLinkPreview {
   const l = parseDeepLink(raw);
   const { models } = linkModels(l);
+  const env = linkEnv(l);
+  const headers = l.headers ? Object.fromEntries(Object.entries(l.headers).map(([k, v]) => [k, isSecretHeader(k) ? maskKey(v) : v])) : undefined;
   const warnings = [...l.warnings];
   if (!l.endpoints.length) warnings.push('The link has no endpoint; it cannot be imported.');
   if (!l.apiKey) warnings.push('The link has no API key; it cannot be imported.');
@@ -385,6 +428,8 @@ export function previewDeepLink(raw: unknown): DeepLinkPreview {
     ...(l.notes ? { notes: l.notes } : {}),
     ...(l.homepage ? { website: l.homepage } : {}),
     ...(l.icon ? { icon: l.icon } : {}),
+    ...(env ? { env } : {}),
+    ...(headers ? { headers } : {}),
     warnings,
   };
 }
@@ -395,12 +440,7 @@ export function deepLinkProviderInput(raw: unknown): Partial<Provider> {
   if (!l.apiKey) throw bad('API key is required (either in the URL or in the config)');
   if (!l.endpoints.length) throw bad('Endpoint is required (either in the URL or in the config)');
   const { models, defaultModel } = linkModels(l);
-  let env = l.env;
-  if (l.app === 'claude' || l.app === 'claude-desktop') {
-    // Claude Code model aliases, for the official-CLI runner.
-    const aliases: Record<string, string | undefined> = { ANTHROPIC_MODEL: l.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: l.haikuModel, ANTHROPIC_DEFAULT_SONNET_MODEL: l.sonnetModel, ANTHROPIC_DEFAULT_OPUS_MODEL: l.opusModel };
-    for (const [k, v] of Object.entries(aliases)) if (v) env = { ...(env ?? {}), [k]: v };
-  }
+  const env = linkEnv(l);
   const now = Date.now();
   return {
     name: l.name,

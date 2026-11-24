@@ -15,6 +15,7 @@ import {
   writeFile,
 } from '../server/engines/native/tools/core.ts';
 import type { ToolEnv } from '../server/engines/native/tools/core.ts';
+import { dataDir, setDataHome } from '../server/paths.ts';
 import { DEFAULT_SETTINGS } from '../server/store.ts';
 import { fromShellPath, isWindows } from '../server/util.ts';
 import { registerSearchTests } from './fixtures/unit-search-cases.ts';
@@ -26,6 +27,7 @@ let seq = 0;
 
 before(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-core-'));
+  setDataHome(path.join(tmp, 'home'));
   ctl = new AbortController();
   env = { cwd: tmp, threadId: 'th_test', settings: structuredClone(DEFAULT_SETTINGS), model: { id: 'x', vision: true }, signal: ctl.signal };
 });
@@ -145,8 +147,27 @@ test('readFile: images are attached when the model has vision and refused otherw
   fs.writeFileSync(path.join(dir, 'p.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0]));
   const res = await readFile(e, { path: 'p.png' });
   assert.equal(res.images?.[0].mediaType, 'image/png');
-  assert.equal(res.images?.[0].path, path.join(dir, 'p.png'));
+  assert.match(res.output, /p\.png/);
   await rejectsTool(readFile({ ...e, model: { id: 'blind', vision: false } }, { path: 'p.png' }), /cannot view images/);
+});
+
+test('readFile: the history keeps the image the model saw, not what the file holds later', async () => {
+  const { dir, env: e } = fresh();
+  const src = path.join(dir, 'render.png');
+  const first = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 1]);
+  fs.writeFileSync(src, first);
+  const seen = (await readFile(e, { path: 'render.png' })).images![0].path;
+  assert.notEqual(seen, src, 'a copy, not the file itself');
+  assert.ok(seen.startsWith(dataDir('tmp', 'images')));
+  // The render is saved again at the same path: what the model was shown does not change.
+  fs.writeFileSync(src, Buffer.from([0x89, 0x50, 0x4e, 0x47, 2, 2, 2]));
+  assert.deepEqual(fs.readFileSync(seen), first);
+  const again = (await readFile(e, { path: 'render.png' })).images![0].path;
+  assert.notEqual(again, seen, 'the new version is a new image');
+  // The same content read again (or in parallel) is the same copy.
+  const twice = await Promise.all([readFile(e, { path: 'render.png' }), readFile(e, { path: 'render.png' })]);
+  assert.deepEqual(twice.map((r) => r.images![0].path), [again, again]);
+  assert.deepEqual(fs.readdirSync(dataDir('tmp', 'images')).filter((n) => n.endsWith('.part')), [], 'no half-written copies left');
 });
 
 test('readFile: very long lines are truncated', async () => {
@@ -287,7 +308,8 @@ test('applyPatch: is atomic - a failing hunk leaves every file untouched', async
   const { dir, env: e } = fresh();
   fs.writeFileSync(path.join(dir, 'one.txt'), 'a\nb\n');
   fs.writeFileSync(path.join(dir, 'two.txt'), 'x\ny\n');
-  const patch = ['*** Begin Patch', '*** Add File: new.txt', '+n', '*** Update File: one.txt', '@@', '-a', '+A', '*** Delete File: two.txt', '*** Update File: two.txt', '@@', '-nonexistent', '+z', '*** End Patch'].join('\n');
+  // The failing hunk comes before the deletion: operations apply in order, so after it the file would be gone.
+  const patch = ['*** Begin Patch', '*** Add File: new.txt', '+n', '*** Update File: one.txt', '@@', '-a', '+A', '*** Update File: two.txt', '@@', '-nonexistent', '+z', '*** Delete File: two.txt', '*** End Patch'].join('\n');
   await rejectsTool(applyPatch(e, { patch }), /Could not find the following lines/);
   assert.equal(fs.readFileSync(path.join(dir, 'one.txt'), 'utf8'), 'a\nb\n');
   assert.equal(fs.readFileSync(path.join(dir, 'two.txt'), 'utf8'), 'x\ny\n');

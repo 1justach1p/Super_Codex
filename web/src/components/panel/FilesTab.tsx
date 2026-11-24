@@ -587,7 +587,7 @@ export function FilesTab({ ws }: { ws: Workspace }) {
                   }}
                 />
                 {e.dir ? (
-                  <Collapse open={c.open.has(e.path) && c.kids.has(e.path)}>
+                  <Collapse open={c.open.has(e.path) && (c.kids.has(e.path) || c.errors.has(e.path))}>
                     <div className="ft-kids" style={{ ['--d' as string]: depth }}>
                       {renderDir(e.path, depth + 1)}
                     </div>
@@ -595,6 +595,7 @@ export function FilesTab({ ws }: { ws: Workspace }) {
                 ) : null}
               </Fragment>
             );
+          // An open folder's children slide in once loaded, or once loading failed so its error shows.
           const isOpen = e.dir && c.open.has(e.path);
           const st = statusFor(e);
           return (
@@ -640,7 +641,7 @@ export function FilesTab({ ws }: { ws: Workspace }) {
                 {st ? <StatusLetter letter={st.letter} tone={st.tone} title={t(`changes.status.${st.letter}`)} /> : null}
               </div>
               {e.dir ? (
-                <Collapse open={!!isOpen && c.kids.has(e.path)}>
+                <Collapse open={!!isOpen && (c.kids.has(e.path) || c.errors.has(e.path))}>
                   <div className="ft-kids" style={{ ['--d' as string]: depth }}>
                     {renderDir(e.path, depth + 1)}
                   </div>

@@ -66,8 +66,10 @@ export class Auth {
     const hostHeader = String(req.headers.host || '').toLowerCase();
     const hostName = hostHeader.startsWith('[') ? hostHeader.slice(0, hostHeader.indexOf(']') + 1) : hostHeader.split(':')[0];
     const hostOk = this.allowedHosts().has(hostName);
-    // A connection whose source address is one of our own addresses can only come from this machine.
-    const local = !this.requireAuth && (isLoopbackAddress(remote) || localIPs().includes(ip));
+    // A connection whose source address is one of our own addresses can only come from this machine,
+    // unless a proxy or tunnel on this machine relays it: whoever is behind that has to pair.
+    const relayed = !!req.headers.forwarded || !!req.headers['x-forwarded-for'] || !!req.headers['x-real-ip'];
+    const local = !this.requireAuth && !relayed && (isLoopbackAddress(remote) || localIPs().includes(ip));
     const device = this.deviceFromCookie(String(req.headers.cookie || ''));
     if (device) {
       device.lastSeenAt = now();
@@ -98,7 +100,13 @@ export class Auth {
   private deviceFromCookie(cookie: string): DeviceRecord | undefined {
     const m = cookie.match(new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`));
     if (!m) return undefined;
-    const [id, token] = decodeURIComponent(m[1]).split('.');
+    let value: string;
+    try {
+      value = decodeURIComponent(m[1]);
+    } catch {
+      return undefined; // malformed (another app on this host may set cookies too)
+    }
+    const [id, token] = value.split('.');
     if (!id || !token) return undefined;
     const dev = this.devices.find((d) => d.id === id);
     if (!dev || !safeEqual(dev.tokenHash, sha256(token))) return undefined;

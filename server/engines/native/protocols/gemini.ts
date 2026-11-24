@@ -1,11 +1,12 @@
 import type { ModelInfo, Provider, Settings } from '../../../../shared/types.ts';
 import { ProviderError, dispatcherFor, errorFromResponse, getJson, httpRequest, sseEvents } from '../../../net.ts';
 import { safeJsonParse } from '../../../util.ts';
-import { effectiveEffort, imageBase64, parseArgs, providerHeaders, requestUrl, requireBase, requireKey } from './common.ts';
+import { effectiveEffort, imageBase64, missingImageText, parseArgs, providerHeaders, requestUrl, requireBase, requireKey } from './common.ts';
 import { officialJson, officialRequest, redactOfficialToken } from './official.ts';
 import type { OfficialAccess, OfficialProtocolAdapter } from './official.ts';
-import type { AssistantPart, ModelRequest, ProtocolAdapter, Quirks, StopReason, StreamEvent } from './types.ts';
+import type { AssistantMsg, AssistantPart, ModelRequest, ProtocolAdapter, Quirks, StopReason, StreamEvent } from './types.ts';
 import { learnFromBadRequest, quirksFor } from './types.ts';
+import { bareId } from './dialects.ts';
 
 // Google Gemini, two native surfaces:
 //
@@ -63,7 +64,10 @@ export function refineGoogleError(err: ProviderError): ProviderError {
   if (stated !== undefined) return wait(stated);
   if (quotaIds.some((q) => /PerMinute/.test(q))) return wait(60_000);
   if (/exhausted your capacity|capacity exceeded/i.test(message)) return terminal();
-  return status === 429 ? wait(undefined) : err;
+  if (status === 429) return wait(undefined);
+  // 499 (CANCELLED) is not a fault of the request either: back off and retry like a 503.
+  if (status === 499 && !err.retryable) return new ProviderError('SERVER', message, { status, body: err.body, retryAfterMs: err.retryAfterMs });
+  return err;
 }
 
 async function googleError(res: Response): Promise<ProviderError> {
@@ -122,6 +126,14 @@ function quotaProjectHeaders(access: OfficialAccess): Record<string, string> {
 }
 
 /**
+ * Thought signatures (and thought steps) only validate on the model that wrote them: turns from
+ * another Gemini model (2.5 before 3, say) are replayed without them.
+ */
+function sameSource(msg: AssistantMsg, req: ModelRequest): boolean {
+  return msg.origin.protocol === 'gemini' && bareId(msg.origin.model) === bareId(req.model.id);
+}
+
+/**
  * `generateContent` is the default everywhere: it is what Gemini CLI itself speaks, and its
  * request shapes are checked against Google's live schema validation
  * (`scripts/check-gemini-schema.ts`). The newer, stateful Interactions API is used when the
@@ -134,18 +146,25 @@ function usesInteractions(provider: Provider, q: Quirks): boolean {
 
 // ───────────────────────────── Interactions API ─────────────────────────────
 
+async function interactionImage(path: string, mediaType: string): Promise<unknown> {
+  const data = await imageBase64(path);
+  return data === undefined ? { type: 'text', text: missingImageText(path) } : { type: 'image', data, mime_type: mediaType };
+}
+
 async function interactionSteps(req: ModelRequest): Promise<unknown[]> {
   const steps: unknown[] = [];
   for (const msg of req.history) {
     if (msg.role === 'user') {
       const content: unknown[] = [];
       for (const p of msg.parts) {
-        if (p.t === 'text') content.push({ type: 'text', text: p.text });
-        else content.push({ type: 'image', data: await imageBase64(p.path), mime_type: p.mediaType });
+        // An empty text part (an image sent without words) is rejected.
+        if (p.t === 'text') {
+          if (p.text) content.push({ type: 'text', text: p.text });
+        } else content.push(await interactionImage(p.path, p.mediaType));
       }
-      steps.push({ type: 'user_input', content });
+      if (content.length) steps.push({ type: 'user_input', content });
     } else if (msg.role === 'assistant') {
-      const native = msg.origin.protocol === 'gemini';
+      const native = sameSource(msg, req);
       for (const p of msg.parts) {
         if (p.t === 'reasoning') {
           const d = p.data as { api?: string; step?: unknown } | undefined;
@@ -164,7 +183,7 @@ async function interactionSteps(req: ModelRequest): Promise<unknown[]> {
       let result: unknown = msg.output || '(no output)';
       if (msg.images?.length) {
         const parts: unknown[] = [{ type: 'text', text: msg.output || '(no output)' }];
-        for (const im of msg.images) parts.push({ type: 'image', data: await imageBase64(im.path), mime_type: im.mediaType });
+        for (const im of msg.images) parts.push(await interactionImage(im.path, im.mediaType));
         result = parts;
       }
       steps.push({ type: 'function_result', call_id: msg.callId, name: msg.name, result, is_error: msg.isError || undefined });
@@ -173,13 +192,14 @@ async function interactionSteps(req: ModelRequest): Promise<unknown[]> {
   return steps;
 }
 
-async function* streamInteractions(req: ModelRequest, q: Quirks): AsyncGenerator<StreamEvent> {
+async function* streamInteractions(req: ModelRequest, q: Quirks, sent: { body?: unknown }): AsyncGenerator<StreamEvent> {
   const body: Record<string, unknown> = {
     model: req.model.id,
     input: await interactionSteps(req),
     system_instruction: req.system,
     stream: true,
   };
+  sent.body = body;
   if (!q.drop.has('store')) body.store = false;
   if (req.tools.length) {
     const tools: unknown[] = req.tools.map((t) => ({
@@ -366,7 +386,8 @@ function simplifySchema(s: any): any {
       if (v.includes('null')) out.nullable = true;
       continue;
     }
-    out[k] = simplifySchema(v);
+    // `properties` maps names to schemas: a parameter may well be called `title` or `default`.
+    out[k] = k === 'properties' && v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).map(([n, x]) => [n, simplifySchema(x)])) : simplifySchema(v);
   }
   return out;
 }
@@ -380,16 +401,22 @@ async function generateContents(req: ModelRequest, needsSignature: boolean): Pro
     if (last && last.role === role) last.parts.push(...parts);
     else contents.push({ role, parts });
   };
+  const image = async (path: string, mediaType: string) => {
+    const data = await imageBase64(path);
+    return data === undefined ? { text: missingImageText(path) } : { inlineData: { mimeType: mediaType, data } };
+  };
   for (const msg of req.history) {
     if (msg.role === 'user') {
       const parts: unknown[] = [];
       for (const p of msg.parts) {
-        if (p.t === 'text') parts.push({ text: p.text });
-        else parts.push({ inlineData: { mimeType: p.mediaType, data: await imageBase64(p.path) } });
+        // An empty text part (an image sent without words) is rejected ("required oneof field 'data'").
+        if (p.t === 'text') {
+          if (p.text) parts.push({ text: p.text });
+        } else parts.push(await image(p.path, p.mediaType));
       }
       push('user', parts);
     } else if (msg.role === 'assistant') {
-      const native = msg.origin.protocol === 'gemini';
+      const native = sameSource(msg, req);
       const parts: unknown[] = [];
       let firstCall = true;
       for (const p of msg.parts) {
@@ -413,7 +440,7 @@ async function generateContents(req: ModelRequest, needsSignature: boolean): Pro
       const response = msg.isError ? { error: msg.output || 'error' } : { output: msg.output || '(no output)' };
       const id = wireCallIds.get(msg.callId);
       const parts: unknown[] = [{ functionResponse: { name: msg.name, response, ...(id ? { id } : {}) } }];
-      for (const im of msg.images ?? []) parts.push({ inlineData: { mimeType: im.mediaType, data: await imageBase64(im.path) } });
+      for (const im of msg.images ?? []) parts.push(await image(im.path, im.mediaType));
       push('user', parts);
     }
   }
@@ -422,7 +449,7 @@ async function generateContents(req: ModelRequest, needsSignature: boolean): Pro
 
 const THINKING_BUDGETS: Record<string, number> = { minimal: 512, low: 2048, medium: 8192, high: 24_576, xhigh: 32_768, max: 32_768 };
 
-async function* streamGenerate(req: ModelRequest, q: Quirks, access?: OfficialAccess): AsyncGenerator<StreamEvent> {
+async function* streamGenerate(req: ModelRequest, q: Quirks, sent: { body?: unknown }, access?: OfficialAccess): AsyncGenerator<StreamEvent> {
   const id = req.model.id.replace(/^models\//, '');
   const legacyThinking = /gemini-2\.5/.test(id);
   const thinking = /gemini-(2\.5|[3-9])/.test(id);
@@ -430,6 +457,7 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, access?: OfficialAc
     systemInstruction: { parts: [{ text: req.system }] },
     contents: await generateContents(req, thinking && !legacyThinking),
   };
+  sent.body = body;
   if (req.tools.length) {
     const useJsonSchema = !q.drop.has('parametersJsonSchema');
     body.tools = [
@@ -544,7 +572,9 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, access?: OfficialAc
     }
     if (cand.finishReason) finish = cand.finishReason;
   }
-  // A call that never got its closing marker is complete as far as it came.
+  // A call that never got its closing marker is complete as far as it came — unless the output
+  // limit cut it off: then its arguments may be truncated mid-value and it must not run.
+  const cutOff = !!open && finish === 'MAX_TOKENS';
   yield* close();
   flushText();
   if (reasoning) parts.unshift({ t: 'reasoning', text: reasoning });
@@ -562,7 +592,7 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, access?: OfficialAc
     yield { type: 'usage', usage: { inputTokens: input, outputTokens: output, cachedTokens: usage.cachedContentTokenCount ?? 0, reasoningTokens: usage.thoughtsTokenCount ?? 0, contextTokens: input + output } };
   }
   const hasCalls = parts.some((p) => p.t === 'tool_call');
-  const stop: StopReason = hasCalls ? 'tool_calls' : finish === 'MAX_TOKENS' ? 'max_tokens' : finish && /SAFETY|RECITATION|BLOCKLIST|PROHIBITED|SPII/.test(finish) ? 'filtered' : 'end';
+  const stop: StopReason = hasCalls && !cutOff ? 'tool_calls' : finish === 'MAX_TOKENS' ? 'max_tokens' : finish && /SAFETY|RECITATION|BLOCKLIST|PROHIBITED|SPII/.test(finish) ? 'filtered' : 'end';
   yield { type: 'done', stop, detail: stop === 'filtered' ? finish : undefined, message: { role: 'assistant', parts, origin: { protocol: 'gemini', providerId: req.provider.id, model: req.model.id } } };
 }
 
@@ -572,8 +602,9 @@ async function* stream(req: ModelRequest, access?: OfficialAccess): AsyncGenerat
   for (let attempt = 0; ; attempt++) {
     const interactions = !access && usesInteractions(req.provider, pq);
     let yielded = false;
+    const sent: { body?: unknown } = {};
     try {
-      const gen = interactions ? streamInteractions(req, q) : streamGenerate(req, q, access);
+      const gen = interactions ? streamInteractions(req, q, sent) : streamGenerate(req, q, sent, access);
       for await (const ev of gen) {
         yielded = true;
         yield ev;
@@ -582,7 +613,7 @@ async function* stream(req: ModelRequest, access?: OfficialAccess): AsyncGenerat
     } catch (e) {
       const err = access && e instanceof ProviderError ? refineGoogleError(e) : e;
       if (!yielded && err instanceof ProviderError && attempt < 5) {
-        if (err.code === 'INVALID_REQUEST' && learnFromBadRequest(q, err.message, DROPPABLE)) continue;
+        if (err.code === 'INVALID_REQUEST' && learnFromBadRequest(q, err.message, DROPPABLE, sent.body)) continue;
         // An endpoint without the Interactions API, or one that refuses the request as it
         // stands, is asked again the generateContent way.
         if ((err.code === 'NOT_FOUND' || err.code === 'INVALID_REQUEST') && interactions) {

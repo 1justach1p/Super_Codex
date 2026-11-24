@@ -12,14 +12,19 @@
 //
 // Shared by bin/super-codex.mjs, the desktop shell and the build script.
 
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const SOURCE_DIRS = ['server', 'shared'];
-/** Besides the sources: what decides which packages (and which versions) are built in. */
-const SOURCE_FILES = ['package.json', 'package-lock.json', path.join('scripts', 'build-server.mjs')];
+/**
+ * Besides the sources: what decides which packages (and which versions) are built in. The
+ * lockfile says what should be installed; npm's own record of what *is* installed
+ * (node_modules/.package-lock.json) changes with every install, so a build made before
+ * `npm install` caught up with a new lockfile does not count as fresh afterwards.
+ */
+const SOURCE_FILES = ['package.json', 'package-lock.json', path.join('node_modules', '.package-lock.json'), path.join('scripts', 'build-server.mjs')];
 
 function walk(dir, out) {
   let entries;
@@ -95,30 +100,80 @@ function canBuild(root) {
  * SUPER_CODEX_SERVER=sources forces the TypeScript sources, =built the build as it is.
  */
 function serverEntry(root, opts = {}) {
+  const p = entryPlan(root, opts);
+  if (p.entry) return p.entry;
+  const r = spawnSync(p.build.file, p.build.args, { ...p.build.options, encoding: 'utf8', timeout: BUILD_TIMEOUT_MS, stdio: ['ignore', 'ignore', 'pipe'] });
+  return entryAfterBuild(root, (r.error && r.error.message) || r.stderr || `exit code ${r.status}`);
+}
+
+/**
+ * serverEntry without blocking the calling thread while the build runs (the desktop shell's
+ * main process draws the window: it must not freeze for the length of a build).
+ */
+function serverEntryAsync(root, opts = {}) {
+  let p;
+  try {
+    p = entryPlan(root, opts);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  if (p.entry) return Promise.resolve(p.entry);
+  return new Promise((resolve) => {
+    let stderr = '';
+    let failure;
+    let child;
+    try {
+      child = spawn(p.build.file, p.build.args, { ...p.build.options, stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (e) {
+      resolve(entryAfterBuild(root, e.message));
+      return;
+    }
+    const timer = setTimeout(() => {
+      failure = `timed out after ${BUILD_TIMEOUT_MS / 1000} s`;
+      child.kill();
+    }, BUILD_TIMEOUT_MS);
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (d) => {
+      stderr = (stderr + d).slice(-8000);
+    });
+    child.on('error', (e) => {
+      failure = failure || e.message;
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(entryAfterBuild(root, failure || stderr || `exit code ${code}`));
+    });
+  });
+}
+
+const BUILD_TIMEOUT_MS = 120_000;
+
+/** What serverEntry settles without building (`entry`), or the build to run first (`build`). */
+function entryPlan(root, opts) {
   const sources = path.join(root, 'server', 'main.ts');
   const { main } = builtPaths(root);
   const hasSources = fs.existsSync(sources);
   const force = String(process.env.SUPER_CODEX_SERVER || '').toLowerCase();
-  if (force === 'sources' && hasSources) return { file: sources, built: false, note: 'sources forced by SUPER_CODEX_SERVER' };
-  if (force === 'built' && fs.existsSync(main)) return { file: main, built: true, note: 'build forced by SUPER_CODEX_SERVER' };
+  if (force === 'sources' && hasSources) return { entry: { file: sources, built: false, note: 'sources forced by SUPER_CODEX_SERVER' } };
+  if (force === 'built' && fs.existsSync(main)) return { entry: { file: main, built: true, note: 'build forced by SUPER_CODEX_SERVER' } };
 
   // Without the sources there is nothing to compare with: the build is what there is.
   if (!hasSources) {
-    if (fs.existsSync(main)) return { file: main, built: true };
+    if (fs.existsSync(main)) return { entry: { file: main, built: true } };
     throw new Error(`The Super Codex server was not found in ${root}.`);
   }
-  let state = buildState(root);
-  let note;
-  if (state !== 'fresh' && opts.rebuild !== false && canBuild(root)) {
-    const env = { ...process.env, ...(opts.env || {}) };
-    const r = spawnSync(opts.node || process.execPath, [path.join(root, 'scripts', 'build-server.mjs'), '--quiet'], { cwd: root, env, windowsHide: true, encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'ignore', 'pipe'] });
-    // Looked at again whatever the outcome: two starts at the same moment both try to build,
-    // and the one that loses the race still finds the other's build in place.
-    state = buildState(root);
-    if (state !== 'fresh') note = `the server could not be built (${String((r.error && r.error.message) || r.stderr || `exit code ${r.status}`).trim().split('\n').pop()}); running the sources`;
-  }
-  if (state === 'fresh') return { file: main, built: true, note };
-  return { file: sources, built: false, note };
+  if (buildState(root) === 'fresh') return { entry: { file: main, built: true } };
+  if (opts.rebuild === false || !canBuild(root)) return { entry: { file: sources, built: false } };
+  const env = { ...process.env, ...(opts.env || {}) };
+  return { build: { file: opts.node || process.execPath, args: [path.join(root, 'scripts', 'build-server.mjs'), '--quiet'], options: { cwd: root, env, windowsHide: true } } };
 }
 
-module.exports = { serverEntry, buildState, sourceHash, builtPaths, canBuild };
+function entryAfterBuild(root, failure) {
+  // Looked at again whatever the outcome: two starts at the same moment both try to build,
+  // and the one that loses the race still finds the other's build in place.
+  if (buildState(root) === 'fresh') return { file: builtPaths(root).main, built: true };
+  const why = String(failure).trim().split('\n').pop();
+  return { file: path.join(root, 'server', 'main.ts'), built: false, note: `the server could not be built (${why}); running the sources` };
+}
+
+module.exports = { serverEntry, serverEntryAsync, buildState, sourceHash, builtPaths, canBuild };

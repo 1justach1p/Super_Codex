@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import { HttpError } from './util.ts';
 
 // Media the agent made or points at (a song it rendered, a clip, a chart) is played in the
@@ -40,14 +41,21 @@ export function mediaType(file: string): string | undefined {
 export function resolveMediaPath(raw: string, workspaceRoot: string | undefined, home: string): string {
   let p = raw.trim();
   if (/^file:\/\//i.test(p)) {
+    let url: URL;
     try {
-      p = decodeURIComponent(new URL(p).pathname);
+      url = new URL(p);
+      p = decodeURIComponent(url.pathname);
     } catch {
       throw new HttpError(400, 'Invalid URL');
     }
+    // file://server/share/x: a network share.
+    if (url.hostname && url.hostname !== 'localhost') throw new HttpError(400, 'Network paths are not served');
     // file:///C:/x → /C:/x
     if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
   }
+  // UNC and device paths (\\server\share, //server/share, \\?\…, \\.\…): opening one can reach
+  // another machine (and hand it this user's credentials), so none is served.
+  if (/^[\\/]{2}/.test(p)) throw new HttpError(400, 'Network paths are not served');
   if (p === '~' || p.startsWith('~/') || p.startsWith('~\\')) p = path.join(home, p.slice(1));
   if (path.isAbsolute(p)) return path.resolve(p);
   if (!workspaceRoot) throw new HttpError(400, 'A folder path is required');
@@ -80,10 +88,18 @@ export async function sendMedia(req: IncomingMessage, res: ServerResponse, file:
     start = Math.max(0, start);
     res.writeHead(206, { ...base, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': end - start + 1 });
     if (req.method === 'HEAD') return void res.end();
-    fs.createReadStream(file, { start, end }).pipe(res);
+    stream(fs.createReadStream(file, { start, end }), res);
     return;
   }
   res.writeHead(200, { ...base, 'content-length': size });
   if (req.method === 'HEAD') return void res.end();
-  fs.createReadStream(file).pipe(res);
+  stream(fs.createReadStream(file), res);
+}
+
+/**
+ * With `pipeline`, not `pipe`: a player that lets go of a request (it does on every seek) closes
+ * the file, and a read that fails ends the response instead of leaving it hanging.
+ */
+function stream(from: fs.ReadStream, res: ServerResponse): void {
+  pipeline(from, res, () => {});
 }

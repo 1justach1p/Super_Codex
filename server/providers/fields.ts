@@ -53,12 +53,24 @@ export function isSecretHeader(name: string): boolean {
 }
 
 export function isSecretEnv(name: string): boolean {
-  return /key|token(?!s)|secret|passw|credential/i.test(name);
+  // Header lists (`ANTHROPIC_CUSTOM_HEADERS: Authorization: …`) and proxy URLs carry credentials too.
+  return /key|token(?!s)|secret|passw|credential|headers|(^|_)proxy$/i.test(name);
 }
 
 export function maskRecord(rec: Record<string, string> | undefined, secret: (k: string) => boolean): Record<string, string> | undefined {
   if (!rec) return undefined;
   return Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, secret(k) && v ? MASK : v]));
+}
+
+/**
+ * Copying a provider: the secret entries of `source` that `merged` lacks (the client only ever
+ * saw them masked, so it sent the mask or left them out) are taken from the source.
+ */
+export function addMissingSecrets(merged: Record<string, string> | undefined, source: Record<string, string> | undefined, secret: (k: string) => boolean): Record<string, string> | undefined {
+  const out = { ...(merged ?? {}) };
+  const have = new Set(Object.keys(out).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(source ?? {})) if (secret(k) && v && !have.has(k.toLowerCase())) out[k] = v;
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**

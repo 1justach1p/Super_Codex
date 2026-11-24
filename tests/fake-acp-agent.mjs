@@ -14,6 +14,9 @@
 //   [qwen-tools] message shapes recorded from Qwen Code 0.28 (result objects, usage in `_meta`)
 //   FAKE_ACP_UNTRUSTED=1     like Gemini CLI in a folder it does not trust: privileged modes are
 //                            refused, and "always allow" makes the step fail
+//   FAKE_ACP_NEW_DELAY=<ms>  session/new takes this long
+//   [fswrite:<path>]  write a file at a path relative to the session folder
+//   [terminal-bg]     run a command that leaves a background process holding its output open
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -197,6 +200,28 @@ async function prompt(params) {
     const file = path.join(s.cwd, 'input.txt');
     const res = await request('fs/read_text_file', { sessionId: sid, path: file, line: 2, limit: 2 });
     await say(`File says: ${JSON.stringify(res.content)}`);
+    return done('end_turn');
+  }
+  const fsTo = /\[fswrite:([^\]]+)\]/.exec(text);
+  if (fsTo) {
+    // Writes to a path of the prompt's choosing (relative to the session folder).
+    try {
+      await request('fs/write_text_file', { sessionId: sid, path: path.join(s.cwd, fsTo[1]), content: 'written through a path\n' });
+      await say('Wrote it.');
+    } catch (e) {
+      await say(`Write refused: ${e.message}`);
+    }
+    return done('end_turn');
+  }
+  if (text.includes('[terminal-bg]')) {
+    // A command that exits at once but leaves a process running in the background with its output open.
+    const script = "require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: 'inherit' }).unref(); console.log('started')";
+    const t0 = Date.now();
+    const { terminalId } = await request('terminal/create', { sessionId: sid, command: process.execPath, args: ['-e', script], cwd: s.cwd });
+    const exit = await request('terminal/wait_for_exit', { sessionId: sid, terminalId });
+    const out = await request('terminal/output', { sessionId: sid, terminalId });
+    await request('terminal/release', { sessionId: sid, terminalId });
+    await say(`exit=${exit.exitCode} output=${JSON.stringify(out.output.trim())} waited=${Date.now() - t0 < 3000 ? 'briefly' : 'long'}`);
     return done('end_turn');
   }
   if (text.includes('[fswrite]')) {
@@ -405,8 +430,10 @@ const handlers = {
     log('logout', {});
     return {};
   },
-  'session/new'(params) {
+  async 'session/new'(params) {
     log('session/new', { params });
+    // FAKE_ACP_NEW_DELAY: a slow start (an agent connecting its MCP servers, say).
+    if (process.env.FAKE_ACP_NEW_DELAY) await sleep(Number(process.env.FAKE_ACP_NEW_DELAY));
     if (!isAuthed()) throw new RpcError(-32000, 'Authentication required');
     const s = newSession(`sess_${process.pid}_${++seq}`, params.cwd);
     persist();

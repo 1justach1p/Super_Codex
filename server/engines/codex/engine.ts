@@ -21,6 +21,7 @@ import type { EngineManager, EngineController } from '../manager.ts';
 import type { Runtime } from '../../runtime.ts';
 import type { ApprovalOutcome, Engine, NewItem, TurnContext, TurnInput, TurnOutcome } from '../types.ts';
 import { handoffText, unseenItems, withHandoff } from '../handoff.ts';
+import { killTree } from '../native/tools/shell.ts';
 import { RpcError, RpcPeer, childEnv, spawnCli } from '../proc.ts';
 import type { ResolvedCli } from '../proc.ts';
 import { CLI_DEFAULT_MODEL, engineOf } from '../../providers/registry.ts';
@@ -99,6 +100,8 @@ class AppServer {
   readonly proc: ChildProcess;
   readonly peer: RpcPeer;
   readonly loaded = new Set<string>();
+  /** Per loaded thread, the thread-level options it was started or resumed with (see `ensureThread`). */
+  readonly threadOptions = new Map<string, string>();
   readonly closed: Promise<void>;
   info?: InitializeResponse;
   exited = false;
@@ -203,7 +206,11 @@ class TurnRun {
 
   setTurnId(id: string): void {
     this.turnId ??= id;
-    if (this.interruptRequested) this.sendInterrupt();
+    if (!this.interruptRequested) return;
+    // Given up on before Codex said which turn it started: that turn still has to be stopped,
+    // and what it sends from now on kept out of the next one.
+    if (this.finished) this.host.markStale(this.turnId);
+    this.sendInterrupt();
   }
 
   requestInterrupt(): void {
@@ -221,7 +228,7 @@ class TurnRun {
   }
 
   private sendInterrupt(): void {
-    if (this.interruptSent || this.finished || !this.turnId) return;
+    if (this.interruptSent || !this.turnId) return;
     this.interruptSent = true;
     this.server.peer.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 10_000).catch(() => {});
   }
@@ -743,6 +750,8 @@ class CodexHost {
   private servers = new Map<string, AppServer>();
   private starting = new Map<string, Promise<AppServer>>();
   private closing = false;
+  /** Bumped by every shutdown: a process that finishes starting under an older one is closed again. */
+  private generation = 0;
   private st: EngineStatus = { id: 'codex', label: 'Codex', installed: false, login: { state: 'unknown' } };
   private limits = new Map<string, RateLimitSnapshot>();
   /** Count of pushed rate-limit updates, so a slower read never overwrites a newer push. */
@@ -916,6 +925,7 @@ class CodexHost {
   }
 
   private async spawn(spec: ServerSpec): Promise<AppServer> {
+    const generation = this.generation;
     let srv: AppServer;
     // The command line never carries secrets (keys travel in the environment), so it is safe to show.
     if (/\bcodex\b/.test(process.env.SUPER_CODEX_DEBUG ?? '')) console.log(`[codex] starting ${spec.cli.resolved} ${spec.args.join(' ')}`);
@@ -936,6 +946,12 @@ class CodexHost {
     } catch (e) {
       srv.peer.close();
       throw new Error(`Codex app-server did not start: ${errMessage(e)}`);
+    }
+    // Codex was stopped (switched off) while this process was starting: it must not stay behind.
+    if (this.closing || generation !== this.generation) {
+      srv.retired = true;
+      srv.peer.close();
+      throw new Error('Codex was stopped while it was starting.');
     }
     srv.peer.notify('initialized');
     this.servers.set(spec.key, srv);
@@ -978,7 +994,7 @@ class CodexHost {
       srv.retired = true;
       srv.peer.close();
       void Promise.race([srv.closed, new Promise((r) => setTimeout(r, 2500).unref?.())]).then(() => {
-        if (srv.proc.exitCode === null) srv.proc.kill();
+        if (srv.proc.exitCode === null) killTree(srv.proc);
       });
       n++;
     }
@@ -1042,6 +1058,8 @@ class CodexHost {
 
   async shutdown(): Promise<void> {
     this.closing = true;
+    // Processes still starting close themselves when they are up (see `spawn`).
+    this.generation++;
     if (this.accountTimer) clearTimeout(this.accountTimer);
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
@@ -1052,7 +1070,7 @@ class CodexHost {
       all.map(async (s) => {
         s.peer.close();
         await Promise.race([s.closed, new Promise((r) => setTimeout(r, 2500))]);
-        if (s.proc.exitCode === null) s.proc.kill();
+        if (s.proc.exitCode === null) killTree(s.proc);
       }),
     );
     this.closing = false;
@@ -1334,11 +1352,19 @@ class CodexHost {
       config: this.threadConfig(spec, model),
       developerInstructions: ctx.settings.customInstructions?.trim() || undefined,
     };
+    // What only applies when a thread is started or loaded (turns carry the rest themselves).
+    const options = JSON.stringify([common.developerInstructions ?? '', common.config ?? null]);
     if (prev && st.codexProviderKey === spec.key) {
-      if (srv.loaded.has(prev)) return prev;
+      if (srv.loaded.has(prev)) {
+        if (srv.threadOptions.get(prev) === options) return prev;
+        // Instructions or limits changed since it was loaded: unload it, and resume it with the new ones.
+        srv.loaded.delete(prev);
+        await srv.peer.request('thread/unsubscribe', { threadId: prev }, 10_000).catch(() => {});
+      }
       try {
         await srv.peer.request('thread/resume', { threadId: prev, ...common, excludeTurns: true }, 60_000);
         srv.loaded.add(prev);
+        srv.threadOptions.set(prev, options);
         return prev;
       } catch (e) {
         if (ctx.signal.aborted) throw e;
@@ -1354,6 +1380,7 @@ class CodexHost {
       try {
         const r = await srv.peer.request<ThreadStartResponse>('thread/fork', { threadId: imp.nativeId, ...common, excludeTurns: true }, 60_000);
         srv.loaded.add(r.thread.id);
+        srv.threadOptions.set(r.thread.id, options);
         const prior = await ctx.priorItems();
         ctx.setEngineState({ codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: [], codexTotalTokens: 0, codexFast: false, codexImportTried: true, codexSeen: prior[prior.length - 1]?.turnId });
         return r.thread.id;
@@ -1365,6 +1392,7 @@ class CodexHost {
     }
     const r = await srv.peer.request<ThreadStartResponse>('thread/start', common, 60_000);
     srv.loaded.add(r.thread.id);
+    srv.threadOptions.set(r.thread.id, options);
     ctx.setEngineState({ codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: [], codexTotalTokens: 0, codexFast: false, codexSeen: undefined });
     return r.thread.id;
   }
@@ -1376,6 +1404,7 @@ class CodexHost {
     const run = this.runs.get(tid);
     if (run) run.requestInterrupt();
     const srv = this.servers.get(String(st?.codexProviderKey ?? ''));
+    srv?.threadOptions.delete(tid);
     if (srv?.loaded.delete(tid)) await srv.peer.request('thread/unsubscribe', { threadId: tid }, 10_000).catch(() => {});
   }
 
@@ -1514,17 +1543,25 @@ export class CodexEngine implements Engine {
     if (!tid || !keepItems.length) return;
     const provider = from.model ? this.host.runtime.registry.resolve(from.model)?.provider : undefined;
     if (!provider) return;
+    // The copy forks Codex's thread at the last kept turn Codex ran (never later). Kept turns after
+    // it, run elsewhere (compaction, another engine), reach the copy as a text record.
+    const turns = Array.isArray(st.codexTurns) ? (st.codexTurns as [string, string][]) : [];
+    const kept = new Set(keepItems.map((i) => i.turnId));
+    let idx = -1;
+    for (let i = turns.length - 1; i >= 0 && idx < 0; i--) if (kept.has(turns[i][0])) idx = i;
+    // No turn of its own: a thread that only holds an imported conversation, which the copy keeps whole.
+    const seen = idx >= 0 ? turns[idx][0] : !turns.length ? str(st.codexSeen) : undefined;
+    // Otherwise everything Codex ran comes after the fork point: the copy starts a session of its own.
+    if (!seen || !kept.has(seen)) return;
     try {
       const spec = await this.host.specFor(provider);
       if (spec.key !== st.codexProviderKey) return;
       const srv = await this.host.server(spec);
-      const turns = Array.isArray(st.codexTurns) ? (st.codexTurns as [string, string][]) : [];
-      const lastKept = keepItems[keepItems.length - 1].turnId;
-      const idx = turns.findIndex(([ours]) => ours === lastKept);
       const lastTurnId = idx >= 0 && idx < turns.length - 1 ? turns[idx][1] : undefined;
       const r = await srv.peer.request<ThreadStartResponse>('thread/fork', { threadId: tid, ...(lastTurnId ? { lastTurnId } : {}), excludeTurns: true }, 60_000);
+      // Loaded without this app's thread options: the first turn resumes it with them (see `ensureThread`).
       srv.loaded.add(r.thread.id);
-      to.engineState = { codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: idx >= 0 ? turns.slice(0, idx + 1) : turns };
+      to.engineState = { codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: idx >= 0 ? turns.slice(0, idx + 1) : [], codexSeen: seen };
     } catch (e) {
       // The copy still works; Codex just starts it without the earlier context.
       console.error('[codex] thread/fork failed:', errMessage(e));

@@ -11,7 +11,7 @@ const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage,
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
-const { ROOT, IS_WIN, dataHome, readJson, writeJson, readSettings, ensureServer } = require('./server-control.cjs');
+const { ROOT, IS_WIN, dataHome, serverHome, readJson, writeJson, readSettings, ensureServer, runningServer, probeUrl } = require('./server-control.cjs');
 const flags = require('./chromium-flags.cjs');
 
 const HOME = dataHome();
@@ -282,10 +282,26 @@ function createWindow(style = controlsStyle()) {
   wc.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
     // -3 is ERR_ABORTED (a navigation we replaced ourselves).
     if (!isMainFrame || code === -3 || quitting || !isAppUrl(url)) return;
-    showFailure('stopped', `${desc} (${code})`);
+    // The server may only have moved to another port (Remote access): follow it rather than
+    // report it stopped.
+    void refreshServerUrl().then((moved) => {
+      if (w.isDestroyed() || quitting) return;
+      if (moved && server) void w.loadURL(`${server.url}/`).catch(() => {});
+      else showFailure('stopped', `${desc} (${code})`);
+    });
   });
+  const crashes = [];
   wc.on('render-process-gone', (_e, details) => {
     if (quitting || details.reason === 'clean-exit') return;
+    // Reloaded after a crash, but not in a loop: a page whose renderer cannot run (or cannot
+    // even start) would otherwise go on failing a few times a second.
+    const now = Date.now();
+    while (crashes.length && now - crashes[0] > 60_000) crashes.shift();
+    crashes.push(now);
+    if (crashes.length > 3) {
+      if (!isSplashUrl(wc.getURL())) showFailure('failed', `The window's page stopped ${crashes.length} times in a minute (${details.reason}).`);
+      return;
+    }
     setTimeout(() => {
       if (!w.isDestroyed()) wc.reload();
     }, 300);
@@ -362,8 +378,15 @@ function recreateWindow(style) {
   win.once('show', () => {
     old.destroy();
     swapping = false;
+    // Asked for again while this swap was under way: apply the last request now.
+    const again = pendingControls;
+    pendingControls = null;
+    if (again && again !== currentControls) recreateWindow(again);
   });
 }
+
+/** A window-button style asked for while a swap was under way. */
+let pendingControls = null;
 
 function SPLASH_URL() {
   return pathToFileURL(SPLASH).toString();
@@ -441,14 +464,30 @@ async function start() {
       appOrigin = originOf(URL_OVERRIDE);
       await win.loadURL(URL_OVERRIDE);
     } else {
-      server = await ensureServer({ args: SELFTEST_DIR ? selftestServerArgs() : [] });
-      appOrigin = originOf(server.url);
-      server.onExit((code) => {
-        if (quitting) return;
-        const tail = server ? server.logTail() : '';
-        server = null;
-        showFailure('stopped', `exit code ${code}`, tail);
-      });
+      if (server && server.owned && !server.exited) {
+        // The server this shell started is still running (the page failed to load, say): it is
+        // not replaced — a second one would share its data — at most it has moved to another port.
+        await refreshServerUrl();
+        if (!(await probeUrl(server.url, 3000))) {
+          // Running but not answering: stopped first, then started again below.
+          const hung = server;
+          server = null;
+          await hung.stop();
+        }
+      }
+      if (!server || !server.owned || server.exited) {
+        const s = await ensureServer({ args: serverArgs() });
+        server = s;
+        appOrigin = originOf(s.url);
+        s.onExit((code) => {
+          // Only the server the window is on right now; one that was replaced says nothing.
+          if (quitting || server !== s) return;
+          const tail = s.logTail();
+          server = null;
+          showFailure('stopped', `exit code ${code}`, tail);
+        });
+      }
+      watchServerFile();
       sendShellStatus({ state: 'connecting' });
       if (win && !win.isDestroyed()) await win.loadURL(`${server.url}/`);
     }
@@ -459,6 +498,63 @@ async function start() {
   } finally {
     starting = false;
   }
+}
+
+function serverArgs() {
+  return SELFTEST_DIR ? selftestServerArgs() : [];
+}
+
+/**
+ * Take the server's address from its server.json again. It changes when the port is changed
+ * under Remote access: the server listens on the new port and gives up the old one. Resolves
+ * to true when the address moved (and `server.url` / `appOrigin` now point at the new one).
+ */
+async function refreshServerUrl() {
+  const s = server;
+  if (!s) return false;
+  const info = await runningServer(serverHome(serverArgs()));
+  // Another process's file (the server we use is not the one holding the data directory).
+  if (!info || server !== s || (s.pid && info.pid !== s.pid) || info.url === s.url) return false;
+  s.url = info.url;
+  s.port = info.port;
+  appOrigin = originOf(info.url);
+  return true;
+}
+
+/** Follows the server to its new port while the window shows the app at the old one. */
+let serverFileWatcher = null;
+let serverFileTimer;
+function watchServerFile() {
+  if (serverFileWatcher) return;
+  const home = serverHome(serverArgs());
+  try {
+    // The folder, not the file: the server replaces server.json (write + rename), which a watch
+    // on the file itself would not survive.
+    serverFileWatcher = fs.watch(home, { persistent: false }, (_event, name) => {
+      if (name && String(name) !== 'server.json') return;
+      clearTimeout(serverFileTimer);
+      serverFileTimer = setTimeout(() => void followServer(), 300);
+    });
+    serverFileWatcher.on('error', () => {});
+  } catch {
+    /* no folder to watch: a failed page load still finds the new port (did-fail-load) */
+  }
+}
+
+async function followServer() {
+  const before = appOrigin;
+  if (quitting || !(await refreshServerUrl()) || !win || win.isDestroyed() || !server) return;
+  const current = win.webContents.getURL();
+  if (originOf(current) !== before) return;
+  // The same page at the new address.
+  let next = `${server.url}/`;
+  try {
+    const u = new URL(current);
+    next = `${server.url}${u.pathname}${u.search}${u.hash}`;
+  } catch {
+    /* the start page then */
+  }
+  void win.loadURL(next).catch(() => {});
 }
 
 let serverStopped = false;
@@ -519,7 +615,10 @@ ipcMain.on('sc:set-controls', (e, style) => {
   // The frame is fixed when a window is created, so switching styles swaps the window. The
   // page's call is authoritative: the server writes the same choice to settings.json a little
   // later (debounced), so reading that file here would still see the old value.
-  if (next !== currentControls) recreateWindow(next);
+  // During a swap the window being replaced is still on screen and can ask again: swapping
+  // the new window before it has shown would leave the old one behind for good.
+  if (swapping) pendingControls = next;
+  else if (next !== currentControls) recreateWindow(next);
 });
 
 // Start-up page only.

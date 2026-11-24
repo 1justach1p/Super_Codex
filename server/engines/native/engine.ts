@@ -22,7 +22,7 @@ import { goalTools } from './tools/goal.ts';
 import { threadTools } from './tools/threads.ts';
 import { toolsFor, validateArgs } from './tools/profiles.ts';
 import type { ToolBinding } from './tools/profiles.ts';
-import { killThreadJobs, resolveShell } from './tools/shell.ts';
+import { killJob, killThreadJobs, resolveShell } from './tools/shell.ts';
 import type { Job } from './tools/shell.ts';
 
 const MAX_STEPS = 600;
@@ -64,6 +64,8 @@ interface StepResult {
   stop: StopReason;
   detail?: string;
   toolItems: Map<string, ToolItem>;
+  /** The provider said how much of the context the request used. */
+  reportedUsage: boolean;
 }
 
 /** What the model is told when a background command it started has ended. */
@@ -188,6 +190,35 @@ function previewTitle(raw: string): string | undefined {
  * The built-in agent loop: speaks each provider's native protocol and presents each model
  * family with the tool vocabulary it knows.
  */
+/**
+ * What a tool call gives; or, once the user stopped it and it has not ended a moment later (a
+ * tool that does not watch its signal), an abort: the turn goes on without it.
+ */
+function untilStopped<T>(work: Promise<T>, stop: AbortSignal, graceMs = 3000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let timer: NodeJS.Timeout | undefined;
+    const onStop = () => {
+      timer = setTimeout(() => reject(abortError()), graceMs);
+    };
+    const settle = () => {
+      clearTimeout(timer);
+      stop.removeEventListener('abort', onStop);
+    };
+    if (stop.aborted) onStop();
+    else stop.addEventListener('abort', onStop, { once: true });
+    work.then(
+      (v) => {
+        settle();
+        resolve(v);
+      },
+      (e) => {
+        settle();
+        reject(e);
+      },
+    );
+  });
+}
+
 export class NativeEngine implements Engine {
   readonly id = 'native' as const;
   private readonly store: Store;
@@ -202,6 +233,10 @@ export class NativeEngine implements Engine {
   private repeats = new WeakMap<TurnContext, { key: string; n: number }>();
   /** Contexts that belong to a sub-agent, with the rows of theirs that were made visible. */
   private subs = new WeakMap<TurnContext, { visible: Set<ID> }>();
+  /** Tool calls running now, by row id: aborting one stops that call alone (the user's stop button). */
+  private stoppers = new Map<ID, AbortController>();
+  /** Background commands still running, by the id of the row that started them. */
+  private jobRows = new Map<ID, string>();
 
   constructor(store: Store) {
     this.store = store;
@@ -223,6 +258,29 @@ export class NativeEngine implements Engine {
     list.push({ id: job.id, command: job.command, exitCode: job.exitCode ?? null, seconds: Math.max(0, Math.round(((job.endedAt ?? Date.now()) - job.startedAt) / 1000)), tail: job.buf.toString().slice(-1500) });
     this.finishedJobs.set(threadId, list);
     this.host?.wake(threadId, `Background command finished (exit code ${job.exitCode ?? 'unknown'}): ${oneLine(job.command, 160)}`);
+  }
+
+  /**
+   * News of ended background commands the model has not been told yet: a turn that ended before
+   * its next step (output or step limit, a refusal, an error, an interrupt) leaves it waiting.
+   */
+  hasPendingNotes(threadId: ID): boolean {
+    return !!this.finishedJobs.get(threadId)?.length;
+  }
+
+  /**
+   * Stop one running tool call, its row being `itemId`: a command (the model is told the user
+   * stopped it and the turn goes on), a sub-agent, or a background command. False when this engine
+   * runs nothing for that row.
+   */
+  stopTool(_threadId: ID, itemId: ID): boolean {
+    const stop = this.stoppers.get(itemId);
+    if (stop) {
+      stop.abort();
+      return true;
+    }
+    const job = this.jobRows.get(itemId);
+    return !!job && killJob(job);
   }
 
   private takeJobNotes(threadId: ID): string | undefined {
@@ -262,7 +320,8 @@ export class NativeEngine implements Engine {
     } catch {
       /* new thread */
     }
-    this.histories.set(threadId, h);
+    // (A deleted thread is not kept: what still unwinds in it works on a copy nobody keeps.)
+    if (!this.store.isDeleted(threadId)) this.histories.set(threadId, h);
     return h;
   }
 
@@ -270,8 +329,13 @@ export class NativeEngine implements Engine {
     const prev = this.writeChains.get(threadId) ?? Promise.resolve();
     const next = prev
       .then(async () => {
+        // A deleted thread keeps nothing on disk, whatever is still unwinding in it (an interrupt
+        // the turn answers late writes its repairs then).
+        if (this.store.isDeleted(threadId)) return;
         await fsp.mkdir(threadDir(threadId), { recursive: true });
         await fsp.appendFile(this.historyFile(threadId), line + '\n');
+        // Deleted while the line was being written: take away the folder the write made.
+        if (this.store.isDeleted(threadId)) await fsp.rm(threadDir(threadId), { recursive: true, force: true });
       })
       .catch((e) => console.error('[native] history write failed', errMessage(e)));
     this.writeChains.set(threadId, next);
@@ -287,7 +351,7 @@ export class NativeEngine implements Engine {
 
   private reset(threadId: ID, msgs: HistoryMsg[]): HistoryMsg[] {
     const h = [...msgs];
-    this.histories.set(threadId, h);
+    if (!this.store.isDeleted(threadId)) this.histories.set(threadId, h);
     void this.persist(threadId, JSON.stringify({ reset: h }));
     return h;
   }
@@ -438,6 +502,8 @@ export class NativeEngine implements Engine {
     let nudge: string | undefined;
     const emptyRetries = resolved.provider.type === 'gemini' || resolved.model.family === 'gemini' ? EMPTY_ANSWER.geminiRetries : EMPTY_ANSWER.otherRetries;
     let compactedForOverflow = false;
+    /** The last request came back with the provider's count of the context. */
+    let reported = false;
     try {
       for (let step = 0; step < MAX_STEPS; step++) {
         if (ctx.signal.aborted) throw abortError();
@@ -447,7 +513,8 @@ export class NativeEngine implements Engine {
         }
 
         const window = resolved.model.contextWindow ?? 128_000;
-        let used = Math.max(thread.stats.contextTokens, step === 0 ? estimateTokens(history) : 0);
+        // The provider's figure, or an estimate when it has not reported one for the last request.
+        let used = Math.max(thread.stats.contextTokens, step === 0 || !reported ? estimateTokens(history) : 0);
         // Old tool output is the cheapest thing to give up: clear it before resorting to a summary
         // (dsh and ZCode manage context the same way).
         if (ctx.settings.autoCompact && used > window * PRUNE_AT) {
@@ -474,6 +541,7 @@ export class NativeEngine implements Engine {
           }
           throw e;
         }
+        reported = res.reportedUsage;
         // An answer with nothing in it — no words, no tool call. It is not kept: the model is
         // asked again (see EMPTY_ANSWER above), and if that does not help the user is told,
         // rather than the turn ending as if the model had answered.
@@ -493,6 +561,15 @@ export class NativeEngine implements Engine {
 
         const calls = res.message.parts.filter((p): p is ToolCall => p.t === 'tool_call');
 
+        if ((res.stop === 'refusal' || res.stop === 'filtered') && calls.length) {
+          // The answer was stopped after it began a call: the call never runs, but it needs a
+          // result all the same, or every later request of this conversation is invalid.
+          for (const c of calls) {
+            const it = res.toolItems.get(c.id);
+            if (it) await ctx.update({ ...it, status: 'failed', error: 'The provider stopped the response before this call could run' });
+          }
+          this.push(thread.id, history, ...calls.map((c): ToolMsg => ({ role: 'tool', callId: c.id, name: c.name, custom: c.custom, isError: true, output: 'The response was stopped by the provider before this tool call could run. It was not executed.' })));
+        }
         if (res.stop === 'refusal') {
           await ctx.notice('warn', res.detail ? `The model declined to continue: ${res.detail}` : 'The model declined to continue with this request.', 'REFUSAL');
           return finish({ status: 'completed' });
@@ -586,6 +663,7 @@ export class NativeEngine implements Engine {
       const rawArgs = new Map<string, string>();
       const lastPreview = new Map<string, number>();
       let done: { message: AssistantMsg; stop: StopReason; detail?: string } | undefined;
+      let reportedUsage = false;
 
       const closeText = async () => {
         if (!textItem) return;
@@ -692,6 +770,7 @@ export class NativeEngine implements Engine {
               break;
             }
             case 'usage':
+              if (ev.usage.contextTokens) reportedUsage = true;
               ctx.addUsage({ ...ev.usage, contextWindow: req.model.contextWindow });
               break;
             case 'done':
@@ -724,7 +803,7 @@ export class NativeEngine implements Engine {
           it.input = clip(args);
           await this.live(ctx, it);
         }
-        return { ...done, toolItems };
+        return { ...done, toolItems, reportedUsage };
       } catch (e) {
         const aborted = isAbort(e) || ctx.signal.aborted;
         if (aborted) {
@@ -825,7 +904,8 @@ export class NativeEngine implements Engine {
    * Run a task in a fresh context with the same model and tools. Its steps are summarised on
    * the task's own row; a step only gets a row of its own when it needs the user's approval.
    */
-  private async runSubagent(ctx: TurnContext, task: ToolItem, args: Record<string, unknown>): Promise<ToolResult> {
+  /** `signal`: the task's own (the turn's, or the user's stop button for this one call). */
+  private async runSubagent(ctx: TurnContext, task: ToolItem, args: Record<string, unknown>, signal: AbortSignal = ctx.signal): Promise<ToolResult> {
     const prompt = String(args.prompt ?? '').trim();
     if (!prompt) return { output: 'The sub-agent was given no task. Put the full task in `prompt`.', isError: true };
     const label = oneLine(String(args.description || 'sub-agent'), 60);
@@ -837,6 +917,7 @@ export class NativeEngine implements Engine {
     };
     const sub: TurnContext = {
       ...ctx,
+      signal,
       input: { text: prompt, attachments: [] },
       add: (async (item: NewItem) => {
         if (item.type === 'notice') {
@@ -896,12 +977,12 @@ export class NativeEngine implements Engine {
     let report = '';
     let continues = 0;
     for (let step = 0; step < SUB_MAX_STEPS; step++) {
-      if (ctx.signal.aborted) throw abortError();
+      if (signal.aborted) throw abortError();
       let res: StepResult;
       try {
         res = await this.callModel(sub, this.baseRequest(sub, system, history, specs), byName);
       } catch (e) {
-        if (isAbort(e) || ctx.signal.aborted) throw abortError();
+        if (isAbort(e) || signal.aborted) throw abortError();
         return { output: `The sub-agent stopped on an error: ${describeError(e)}${report ? `\n\nIts last message was:\n${report}` : ''}`, display: [...log, describeError(e)].join('\n'), isError: true };
       }
       history.push(res.message);
@@ -917,6 +998,8 @@ export class NativeEngine implements Engine {
         history.push(...calls.map((c): ToolMsg => ({ role: 'tool', callId: c.id, name: c.name, custom: c.custom, isError: true, output: 'This tool call was cut off by the output limit and was not executed. Send it again in smaller steps.' })));
         continue;
       }
+      // The provider paused a long turn (its own tools at work): it goes on, as in the main loop.
+      if (res.stop === 'pause' && !calls.length) continue;
       if (!calls.length) {
         if (res.stop === 'max_tokens' && continues++ < 2) {
           history.push({ role: 'user', parts: [{ t: 'text', text: 'Your previous message was cut off by the output limit. Continue exactly where it stopped.' }] });
@@ -992,7 +1075,7 @@ export class NativeEngine implements Engine {
     const mcp = isMcpBinding(binding) ? binding : undefined;
     const verdict = mcp
       ? this.decideMcp(thread, grants, ctx.workspace.id, mcp)
-      : decide({ mode: thread.permissionMode, planMode: thread.planMode, access: binding.access, command, writes, workspaceId: ctx.workspace.id, workspaceRoot: ctx.workspace.path, grants });
+      : decide({ mode: thread.permissionMode, planMode: thread.planMode, access: binding.access, command, writes, workspaceId: ctx.workspace.id, workspaceRoot: ctx.workspace.path, grants, shell: resolveShell(ctx.settings).kind });
     if (verdict.verdict === 'deny') return fail(verdict.reason ?? 'This action is not allowed in the current mode.', 'declined');
     if (verdict.verdict === 'ask') {
       item.status = 'pending';
@@ -1015,6 +1098,10 @@ export class NativeEngine implements Engine {
     item.status = 'running';
     item.output = '';
     item.approval = item.approval ? { ...item.approval, state: 'approved' } : undefined;
+    // The user can stop this call alone; stopping the turn stops it too.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([ctx.signal, stop.signal]);
+    this.stoppers.set(item.id, stop);
     await this.live(ctx, item);
 
     const env: ToolEnv = {
@@ -1022,13 +1109,14 @@ export class NativeEngine implements Engine {
       threadId: thread.id,
       settings: ctx.settings,
       model: ctx.resolved.model,
-      signal: ctx.signal,
+      signal,
       onOutput: binding.kind === 'shell' ? (chunk) => ctx.delta(item.id, 'output', chunk) : undefined,
       onJobExit: (job) => {
         // A background command finished, possibly long after its turn ended.
+        this.jobRows.delete(item.id);
         void this.store.getItem(thread.id, item.id).then((cur) => {
           if (!cur || cur.type !== 'tool') return;
-          void this.store.putItem({ ...cur, status: job.exitCode === 0 ? 'completed' : 'failed', exitCode: job.exitCode ?? null, output: truncateMiddle(job.buf.toString(), UI_OUTPUT_CAP).text, durationMs: (job.endedAt ?? Date.now()) - job.startedAt });
+          void this.store.putItem({ ...cur, status: job.killed ? 'cancelled' : job.exitCode === 0 ? 'completed' : 'failed', exitCode: job.exitCode ?? null, output: truncateMiddle(job.buf.toString(), UI_OUTPUT_CAP).text, durationMs: (job.endedAt ?? Date.now()) - job.startedAt });
         });
         this.jobFinished(thread.id, job);
       },
@@ -1036,15 +1124,22 @@ export class NativeEngine implements Engine {
 
     let res: ToolResult;
     try {
-      res = isTaskBinding(binding) ? await this.runSubagent(ctx, item, args) : await binding.run!(env, args);
+      const work = isTaskBinding(binding) ? this.runSubagent(ctx, item, args, signal) : (async () => binding.run!(env, args))();
+      res = await untilStopped(work, stop.signal);
     } catch (e) {
-      if (isAbort(e) || ctx.signal.aborted) {
+      // Only the turn's own signal means the user stopped it; an abort inside a tool (its own time
+      // limit) is that tool failing.
+      if (ctx.signal.aborted) {
         item.status = 'cancelled';
         item.durationMs = Date.now() - t0;
         await ctx.update(item);
         throw abortError();
       }
+      // The user stopped this call alone: the model hears it and the turn goes on.
+      if (stop.signal.aborted) return fail('The user stopped this tool call. Do not start it again unless they ask for it.', 'cancelled');
       return fail(e instanceof ToolError ? e.message : `The tool failed: ${errMessage(e)}`);
+    } finally {
+      this.stoppers.delete(item.id);
     }
 
     if (res.todos) await ctx.add({ type: 'todo', todos: res.todos, explanation: res.explanation });
@@ -1057,8 +1152,10 @@ export class NativeEngine implements Engine {
     if (res.background) {
       item.background = true;
       item.status = 'running';
+      this.jobRows.set(item.id, res.background.jobId);
     } else {
-      item.status = res.isError ? 'failed' : 'completed';
+      // (A command the stop button cut short reports itself as interrupted.)
+      item.status = res.isError ? (stop.signal.aborted && !ctx.signal.aborted ? 'cancelled' : 'failed') : 'completed';
       if (res.isError) item.error = oneLine(res.output, 300);
     }
     await ctx.update(item);
@@ -1093,11 +1190,28 @@ export class NativeEngine implements Engine {
     const window = ctx.resolved.model.contextWindow ?? 128_000;
     // Shrink bulky tool output first, then drop the oldest exchanges until the request fits.
     let slim: HistoryMsg[] = history.map((m) => (m.role === 'tool' && m.output.length > 3000 ? { ...m, output: truncateMiddle(m.output, 3000).text, images: undefined } : m));
-    while (slim.length > 2 && estimateTokens(slim) > window * 0.7) {
+    const fits = () => estimateTokens(slim) <= window * 0.7;
+    while (slim.length > 2 && !fits()) {
       let cut = 1;
       while (cut < slim.length && slim[cut].role !== 'user') cut++;
       if (cut >= slim.length) break;
       slim = slim.slice(cut);
+    }
+    // One long turn has no later message of the user's to start from: keep its first message and
+    // drop its oldest steps (a call is never separated from its results).
+    while (slim.length > 2 && !fits()) {
+      let next = 2;
+      while (next < slim.length && slim[next].role !== 'assistant') next++;
+      if (next >= slim.length) break;
+      slim = [slim[0], ...slim.slice(next)];
+    }
+    // Still too large: a few calls carry big inputs (whole files, long patches).
+    if (!fits()) {
+      slim = slim.map((m) =>
+        m.role !== 'assistant'
+          ? m
+          : { ...m, parts: m.parts.map((p) => (p.t !== 'tool_call' ? p : p.custom ? { ...p, input: truncateMiddle(p.input ?? '', 3000).text, args: { input: truncateMiddle(p.input ?? '', 3000).text } } : { ...p, input: undefined, args: clip(p.args ?? {}, 2000) as Record<string, unknown> })) },
+      );
     }
     const lastUser = [...history].reverse().find((m) => m.role === 'user' && m.parts.some((p) => p.t === 'text' && !p.text.startsWith('[The user interrupted'))) as Extract<HistoryMsg, { role: 'user' }> | undefined;
     const req: ModelRequest = {
@@ -1109,10 +1223,14 @@ export class NativeEngine implements Engine {
     try {
       summary = await completeText(req);
     } catch (e) {
-      await ctx.update({ ...item, streaming: false, summary: `Compaction failed: ${describeError(e)}` });
+      // Shown on the row only: `summary` holds nothing but what the model wrote.
+      await ctx.update({ ...item, streaming: false, note: isAbort(e) || ctx.signal.aborted ? 'Compaction interrupted.' : `Compaction failed: ${describeError(e)}` });
       throw e;
     }
-    if (!summary) throw new ProviderError('STREAM', 'The model returned an empty summary.');
+    if (!summary) {
+      await ctx.update({ ...item, streaming: false, note: 'Compaction failed: the model returned an empty summary.' });
+      throw new ProviderError('STREAM', 'The model returned an empty summary.');
+    }
     const lastText = lastUser?.parts.filter((p) => p.t === 'text').map((p) => (p as { text: string }).text).join('\n') ?? '';
     const next: HistoryMsg[] = [
       {
@@ -1126,6 +1244,9 @@ export class NativeEngine implements Engine {
       },
     ];
     const fresh = this.reset(ctx.thread.id, next);
+    // The lengths recorded for earlier turns point into the history that was just replaced: only
+    // this turn's is valid now (a fork from before it rebuilds its history from the transcript).
+    ctx.setEngineState({ marks: { [ctx.turnId]: fresh.length } });
     // The context now holds the instructions, the tools and the summary.
     const parts = contextParts(system, specs, fresh);
     ctx.setContextParts?.(parts);

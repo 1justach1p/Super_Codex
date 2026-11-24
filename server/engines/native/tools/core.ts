@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -6,7 +7,8 @@ import path from 'node:path';
 import { createTwoFilesPatch } from 'diff';
 import type { FileDiff, ID, ModelInfo, Settings, TodoEntry } from '../../../../shared/types.ts';
 import { dispatcherFor, httpRequest } from '../../../net.ts';
-import { expandHome, fromShellPath, isWindows, oneLine, toPosix, truncateMiddle } from '../../../util.ts';
+import { dataDir } from '../../../paths.ts';
+import { expandHome, fromShellPath, isWindows, normPath, oneLine, toPosix, truncateMiddle } from '../../../util.ts';
 import { USER_AGENT } from '../protocols/common.ts';
 import { PatchError, applyUpdate, parsePatch } from './patch.ts';
 import { findRipgrep, getJob, jobsForThread, killJob, resolveShell, runCommand, startJob } from './shell.ts';
@@ -94,12 +96,26 @@ export function makeDiff(file: string, before: string | null, after: string | nu
   return { path: file, kind, movedFrom, diff, added, removed };
 }
 
-async function readText(file: string): Promise<string | null> {
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * A file's text, or null when it does not exist. `strict`: refuse a file that is not UTF-8 (GBK,
+ * UTF-16, binary…), since writing back what was read would replace every character it could
+ * not decode; the other operations replace the whole file and take it as it is.
+ */
+async function readText(file: string, strict = true): Promise<string | null> {
+  let buf: Buffer;
   try {
-    return await fsp.readFile(file, 'utf8');
+    buf = await fsp.readFile(file);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw e;
+  }
+  try {
+    return UTF8.decode(buf);
+  } catch {
+    if (!strict) return buf.toString('utf8');
+    throw new ToolError(`${file} is not UTF-8 text (it may use another encoding such as GBK or UTF-16, or be binary). Changing it here would corrupt the characters that are not UTF-8: change it with a command or script that keeps its encoding.`);
   }
 }
 
@@ -131,8 +147,8 @@ export async function shell(env: ToolEnv, a: { command: string; cwd?: string; ti
       },
     });
     if (sink) job.onExit.push(() => sink.end());
+    for (const id of jobLogs.keys()) if (!getJob(id)) jobLogs.delete(id);
     if (logFile) jobLogs.set(job.id, logFile);
-    if (env.onJobExit) job.onExit.push(env.onJobExit);
     // Give fast failures a moment to show up so the model sees them immediately.
     await new Promise((r) => setTimeout(r, 400));
     const early = job.unread;
@@ -140,6 +156,8 @@ export async function shell(env: ToolEnv, a: { command: string; cwd?: string; ti
     if (job.exitCode !== undefined) {
       return { output: `Background command exited immediately with code ${job.exitCode}.\n${early}`.trim(), isError: job.exitCode !== 0, exitCode: job.exitCode };
     }
+    // Only a job still running is reported when it ends: an early end is in this result already.
+    if (env.onJobExit) job.onExit.push(env.onJobExit);
     const pid = job.proc.pid;
     return {
       output: `Started in the background with id ${job.id}${pid ? ` (PID ${pid})` : ''}.${logFile ? ` Its output is also written to ${logFile}.` : ''} Use the job output tool with this id to read its output, and the job stop tool to stop it.${early ? `\nInitial output:\n${early}` : ''}`,
@@ -209,6 +227,8 @@ function waitForExit(job: Job, ms: number, signal: AbortSignal): Promise<void> {
     const done = () => {
       clearTimeout(timer);
       signal.removeEventListener('abort', done);
+      const at = job.onExit.indexOf(done);
+      if (at >= 0) job.onExit.splice(at, 1);
       resolve();
     };
     const timer = setTimeout(done, ms);
@@ -253,6 +273,32 @@ export function jobList(env: ToolEnv): ToolResult {
 
 // ───────────────────────────── files ─────────────────────────────
 
+/**
+ * A copy of an image the model is shown, which the history refers to instead of the file. The
+ * history is sent again with every request and must keep showing what the model saw then: a
+ * file rewritten at the same path (a render saved again) would otherwise change an earlier
+ * message, which also invalidates the signed thinking that came after it ("block is bound to a
+ * different conversation"). Copies are named by their content, so an unchanged file read again
+ * adds nothing.
+ */
+async function keepImage(buf: Buffer, ext: string): Promise<string> {
+  const dir = dataDir('tmp', 'images');
+  const file = path.join(dir, `${createHash('sha256').update(buf).digest('hex').slice(0, 32)}${ext}`);
+  if (fs.existsSync(file)) return file;
+  await fsp.mkdir(dir, { recursive: true });
+  // Written aside and moved into place, so a copy is never seen half-written.
+  const part = `${file}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.part`;
+  await fsp.writeFile(part, buf);
+  try {
+    await fsp.rename(part, file);
+  } catch (e) {
+    // A parallel read of the same image got there first (Windows does not replace a file in use).
+    await fsp.rm(part, { force: true });
+    if (!fs.existsSync(file)) throw e;
+  }
+  return file;
+}
+
 export async function readFile(env: ToolEnv, a: { path: string; offset?: number; limit?: number; endLine?: number; tail?: number }): Promise<ToolResult> {
   const file = resolvePath(env, a.path);
   let stat: fs.Stats;
@@ -266,7 +312,8 @@ export async function readFile(env: ToolEnv, a: { path: string; offset?: number;
   if (IMAGE_TYPES[ext]) {
     if (env.model.vision === false) throw new ToolError('This model cannot view images.');
     if (stat.size > 15 * 1024 * 1024) throw new ToolError('Image is larger than 15 MB.');
-    return { output: `Image ${rel(env, file)} (${stat.size} bytes) attached.`, images: [{ mediaType: IMAGE_TYPES[ext], path: file }] };
+    const copy = await keepImage(await fsp.readFile(file), ext);
+    return { output: `Image ${rel(env, file)} (${stat.size} bytes) attached.`, images: [{ mediaType: IMAGE_TYPES[ext], path: copy }] };
   }
   if (stat.size > 20 * 1024 * 1024) throw new ToolError(`File is too large to read (${stat.size} bytes). Search it or read a slice with shell tools.`);
   const buf = await fsp.readFile(file);
@@ -303,7 +350,8 @@ export async function readFile(env: ToolEnv, a: { path: string; offset?: number;
 export async function writeFile(env: ToolEnv, a: { path: string; content: string; append?: boolean }): Promise<ToolResult> {
   const file = resolvePath(env, a.path);
   if (typeof a.content !== 'string') throw new ToolError('`content` must be a string.');
-  const before = await readText(file);
+  // Only appending keeps what the file holds; a rewrite may take any file as it is.
+  const before = await readText(file, !!a.append);
   const after = a.append && before !== null ? before + a.content : a.content;
   await fsp.mkdir(path.dirname(file), { recursive: true });
   await fsp.writeFile(file, after, 'utf8');
@@ -331,9 +379,10 @@ function applyEdit(content: string, e: EditSpec, file: string, lenient = false):
   if (count === 0 && crlf && !oldS.includes('\r\n')) {
     // The file uses CRLF; match and write with the file's own line endings.
     oldS = oldS.replace(/\n/g, '\r\n');
-    newS = newS.replace(/\r?\n/g, '\r\n');
     count = content.split(oldS).length - 1;
   }
+  // New lines written into a CRLF file get its line endings, however the old text matched.
+  if (crlf) newS = newS.replace(/\r?\n/g, '\r\n');
   if (count === 0 && lenient) {
     const near = tolerantMatch(content, e.old, e.new);
     if (near) {
@@ -463,18 +512,26 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
     if (e instanceof PatchError) throw new ToolError(e.message);
     throw e;
   }
-  // Compute every result first so a failing hunk leaves the tree untouched.
+  // Compute every result first so a failing hunk leaves the tree untouched. Operations apply in
+  // order: one sees what the earlier ones did to the same file (two sections for one file).
   const plan: { file: string; target: string; before: string | null; after: string | null; kind: FileDiff['kind'] }[] = [];
+  const state = new Map<string, string | null>();
+  const current = async (file: string, strict = true): Promise<string | null> => {
+    const key = normPath(file);
+    return state.has(key) ? (state.get(key) ?? null) : readText(file, strict);
+  };
   for (const op of ops) {
     const file = resolvePath(env, op.path);
     if (op.type === 'add') {
-      plan.push({ file, target: file, before: await readText(file), after: op.content, kind: 'add' });
+      plan.push({ file, target: file, before: await current(file, false), after: op.content, kind: 'add' });
+      state.set(normPath(file), op.content);
     } else if (op.type === 'delete') {
-      const before = await readText(file);
+      const before = await current(file, false);
       if (before === null) throw new ToolError(`Cannot delete ${op.path}: file not found.`);
       plan.push({ file, target: file, before, after: null, kind: 'delete' });
+      state.set(normPath(file), null);
     } else {
-      const before = await readText(file);
+      const before = await current(file);
       if (before === null) throw new ToolError(`Cannot update ${op.path}: file not found.`);
       let after: string;
       try {
@@ -483,7 +540,10 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
         if (e instanceof PatchError) throw new ToolError(e.message);
         throw e;
       }
-      plan.push({ file, target: op.moveTo ? resolvePath(env, op.moveTo) : file, before, after, kind: op.moveTo ? 'move' : 'update' });
+      const target = op.moveTo ? resolvePath(env, op.moveTo) : file;
+      plan.push({ file, target, before, after, kind: op.moveTo ? 'move' : 'update' });
+      state.set(normPath(file), null);
+      state.set(normPath(target), after);
     }
   }
   const diffs: FileDiff[] = [];
@@ -494,8 +554,11 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
       summary.push(`D ${rel(env, p.file)}`);
     } else {
       await fsp.mkdir(path.dirname(p.target), { recursive: true });
+      // A move that only changes letter case (on a case-insensitive system) renames the file itself.
+      const sameFile = normPath(p.target) === normPath(p.file);
+      if (sameFile && p.target !== p.file) await fsp.rename(p.file, p.target);
       await fsp.writeFile(p.target, p.after, 'utf8');
-      if (p.target !== p.file) await fsp.rm(p.file, { force: true });
+      if (!sameFile) await fsp.rm(p.file, { force: true });
       summary.push(`${p.kind === 'add' ? 'A' : 'M'} ${rel(env, p.target)}`);
     }
     diffs.push(makeDiff(p.target, p.kind === 'add' ? null : p.before, p.after, p.kind, p.target !== p.file ? p.file : undefined));
@@ -628,13 +691,21 @@ export function globToRegExp(glob: string): RegExp {
 export async function glob(env: ToolEnv, a: { pattern: string; path?: string }): Promise<ToolResult> {
   if (typeof a.pattern !== 'string' || !a.pattern.trim()) throw new ToolError('`pattern` is required.');
   let root = a.path ? resolvePath(env, a.path) : env.cwd;
-  let pattern = toPosix(a.pattern.trim());
-  // An absolute pattern carries its own root.
-  if (path.isAbsolute(a.pattern) || /^[a-zA-Z]:[\\/]/.test(a.pattern)) {
+  const given = a.pattern.trim();
+  let pattern = toPosix(given);
+  // An absolute pattern carries its own root (a Git Bash spelling such as /c/Users names a drive).
+  if (path.isAbsolute(given) || /^[a-zA-Z]:[\\/]/.test(given)) {
+    pattern = toPosix(fromShellPath(given));
     const idx = pattern.search(/[*?{[]/);
-    const base = idx < 0 ? pattern : pattern.slice(0, pattern.lastIndexOf('/', idx));
-    root = path.resolve(base || '/');
-    pattern = idx < 0 ? path.basename(pattern) : pattern.slice(base.length + 1);
+    if (idx < 0) {
+      // Without a wildcard it names one file.
+      const file = path.resolve(pattern);
+      return { output: fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : 'No files found.' };
+    }
+    const base = pattern.slice(0, pattern.lastIndexOf('/', idx));
+    // `C:` alone is the current folder of drive C, not its root.
+    root = path.resolve(/^[a-zA-Z]:$/.test(base) ? `${base}/` : base || '/');
+    pattern = pattern.slice(base.length + 1);
   }
   if (!fs.existsSync(root)) throw new ToolError(`Directory not found: ${root}`);
   const max = 200;
@@ -830,6 +901,10 @@ export async function webFetch(env: ToolEnv, a: { url: string }): Promise<ToolRe
     const text = /html/i.test(type) ? htmlToText(raw) : raw;
     const { text: clipped, truncated } = truncateMiddle(text, 60_000);
     return { output: `URL: ${res.url || url}\n\n${clipped}${truncated ? '\n\n[content truncated]' : ''}` };
+  } catch (e) {
+    // Our own time limit is a failed fetch, not the user interrupting the turn.
+    if (ctl.signal.aborted && !env.signal.aborted) throw new ToolError(`The page did not load within 45 seconds: ${url}`);
+    throw e;
   } finally {
     clearTimeout(timer);
     env.signal.removeEventListener('abort', onAbort);

@@ -5,7 +5,7 @@ import { ArrowLeft, BadgeCheck, Boxes, Gauge, Info, Plug, SlidersHorizontal, Sma
 import type { LucideIcon } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import { useT } from '../i18n/index.ts';
+import { t as tr, useT } from '../i18n/index.ts';
 import type { SettingsTab } from '../store.ts';
 import { useStore } from '../store.ts';
 import { IconButton, Modal } from '../ui.tsx';
@@ -17,7 +17,7 @@ import { ProvidersTab } from './settings/Providers.tsx';
 import { RemoteTab } from './settings/Remote.tsx';
 import { RuntimesTab } from './settings/Runtimes.tsx';
 import { UsageTab } from './settings/Usage.tsx';
-import { beneath, closeAll, replaceModal } from './settings/stack.ts';
+import { beneath, closeAll, confirmOnTop, dropHeldEdits, editsHeld, patchBeneath, replaceModal } from './settings/stack.ts';
 
 export { HelpModal } from './settings/Help.tsx';
 export { ImportModal } from './settings/Import.tsx';
@@ -33,6 +33,26 @@ const TABS: { id: SettingsTab; icon: LucideIcon }[] = [
   { id: 'about', icon: Info },
 ];
 const indexOf = (tab: SettingsTab) => Math.max(0, TABS.findIndex((x) => x.id === tab));
+
+/** Ask before a page's unsaved changes are dropped; `then` runs (inside the confirmation) once the user agreed. */
+function askDiscard(then: () => void): void {
+  confirmOnTop({
+    title: tr('settings.discard.title'),
+    message: tr('settings.discard.text'),
+    confirmLabel: tr('settings.discard.confirm'),
+    danger: true,
+    onConfirm: () => {
+      dropHeldEdits();
+      then();
+    },
+  });
+}
+
+/** Close Settings, asking first when a page holds unsaved changes. Module-level: the Escape layer keeps its place. */
+function closeSettings(): void {
+  if (editsHeld()) askDiscard(closeAll);
+  else closeAll();
+}
 
 export function SettingsModal() {
   const modal = useStore((s) => s.modal);
@@ -50,7 +70,12 @@ function SettingsDialog({ tab, under }: { tab: SettingsTab; under: boolean }) {
   // Which way the content slides depends on where the new tab sits in the list.
   const [shown, setShown] = useState({ tab, dir: 1 });
   if (shown.tab !== tab) setShown({ tab, dir: indexOf(tab) >= indexOf(shown.tab) ? 1 : -1 });
-  const go = (id: SettingsTab) => id !== tab && replaceModal({ type: 'settings', tab: id });
+  const go = (id: SettingsTab) => {
+    if (id === tab) return;
+    if (!editsHeld()) return replaceModal({ type: 'settings', tab: id });
+    // Settings sits under the confirmation now: it comes back on the new tab when that closes.
+    askDiscard(() => patchBeneath('settings', { tab: id }));
+  };
 
   let pane;
   switch (tab) {
@@ -77,17 +102,17 @@ function SettingsDialog({ tab, under }: { tab: SettingsTab; under: boolean }) {
   }
 
   return (
-    <Modal onClose={closeAll} bare width={880} className={cx('st-modal', under && 'st-under')} dismissable={!under}>
+    <Modal onClose={closeSettings} bare width={880} className={cx('st-modal', under && 'st-under')} dismissable={!under}>
       <div className="st-layout">
         {isMobile ? (
           <div className="st-topbar">
-            <IconButton icon={ArrowLeft} label={t('common.close')} onClick={closeAll} size="lg" />
+            <IconButton icon={ArrowLeft} label={t('common.close')} onClick={closeSettings} size="lg" />
             <div className="st-topbar-title">{t('settings.title')}</div>
           </div>
         ) : null}
         <Nav tab={tab} onSelect={go} mobile={isMobile} version={version} />
         <div className="st-main">
-          {isMobile ? null : <IconButton icon={X} label={t('common.close')} onClick={closeAll} className="st-close" />}
+          {isMobile ? null : <IconButton icon={X} label={t('common.close')} onClick={closeSettings} className="st-close" />}
           <div key={tab} className="st-pane-wrap" style={{ '--dir': shown.dir } as CSSProperties}>
             {pane}
           </div>

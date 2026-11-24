@@ -61,29 +61,64 @@ export function zstdFrames(buf: Buffer): Buffer[] {
   return out;
 }
 
-/** Decompress every complete frame (Node's zstd functions stop after the first one). */
-export function zstdDecompressAll(buf: Buffer, maxBytes = 2 * 1024 * 1024 * 1024): Buffer {
+/** Content size recorded in a zstd frame header; undefined when the frame does not record it. */
+export function zstdContentSize(frame: Buffer): number | undefined {
+  if (frame.length < 6 || frame.readUInt32LE(0) !== ZSTD_MAGIC) return undefined;
+  const fhd = frame[4];
+  const fcs = fhd >> 6;
+  const single = (fhd >> 5) & 1;
+  const at = 5 + (single ? 0 : 1) + [0, 1, 2, 4][fhd & 3];
+  const size = fcs === 0 ? (single ? 1 : 0) : [0, 2, 4, 8][fcs];
+  if (!size || at + size > frame.length) return undefined;
+  if (fcs === 3) return Number(frame.readBigUInt64LE(at));
+  if (fcs === 2) return frame.readUInt32LE(at);
+  if (fcs === 1) return frame.readUInt16LE(at) + 256;
+  return frame[at];
+}
+
+/** Largest decompressed upload: below V8's maximum string length, so the text can still be decoded. */
+export const MAX_DECOMPRESSED = 400 * 1024 * 1024;
+
+/** Decompressed data would be larger than allowed (a zstd bomb, or simply too big). */
+export class DecompressedTooLargeError extends Error {}
+
+/** Decompress every complete frame (Node's zstd functions stop after the first one), never producing more than `maxBytes`. */
+export function zstdDecompressAll(buf: Buffer, maxBytes = MAX_DECOMPRESSED): Buffer {
   const parts: Buffer[] = [];
   let total = 0;
   for (const frame of zstdFrames(buf)) {
-    const d = zlib.zstdDecompressSync(frame);
+    let d: Buffer;
+    try {
+      // The limit applies while decompressing, so a tiny frame cannot expand into gigabytes first.
+      d = zlib.zstdDecompressSync(frame, { maxOutputLength: Math.max(1, maxBytes - total) });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw new DecompressedTooLargeError(`The decompressed file is larger than ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+      throw e;
+    }
     parts.push(d);
     total += d.length;
-    if (total > maxBytes) break;
   }
   return Buffer.concat(parts);
 }
+
+/** Output allowed for one synchronously decompressed frame; larger frames are streamed instead. */
+const SYNC_FRAME_OUTPUT = 64 * 1024 * 1024;
 
 async function* zstdChunks(buf: Buffer): AsyncGenerator<Buffer> {
   for (const frame of zstdFrames(buf)) {
     // Small frames (logs appended one record at a time) decompress faster synchronously.
     if (frame.length < 1 << 20) {
+      let d: Buffer | undefined;
       try {
-        yield zlib.zstdDecompressSync(frame);
-      } catch {
-        return;
+        d = zlib.zstdDecompressSync(frame, { maxOutputLength: SYNC_FRAME_OUTPUT });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') return;
       }
-      continue;
+      if (d) {
+        yield d;
+        continue;
+      }
+      // Expands to more than the synchronous limit: stream it so memory stays bounded.
     }
     const ds = zlib.createZstdDecompress();
     ds.end(frame);
@@ -253,11 +288,14 @@ export function stripReminders(text: string): string {
   return text.replace(REMINDER, '').trim();
 }
 
-/** Text wholly wrapped in one XML-style tag (`<environment_context>…</environment_context>`): injected context. */
+/**
+ * Text wholly wrapped in one XML-style tag with a compound name (`<environment_context>…</environment_context>`,
+ * `<system-reminder>…`): injected context. One-word tags (`<task>…</task>`) are what users type themselves.
+ */
 export function isWrappedInTag(text: string): boolean {
   const t = text.trim();
   const m = t.match(/^<([A-Za-z][\w-]*)(\s[^>]*)?>/);
-  return !!m && t.endsWith(`</${m[1]}>`);
+  return !!m && /[_-]/.test(m[1]) && t.endsWith(`</${m[1]}>`);
 }
 
 /** Title-sized first line. */
@@ -322,9 +360,13 @@ export function existsSync(p: string): boolean {
 
 export const homePath = (env: { home: string }, ...parts: string[]): string => path.join(env.home, ...parts);
 
-/** An env var that names a folder, else undefined. */
-export function envDir(env: Record<string, string | undefined>, name: string): string | undefined {
-  const v = env[name];
+/** An env var that names a folder, else undefined. Names are case-insensitive on Windows (as for the tools themselves). */
+export function envDir(env: Record<string, string | undefined>, name: string, windows = process.platform === 'win32'): string | undefined {
+  let v = env[name];
+  if (v === undefined && windows) {
+    const key = Object.keys(env).find((k) => k.toUpperCase() === name.toUpperCase());
+    if (key) v = env[key];
+  }
   return v && v.trim() ? v.trim() : undefined;
 }
 

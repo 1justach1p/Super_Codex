@@ -1,7 +1,7 @@
 import '../../i18n/settings.ts';
 import '../../styles/settings.css';
 import { Check, CircleAlert, CircleCheck, Copy, Minus, Plus, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import type { EngineStatus, ModelFamily, Provider, ProviderPreset, ProviderType } from '../../../../shared/types.ts';
 import { ApiError, api } from '../../api.ts';
@@ -369,7 +369,8 @@ export function CommitInput(props: {
 }) {
   const [local, setLocal] = useState(props.value);
   const focused = useRef(false);
-  useEffect(() => {
+  // Before paint, so a committed value never flashes back to the previous one.
+  useLayoutEffect(() => {
     if (!focused.current) setLocal(props.value);
   }, [props.value]);
   return (
@@ -389,7 +390,10 @@ export function CommitInput(props: {
       onFocus={() => (focused.current = true)}
       onBlur={() => {
         focused.current = false;
-        if (local !== props.value) props.onCommit(local);
+        if (local === props.value) return;
+        props.onCommit(local);
+        // Show what the setting is now: a rejected entry goes back, a normalised one follows `value`.
+        setLocal(props.value);
       }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' && !e.nativeEvent.isComposing) (e.target as HTMLInputElement).blur();
@@ -488,21 +492,36 @@ interface Pair {
   v: string;
 }
 
-/** Editable list of name/value pairs (HTTP headers, environment variables). */
+const pairsOf = (value: Record<string, string>): Pair[] => Object.entries(value).map(([k, v]) => ({ id: uid('kv'), k, v }));
+
+function recordOf(rows: Pair[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const r of rows) if (r.k.trim()) out[r.k.trim()] = r.v;
+  return out;
+}
+
+const sameRecord = (a: Record<string, string>, b: Record<string, string>) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
+
+/**
+ * Editable list of name/value pairs (HTTP headers, environment variables). A row still holding
+ * the server's mask keeps its name: renamed, it would no longer match the stored secret.
+ */
 export function KeyValueRows({ value, onChange, keyPlaceholder, valuePlaceholder, addLabel, readOnly }: { value: Record<string, string>; onChange: (v: Record<string, string>) => void; keyPlaceholder?: string; valuePlaceholder?: string; addLabel: string; readOnly?: boolean }) {
   const t = useT();
-  const [rows, setRows] = useState<Pair[]>(() => Object.entries(value).map(([k, v]) => ({ id: uid('kv'), k, v })));
+  const [rows, setRows] = useState<Pair[]>(() => pairsOf(value));
+  // Follow a value replaced from outside (e.g. the JSON view); our own changes come back equal.
+  useEffect(() => {
+    setRows((cur) => (sameRecord(recordOf(cur), value) ? cur : pairsOf(value)));
+  }, [value]);
   const commit = (next: Pair[]) => {
     setRows(next);
-    const out: Record<string, string> = {};
-    for (const r of next) if (r.k.trim()) out[r.k.trim()] = r.v;
-    onChange(out);
+    onChange(recordOf(next));
   };
   return (
     <div className="st-kv">
       {rows.map((r) => (
         <div key={r.id} className="st-kv-row">
-          <input className="input mono" value={r.k} placeholder={keyPlaceholder} disabled={readOnly} spellCheck={false} autoCapitalize="off" aria-label={keyPlaceholder} onChange={(e) => commit(rows.map((x) => (x.id === r.id ? { ...x, k: e.target.value } : x)))} />
+          <input className="input mono" value={r.k} placeholder={keyPlaceholder} disabled={readOnly} readOnly={r.v === MASK} spellCheck={false} autoCapitalize="off" aria-label={keyPlaceholder} onChange={(e) => commit(rows.map((x) => (x.id === r.id ? { ...x, k: e.target.value } : x)))} />
           <input className="input mono" value={r.v} placeholder={valuePlaceholder} disabled={readOnly} spellCheck={false} autoCapitalize="off" aria-label={valuePlaceholder} onChange={(e) => commit(rows.map((x) => (x.id === r.id ? { ...x, v: e.target.value } : x)))} />
           {readOnly ? null : (
             <button type="button" className="icon-btn sm" title={t('common.remove')} aria-label={t('common.remove')} onClick={() => commit(rows.filter((x) => x.id !== r.id))}>

@@ -53,6 +53,9 @@ export function cwdKey(p: string): string {
 
 const fold = (s: string): string => s.normalize('NFKC').toLowerCase();
 
+/** `importedMap` key of a source's own conversation id (origin ids never contain `\0`). */
+const nativeKey = (source: string, nativeId: string): string => `${source}\0\0${nativeId}`;
+
 export class ImportService {
   readonly runtime: Runtime;
   readonly env: ImportEnv;
@@ -172,10 +175,30 @@ export class ImportService {
     return e;
   }
 
+  /** Imported sessions by origin id, and by the source's own conversation id (which survives its file moving). */
   private importedMap(): Map<string, ID> {
+    const store = this.runtime.store;
     const m = new Map<string, ID>();
-    for (const s of this.runtime.store.sessions.values()) if (s.origin) m.set(`${s.origin.source}\0${s.origin.id}`, s.id);
+    for (const s of store.sessions.values()) {
+      if (!s.origin) continue;
+      m.set(`${s.origin.source}\0${s.origin.id}`, s.id);
+      let native = s.origin.nativeId;
+      // Sessions imported before origins recorded it: the thread's engine state has it.
+      for (const tid of native ? [] : s.threadIds) {
+        const st = (store.threads.get(tid)?.engineState as { imported?: { source?: string; nativeId?: unknown } } | undefined)?.imported;
+        if (st?.source === s.origin.source && typeof st.nativeId === 'string' && st.nativeId) {
+          native = st.nativeId;
+          break;
+        }
+      }
+      if (native) m.set(nativeKey(s.origin.source, native), s.id);
+    }
     return m;
+  }
+
+  /** The session this conversation was imported as, by origin id or by native id. */
+  private priorImport(imported: Map<string, ID>, source: string, id: string, nativeId: string | undefined): ID | undefined {
+    return imported.get(`${source}\0${id}`) ?? (nativeId ? imported.get(nativeKey(source, nativeId)) : undefined);
   }
 
   private external(e: Entry, imported?: Map<string, ID>): ExternalSession {
@@ -192,7 +215,7 @@ export class ImportService {
       preview: m.preview,
       sizeBytes: m.sizeBytes ?? e.cand.size,
       archived: m.archived || e.cand.archived || undefined,
-      importedAs: imported?.get(`${e.importer.id}\0${e.id}`),
+      importedAs: imported ? this.priorImport(imported, e.importer.id, e.id, m.nativeId) : undefined,
     };
   }
 
@@ -237,7 +260,9 @@ export class ImportService {
     const hit = this.loaded.find((l) => l.key === key);
     if (hit) return hit.conv;
     const conv = await e.importer.load(this.env, e.cand);
-    conv.session = { ...this.external(e), ...conv.session, source: e.importer.id, id: e.id, title: e.meta.title || conv.session.title };
+    // A title the log states (renamed conversation) wins over the listing's, which is read from the
+    // head and tail of the file only and always has a fallback.
+    conv.session = { ...this.external(e), ...conv.session, source: e.importer.id, id: e.id, title: titleLine(conv.session.title, 200) || e.meta.title };
     conv.nativeId ??= e.meta.nativeId;
     conv.path ??= e.cand.path;
     conv.cwd ??= e.meta.cwd;
@@ -260,7 +285,7 @@ export class ImportService {
       while (s < items.length && s - start < 100 && items[s].turnId === items[s - 1].turnId) s++;
       if (s < items.length && s - start < 100) start = s;
     }
-    const session = { ...conv.session, importedAs: this.importedMap().get(`${source}\0${id}`), messages: items.filter((i) => i.type === 'user' || i.type === 'assistant').length };
+    const session = { ...conv.session, importedAs: this.priorImport(this.importedMap(), source, id, e.meta.nativeId ?? conv.nativeId), messages: items.filter((i) => i.type === 'user' || i.type === 'assistant').length };
     return { session, items: items.slice(start), truncated: start > 0, totalItems: items.length };
   }
 
@@ -273,7 +298,11 @@ export class ImportService {
     return next;
   }
 
-  importSessions(req: ImportSessionsRequest): Promise<ImportSessionsResult> {
+  /**
+   * `signal`: the client gave up (stopped the import, closed the dialog, timed out). Conversations
+   * already imported stay; the ones not started yet are left alone.
+   */
+  importSessions(req: ImportSessionsRequest, opts: { signal?: AbortSignal } = {}): Promise<ImportSessionsResult> {
     if (!req || !Array.isArray(req.sessions)) throw new HttpError(400, 'sessions must be an array');
     const target = req.target === 'workspace' ? 'workspace' : 'cwd';
     const store = this.runtime.store;
@@ -282,6 +311,7 @@ export class ImportService {
     return this.serial(async () => {
       const out: ImportSessionsResult = { imported: [], skipped: [], failed: [] };
       for (const ref of req.sessions) {
+        if (opts.signal?.aborted) break;
         const source = String(ref?.source ?? '');
         const id = String(ref?.id ?? '');
         try {
@@ -292,13 +322,19 @@ export class ImportService {
             continue;
           }
           const e = await this.resolve(source, id);
+          // Imported before under another id (its file was archived, renamed or moved).
+          const moved = req.duplicate ? undefined : this.priorImport(this.importedMap(), source, id, e.meta.nativeId);
+          if (moved) {
+            out.skipped.push({ source, id, reason: 'already_imported', sessionId: moved });
+            continue;
+          }
           const conv = await this.load(e);
           if (!conv.turns.length) {
             out.skipped.push({ source, id, reason: 'empty' });
             continue;
           }
           const ws = this.workspaceFor(conv, imp, target, req.workspaceId);
-          const r = await this.create(conv, imp.id, imp.label, ws);
+          const r = await this.create(conv, imp.id, imp.label, ws, e.meta.nativeId ?? conv.nativeId);
           out.imported.push({ source, id, ...r });
         } catch (err) {
           out.failed.push({ source, id, error: errMessage(err) });
@@ -309,22 +345,24 @@ export class ImportService {
     });
   }
 
-  /** Import one uploaded log / export file (it may hold several conversations). */
-  importFile(name: string, buf: Buffer, opts: { workspaceId?: string; duplicate?: boolean } = {}): Promise<ImportSessionsResult> {
+  /** Import one uploaded log / export file (it may hold several conversations). `signal`: as for `importSessions`. */
+  importFile(name: string, buf: Buffer, opts: { workspaceId?: string; duplicate?: boolean; signal?: AbortSignal } = {}): Promise<ImportSessionsResult> {
     const store = this.runtime.store;
     if (opts.workspaceId && !store.workspaces.has(opts.workspaceId)) throw new HttpError(400, 'Workspace not found');
     if (!buf.length) throw new HttpError(400, 'The file is empty');
     return this.serial(async () => {
+      const out: ImportSessionsResult = { imported: [], skipped: [], failed: [] };
+      if (opts.signal?.aborted) return out;
       const parsed = await parseUpload(name, buf);
       if (!parsed) throw new HttpError(400, 'This file is not a conversation log or export this importer understands.');
-      const out: ImportSessionsResult = { imported: [], skipped: [], failed: [] };
       let ws: Workspace | undefined = opts.workspaceId ? store.workspaces.get(opts.workspaceId) : undefined;
       for (const item of parsed) {
+        if (opts.signal?.aborted) break;
         const { source, id } = item;
         try {
           const conv = await item.conv();
           conv.session = { ...conv.session, source, id };
-          const prior = this.importedMap().get(`${source}\0${id}`);
+          const prior = this.priorImport(this.importedMap(), source, id, conv.nativeId);
           if (prior && !opts.duplicate) {
             out.skipped.push({ source, id, reason: 'already_imported', sessionId: prior });
             continue;
@@ -339,7 +377,7 @@ export class ImportService {
             ws = store.createWorkspace(dir, 'Imported');
           }
           const label = this.importers.find((i) => i.id === item.format)?.label ?? item.label;
-          const r = await this.create(conv, source, label, ws);
+          const r = await this.create(conv, source, label, ws, conv.nativeId);
           out.imported.push({ source, id, ...r });
         } catch (err) {
           out.failed.push({ source, id, error: errMessage(err) });
@@ -419,7 +457,7 @@ export class ImportService {
   }
 
   /** Create the session, its thread, the transcript and the model history. */
-  private async create(conv: ParsedConversation, source: string, label: string, ws: Workspace): Promise<{ sessionId: ID; threadId: ID; workspaceId: ID; title: string }> {
+  private async create(conv: ParsedConversation, source: string, label: string, ws: Workspace, nativeId?: string): Promise<{ sessionId: ID; threadId: ID; workspaceId: ID; title: string }> {
     const { store, registry } = this.runtime;
     const threadId = newId('th');
     const sessionId = newId('se');
@@ -468,7 +506,7 @@ export class ImportService {
       updatedAt,
       threadIds: [threadId],
       activeThreadId: threadId,
-      origin: { source, id: conv.session.id, label, importedAt: t },
+      origin: { source, id: conv.session.id, label, importedAt: t, nativeId: nativeId || conv.nativeId || undefined },
     };
     await store.replaceItems(threadId, items);
     await writeFileAtomic(path.join(threadDir(threadId), 'history.jsonl'), `${JSON.stringify({ reset: history })}\n`);

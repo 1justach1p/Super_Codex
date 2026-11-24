@@ -2,7 +2,7 @@ import type { ModelInfo, Provider, Settings } from '../../../../shared/types.ts'
 import { ProviderError, chatgptPlanErrorCode, dispatcherFor, getJson, sseEvents } from '../../../net.ts';
 import { safeJsonParse } from '../../../util.ts';
 import { detectFamily } from '../../../providers/models.ts';
-import { effectiveEffort, imageDataUrl, parseArgs, postJson, providerHeaders, providerUrls, requireKey } from './common.ts';
+import { argsText, effectiveEffort, imageDataUrl, missingImageText, parseArgs, postJson, providerHeaders, providerUrls, requireKey } from './common.ts';
 import type { ResponsesDialect } from './dialects.ts';
 import { bareId, responsesDialect, responsesOffEffort, sanitizeSchema } from './dialects.ts';
 import { officialJson, officialRequest, redactOfficialToken } from './official.ts';
@@ -29,6 +29,11 @@ function dialectFor(req: ModelRequest): ResponsesDialect | undefined {
   return responsesDialect(req.model.family ?? detectFamily(bareId(req.model.id)), req.provider);
 }
 
+async function imagePart(path: string, mediaType: string): Promise<unknown> {
+  const url = await imageDataUrl(path, mediaType);
+  return url === undefined ? { type: 'input_text', text: missingImageText(path) } : { type: 'input_image', image_url: url };
+}
+
 async function buildInput(req: ModelRequest, q: Quirks, d: ResponsesDialect | undefined): Promise<unknown[]> {
   const omit = new Set<string>(d?.omit ?? []);
   const namespace = req.provider.officialAccount === 'chatgpt' ? { namespace: CHATGPT_TOOL_NAMESPACE } : {};
@@ -38,7 +43,7 @@ async function buildInput(req: ModelRequest, q: Quirks, d: ResponsesDialect | un
       const content: unknown[] = [];
       for (const p of msg.parts) {
         if (p.t === 'text') content.push({ type: 'input_text', text: p.text });
-        else content.push({ type: 'input_image', image_url: await imageDataUrl(p.path, p.mediaType) });
+        else content.push(await imagePart(p.path, p.mediaType));
       }
       out.push({ type: 'message', role: 'user', content });
     } else if (msg.role === 'assistant') {
@@ -72,7 +77,7 @@ async function buildInput(req: ModelRequest, q: Quirks, d: ResponsesDialect | un
       let output: unknown = msg.output || '(no output)';
       if (msg.images?.length) {
         const parts: unknown[] = [{ type: 'input_text', text: msg.output || '(no output)' }];
-        for (const im of msg.images) parts.push({ type: 'input_image', image_url: await imageDataUrl(im.path, im.mediaType) });
+        for (const im of msg.images) parts.push(await imagePart(im.path, im.mediaType));
         output = parts;
       }
       out.push({ type: msg.custom && !q.drop.has('custom') ? 'custom_tool_call_output' : 'function_call_output', call_id: msg.callId, output });
@@ -220,6 +225,9 @@ async function* parse(res: Response, req: ModelRequest, access?: OfficialAccess)
     return e;
   };
 
+  /** A call keeps the id it was announced with, even when the finished item adds a call id only then. */
+  const startedId = (item: any): string => (typeof item.id === 'string' && item.id ? callIdByItem.get(item.id) : undefined) ?? item.call_id ?? item.id;
+
   const finishItem = function* (item: any, final = false): Generator<StreamEvent> {
     if (!item || typeof item !== 'object') return;
     const ids = [item.id, item.call_id].filter((x): x is string => typeof x === 'string' && !!x);
@@ -258,18 +266,19 @@ async function* parse(res: Response, req: ModelRequest, access?: OfficialAccess)
         break;
       }
       case 'function_call': {
-        const id = item.call_id ?? item.id;
+        const id = startedId(item);
         const name = localName(item.name);
+        const args = argsText(item.arguments);
         if (!started.has(id)) {
           started.add(id);
           yield { type: 'tool_start', id, name };
-          if (item.arguments) yield { type: 'tool_args', id, delta: item.arguments };
+          if (args) yield { type: 'tool_args', id, delta: args };
         }
-        parts.push({ t: 'tool_call', id, name, args: parseArgs(item.arguments).args, input: item.arguments ?? '' });
+        parts.push({ t: 'tool_call', id, name, args: parseArgs(item.arguments).args, input: args });
         break;
       }
       case 'custom_tool_call': {
-        const id = item.call_id ?? item.id;
+        const id = startedId(item);
         const name = localName(item.name);
         if (!started.has(id)) {
           started.add(id);
@@ -394,6 +403,11 @@ async function* parse(res: Response, req: ModelRequest, access?: OfficialAccess)
 
   if (access && !completed) throw new ProviderError('STREAM', 'The ChatGPT stream ended without response.completed.', { requestId });
   if (!completed && parts.length === 0) throw new ProviderError('STREAM', 'The response stream ended before the model produced anything.');
+  // Without a final response, words or a call that were streamed but never finished mean the
+  // connection was closed in the middle of the answer.
+  if (!completed && (liveText || liveReasoning || [...started].some((id) => !finished.has(id)))) {
+    throw new ProviderError('STREAM', 'The response stream ended before the model finished its answer.');
+  }
   const hasCalls = parts.some((p) => p.t === 'tool_call');
   yield {
     type: 'done',
@@ -425,7 +439,7 @@ async function* stream(req: ModelRequest): AsyncGenerator<StreamEvent> {
     try {
       res = await postJson(req, q, candidates, { authorization: `Bearer ${key}` }, body);
     } catch (e) {
-      if (e instanceof ProviderError && e.code === 'INVALID_REQUEST' && attempt < 5 && learnFromBadRequest(q, e.message, DROPPABLE)) continue;
+      if (e instanceof ProviderError && e.code === 'INVALID_REQUEST' && attempt < 5 && learnFromBadRequest(q, e.message, DROPPABLE, body)) continue;
       throw e;
     }
     yield* parse(res, req);

@@ -1,8 +1,8 @@
 import type { Provider, ProviderType } from '../../../shared/types.ts';
 import { HttpError } from '../../util.ts';
-import { isSecretHeader, mergeHeaders } from '../fields.ts';
+import { MASK, isSecretHeader, mergeHeaders } from '../fields.ts';
 import type { ProviderRegistry } from '../registry.ts';
-import { isNativeType } from '../registry.ts';
+import { isNativeType, unmaskProxy } from '../registry.ts';
 
 /** Connection settings sent by the UI for a provider that may not be saved yet. */
 export interface DraftInput {
@@ -52,14 +52,17 @@ export function draftProvider(registry: ProviderRegistry, input: DraftInput): Pr
   const ownKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : undefined;
   const apiKey = ownKey ?? stored?.apiKey;
   const modelsUrl = typeof input.modelsUrl === 'string' && input.modelsUrl.trim() ? httpUrl(input.modelsUrl, 'modelsUrl') : stored?.modelsUrl;
-  // A saved key only goes to the provider's own addresses (its base URL, endpoints, models URL).
-  if (!ownKey && stored?.apiKey) {
+  // A saved key or secret header only goes to the provider's own addresses (its base URL,
+  // endpoints, models URL).
+  if (stored) {
     const allowed = new Set([stored.baseUrl, stored.modelsUrl, ...(stored.endpoints ?? []).map((e) => e.url)].map(originOf).filter(Boolean));
-    for (const u of [baseUrl, modelsUrl]) {
-      if (u && !allowed.has(originOf(u))) throw new HttpError(400, `The saved API key is only sent to this provider's own addresses; enter the key to use it with ${originOf(u)}.`, 'KEY_HOST');
-    }
+    const foreign = [baseUrl, modelsUrl].find((u) => u && !allowed.has(originOf(u)));
+    if (foreign && !ownKey && stored.apiKey) throw new HttpError(400, `The saved API key is only sent to this provider's own addresses; enter the key to use it with ${originOf(foreign)}.`, 'KEY_HOST');
+    const saved = foreign ? savedSecretHeaders(input.headers, stored.headers) : [];
+    if (saved.length) throw new HttpError(400, `The saved value of the ${saved[0]} header is only sent to this provider's own addresses; enter it again to use it with ${originOf(foreign)}.`, 'KEY_HOST');
   }
-  const proxy = typeof input.proxy === 'string' && input.proxy.trim() ? input.proxy.trim() : (stored?.proxy ?? 'auto');
+  // The client only has the proxy password masked; for the stored proxy it stands for the real one.
+  const proxy = typeof input.proxy === 'string' && input.proxy.trim() ? (unmaskProxy(input.proxy.trim(), stored?.proxy) ?? 'auto') : (stored?.proxy ?? 'auto');
   return {
     id: stored?.id ?? 'draft',
     name: stored?.name ?? 'Draft provider',
@@ -77,6 +80,16 @@ export function draftProvider(registry: ProviderRegistry, input: DraftInput): Pr
     order: 0,
     createdAt: 0,
   };
+}
+
+/** Names of the secret headers the draft takes from the stored provider (left out, or sent masked). */
+function savedSecretHeaders(next: unknown, stored: Record<string, string> | undefined): string[] {
+  const secrets = Object.entries(stored ?? {}).filter(([k, v]) => isSecretHeader(k) && v);
+  // No header map at all keeps the stored one (see `draftProvider`).
+  if (next == null) return secrets.map(([k]) => k);
+  if (typeof next !== 'object') return [];
+  const masked = new Set(Object.entries(next as Record<string, unknown>).filter(([, v]) => v === MASK).map(([k]) => k.trim().toLowerCase()));
+  return secrets.filter(([k]) => masked.has(k.toLowerCase())).map(([k]) => k);
 }
 
 function originOf(u: string | undefined): string {

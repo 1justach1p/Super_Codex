@@ -1,10 +1,11 @@
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { FsEntry } from '../shared/types.ts';
 import * as git from './git.ts';
-import { HttpError, isInside, isWindows, toPosix } from './util.ts';
+import { HttpError, isInside, isWindows, normPath, toPosix } from './util.ts';
 
 /** Resolve a workspace-relative path and refuse anything that escapes the workspace. */
 export function inWorkspace(root: string, rel: string): string {
@@ -64,6 +65,8 @@ export interface FileContent {
   kind: 'text' | 'image' | 'binary' | 'too_large';
   content?: string;
   mediaType?: string;
+  /** The text is not valid UTF-8 (GBK, Latin-1…): `content` has replacement characters, so it must not be saved back. */
+  lossy?: boolean;
 }
 
 const IMAGE_EXT: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.bmp': 'image/bmp' };
@@ -83,7 +86,7 @@ export async function readFile(root: string, rel: string): Promise<FileContent> 
   if (st.size > TEXT_LIMIT) return { ...base, kind: 'too_large' };
   const buf = await fsp.readFile(abs);
   for (let i = 0; i < Math.min(buf.length, 8192); i++) if (buf[i] === 0) return { ...base, kind: 'binary' };
-  return { ...base, kind: 'text', content: buf.toString('utf8') };
+  return { ...base, kind: 'text', content: buf.toString('utf8'), ...(isUtf8(buf) ? {} : { lossy: true }) };
 }
 
 export async function writeFile(root: string, rel: string, content: string, expectedMtime?: number): Promise<{ mtime: number }> {
@@ -93,6 +96,10 @@ export async function writeFile(root: string, rel: string, content: string, expe
     // Refuse to clobber a file the agent (or another editor) changed in the meantime.
     if (st && Math.abs(st.mtimeMs - expectedMtime) > 2) throw new HttpError(409, 'The file changed on disk since it was opened', 'CONFLICT');
   }
+  // A file in another encoding was read with replacement characters: writing that text back as
+  // UTF-8 would destroy every character that is not ASCII.
+  const current = await fsp.readFile(abs).catch(() => null);
+  if (current && !isUtf8(current)) throw new HttpError(415, 'This file is not UTF-8 text; saving it here would corrupt it.', 'NOT_UTF8');
   await fsp.mkdir(path.dirname(abs), { recursive: true });
   await fsp.writeFile(abs, content, 'utf8');
   return { mtime: (await fsp.stat(abs)).mtimeMs };
@@ -111,14 +118,24 @@ export async function create(root: string, rel: string, dir: boolean): Promise<v
 export async function rename(root: string, from: string, to: string): Promise<void> {
   const a = inWorkspace(root, from);
   const b = inWorkspace(root, to);
-  if (fs.existsSync(b)) throw new HttpError(409, 'The destination already exists');
+  // Only the case changes (`foo.txt` → `Foo.txt`): on a case-insensitive disk the "destination"
+  // that exists is the file itself, not a clash.
+  const caseOnly = a !== b && a.toLowerCase() === b.toLowerCase() && sameFile(a, b);
+  if (fs.existsSync(b) && !caseOnly) throw new HttpError(409, 'The destination already exists');
   await fsp.mkdir(path.dirname(b), { recursive: true });
   await fsp.rename(a, b);
 }
 
+function sameFile(a: string, b: string): boolean {
+  const x = fs.statSync(a, { bigint: true, throwIfNoEntry: false });
+  const y = fs.statSync(b, { bigint: true, throwIfNoEntry: false });
+  return !!x && !!y && x.dev === y.dev && x.ino === y.ino;
+}
+
 export async function remove(root: string, rel: string): Promise<void> {
   const abs = inWorkspace(root, rel);
-  if (path.resolve(abs) === path.resolve(root)) throw new HttpError(400, 'Refusing to delete the workspace root');
+  // Compared the way `inWorkspace` does (case-insensitive on Windows): `../PROJ` is the root too.
+  if (normPath(abs) === normPath(root)) throw new HttpError(400, 'Refusing to delete the workspace root');
   await fsp.rm(abs, { recursive: true, force: true });
 }
 

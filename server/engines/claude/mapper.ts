@@ -641,18 +641,19 @@ export class ClaudeMapper {
         } else if (this.compaction && msg.compact_result === 'failed') {
           const c = this.compaction;
           this.compaction = undefined;
-          await this.sink.update({ ...c, streaming: false, summary: `Compaction failed${msg.compact_error ? `: ${msg.compact_error}` : ''}` });
+          await this.sink.update({ ...c, streaming: false, note: `Compaction failed${msg.compact_error ? `: ${msg.compact_error}` : ''}` });
         }
         return;
       case 'compact_boundary': {
         const meta = msg.compact_metadata ?? {};
-        const summary = typeof meta.pre_tokens === 'number' ? `Context compacted: ${meta.pre_tokens.toLocaleString('en-US')} → ${typeof meta.post_tokens === 'number' ? meta.post_tokens.toLocaleString('en-US') : '?'} tokens` : undefined;
+        // Token figures only: Claude Code keeps its summary to itself, so this is a display note, not a summary.
+        const note = typeof meta.pre_tokens === 'number' ? `Context compacted: ${meta.pre_tokens.toLocaleString('en-US')} → ${typeof meta.post_tokens === 'number' ? meta.post_tokens.toLocaleString('en-US') : '?'} tokens` : undefined;
         const auto = meta.trigger !== 'manual';
         if (this.compaction) {
           const c = this.compaction;
           this.compaction = undefined;
-          await this.sink.update({ ...c, auto, streaming: false, summary });
-        } else await this.sink.add({ type: 'compaction', auto, streaming: false, summary });
+          await this.sink.update({ ...c, auto, streaming: false, note });
+        } else await this.sink.add({ type: 'compaction', auto, streaming: false, note });
         if (typeof meta.post_tokens === 'number') this.context = { input: meta.post_tokens, output: 0 };
         return;
       }

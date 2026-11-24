@@ -321,7 +321,9 @@ describe('mapper', () => {
     assert.equal(comp.type, 'compaction');
     assert.equal(comp.streaming, false);
     assert.equal(comp.auto, false);
-    assert.equal(comp.summary, 'Context compacted: 120,000 → 9,000 tokens');
+    // Token figures are a display note: Claude Code's own summary never reaches us, so `summary` stays empty.
+    assert.equal(comp.note, 'Context compacted: 120,000 → 9,000 tokens');
+    assert.equal(comp.summary, undefined);
     assert.deepEqual(m.context, { input: 9000, output: 0 });
     // finish() clears the retry notice of a request that never recovered.
     assert.equal(items.length, 1);

@@ -116,11 +116,16 @@ export function FindBar({ scroller, items }: { scroller: RefObject<HTMLDivElemen
     };
   }, [open, ranges, at]);
 
-  // Bring the current match into view.
+  // Bring the current match into view — when it is another one (stepped to, or a new search):
+  // the matches being found again while an answer streams in must not pull the view back.
+  const shown = useRef<{ node: Node; offset: number } | null>(null);
   useEffect(() => {
     const r = ranges[at];
     const el = scroller.current;
+    if (!open) shown.current = null;
     if (!open || !r || !el) return;
+    if (shown.current?.node === r.startContainer && shown.current.offset === r.startOffset) return;
+    shown.current = { node: r.startContainer, offset: r.startOffset };
     const box = r.getBoundingClientRect();
     const view = el.getBoundingClientRect();
     if (box.top < view.top + 60 || box.bottom > view.bottom - 60) el.scrollBy({ top: box.top - view.top - view.height / 3, behavior: 'smooth' });

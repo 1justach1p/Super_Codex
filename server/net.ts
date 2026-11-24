@@ -1,5 +1,4 @@
-import { Agent, EnvHttpProxyAgent, ProxyAgent, fetch as undiciFetch } from 'undici';
-import type { Dispatcher } from 'undici';
+import { Agent, Dispatcher, EnvHttpProxyAgent, ProxyAgent, fetch as undiciFetch } from 'undici';
 import type { Provider, Settings } from '../shared/types.ts';
 import fs from 'node:fs';
 import { abortError, errMessage, isAbort } from './util.ts';
@@ -65,6 +64,32 @@ export class ProviderError extends Error {
 
 const dispatchers = new Map<string, Dispatcher>();
 const TIMEOUTS = { headersTimeout: 10 * 60_000, bodyTimeout: 0, connect: { timeout: 30_000 } };
+/** Explicit proxy routes kept at once (any string a provider names becomes one). */
+const MAX_PROXY_ROUTES = 16;
+
+/**
+ * The environment route under one lasting handle. SDK clients and MCP connections keep the
+ * dispatcher they were built with, so a change of proxy swaps what is behind the handle
+ * instead of closing the handle under them.
+ */
+class EnvRoute extends Dispatcher {
+  private inner = new EnvHttpProxyAgent(TIMEOUTS);
+  override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
+    return this.inner.dispatch(opts, handler);
+  }
+  /** Build the route anew from the proxy variables; requests in flight finish on the old one, which is closed once they are done. */
+  renew(): void {
+    const old = this.inner;
+    this.inner = new EnvHttpProxyAgent(TIMEOUTS);
+    void old.close().catch(() => {});
+  }
+  override close(...args: any[]): any {
+    return (this.inner.close as (...a: any[]) => any)(...args);
+  }
+  override destroy(...args: any[]): any {
+    return (this.inner.destroy as (...a: any[]) => any)(...args);
+  }
+}
 
 /** Pick the outbound route (direct / environment proxy / explicit proxy) for a provider. */
 export function dispatcherFor(settings: Settings, provider?: Pick<Provider, 'proxy'>): Dispatcher {
@@ -75,21 +100,28 @@ export function dispatcherFor(settings: Settings, provider?: Pick<Provider, 'pro
   else if (settings.proxy.mode === 'custom' && settings.proxy.url) key = `proxy:${settings.proxy.url}`;
   else key = 'env';
   let d = dispatchers.get(key);
-  if (!d) {
-    if (key === 'direct') d = new Agent(TIMEOUTS);
-    else if (key === 'env') d = new EnvHttpProxyAgent(TIMEOUTS);
-    else d = new ProxyAgent({ uri: key.slice('proxy:'.length), ...TIMEOUTS });
+  if (d) {
+    // Most recently used last, so the oldest explicit route is the one let go.
+    dispatchers.delete(key);
     dispatchers.set(key, d);
+    return d;
+  }
+  if (key === 'direct') d = new Agent(TIMEOUTS);
+  else if (key === 'env') d = new EnvRoute();
+  else d = new ProxyAgent({ uri: key.slice('proxy:'.length), ...TIMEOUTS });
+  dispatchers.set(key, d);
+  if (key.startsWith('proxy:')) {
+    const proxies = [...dispatchers.keys()].filter((k) => k.startsWith('proxy:'));
+    // Only forgotten, not closed: whoever still holds an old route (a request in flight, a
+    // cached SDK client) keeps using it, and it goes away with its last user.
+    for (const k of proxies.slice(0, Math.max(0, proxies.length - MAX_PROXY_ROUTES))) dispatchers.delete(k);
   }
   return d;
 }
 
 /** The proxy variables changed (the system proxy was switched): build the environment route anew. */
 export function resetEnvRoute(): void {
-  const old = dispatchers.get('env');
-  dispatchers.delete('env');
-  // Requests in flight finish on the old route; it is closed once they are done.
-  void old?.close().catch(() => {});
+  (dispatchers.get('env') as EnvRoute | undefined)?.renew();
 }
 
 export type FetchLike = (url: string, init?: RequestInit & { dispatcher?: Dispatcher }) => Promise<Response>;

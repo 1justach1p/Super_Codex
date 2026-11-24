@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { GitFileStatus, GitStatus } from '../shared/types.ts';
-import { HttpError, toPosix } from './util.ts';
+import { HttpError, isInside, isWindows, normPath, toPosix } from './util.ts';
 
 interface GitResult {
   code: number | null;
@@ -152,11 +152,24 @@ export async function status(dir: string): Promise<GitStatus> {
   return out;
 }
 
-/** Unified diff for one path (working tree against HEAD, or the staged part only). */
-export async function diffFile(dir: string, file: string, opts: { staged?: boolean } = {}): Promise<string> {
+/**
+ * A path in the repository as Git names it (relative to `root`, forward slashes). Anything
+ * that is not strictly inside it (empty, the top itself, `a/../..`, another drive) is refused:
+ * these paths reach `git diff --no-index` and `rm`.
+ */
+export function repoPath(root: string, file: string): string {
+  if (!file.trim()) throw new HttpError(400, 'A path is required');
+  const abs = path.resolve(root, file);
+  if (!isInside(root, abs) || normPath(abs) === normPath(root)) throw new HttpError(400, 'Path is outside the repository');
+  return toPosix(path.relative(root, abs));
+}
+
+/** Unified diff for one path (working tree against HEAD, or the staged part only); `from`: the old path of a rename. */
+export async function diffFile(dir: string, file: string, opts: { staged?: boolean; from?: string } = {}): Promise<string> {
   const root = await repoRoot(dir);
   if (!root) throw new HttpError(400, 'Not a git repository');
-  const rel = toPosix(path.isAbsolute(file) ? path.relative(root, file) : file);
+  const rel = repoPath(root, file);
+  const from = opts.from ? repoPath(root, opts.from) : undefined;
   const tracked = await git(root, ['ls-files', '--error-unmatch', '--', rel]);
   if (tracked.code !== 0) {
     // Untracked: show the whole file as added.
@@ -164,8 +177,11 @@ export async function diffFile(dir: string, file: string, opts: { staged?: boole
     return r.out;
   }
   const hasHead = (await git(root, ['rev-parse', '--verify', 'HEAD'])).code === 0;
-  const args = opts.staged ? ['diff', '--cached', '--', rel] : hasHead ? ['diff', 'HEAD', '--', rel] : ['diff', '--cached', '--', rel];
-  return (await git(root, args)).out;
+  const args = opts.staged || !hasHead ? ['diff', '--cached'] : ['diff', 'HEAD'];
+  // A rename is one change: both paths, with rename detection (alone, the new one is all added).
+  const paths = from && from !== rel ? [from, rel] : [rel];
+  if (paths.length > 1) args.push('-M');
+  return (await git(root, [...args, '--', ...paths])).out;
 }
 
 /** Combined diff of everything uncommitted, used to draft commit messages. */
@@ -233,20 +249,53 @@ export async function init(dir: string): Promise<void> {
   rootCache.clear();
 }
 
-/** Throw away the uncommitted changes of one file (restore it, or delete it when untracked). */
+/** How `git status` lists one path: its XY, its path as Git spells it, and the old path of a rename or copy. */
+async function changeOf(root: string, rel: string): Promise<{ xy: string; path: string; from?: string } | undefined> {
+  // The whole status, not one pathspec: limited to the new path, a rename shows as an addition.
+  const st = await git(root, ['status', '--porcelain=v2', '-z', '--untracked-files=all']);
+  if (st.code !== 0) throw new HttpError(500, st.err.trim() || 'git status failed');
+  const same = (p: string) => p === rel || (isWindows && p.toLowerCase() === rel.toLowerCase());
+  const recs = st.out.split('\0');
+  for (let i = 0; i < recs.length; i++) {
+    const rec = recs[i];
+    if (rec[0] === '1' || rec[0] === '2' || rec[0] === 'u') {
+      const fields = rec.split(' ');
+      const p = fields.slice(rec[0] === '1' ? 8 : rec[0] === '2' ? 9 : 10).join(' ');
+      const from = rec[0] === '2' ? recs[++i] : undefined;
+      if (same(p)) return { xy: fields[1], path: p, from };
+    } else if (rec[0] === '?' && same(rec.slice(2))) return { xy: '??', path: rec.slice(2) };
+  }
+  return undefined;
+}
+
+/**
+ * Throw away the uncommitted changes of one file, as `git status` has it: an untracked file is
+ * deleted, one the index adds (not in HEAD) is unstaged and deleted, a rename also puts the old
+ * path back, and everything else returns to its HEAD version (a staged deletion included).
+ */
 export async function discard(dir: string, file: string): Promise<void> {
   const root = await repoRoot(dir);
   if (!root) throw new HttpError(400, 'Not a git repository');
-  const rel = toPosix(path.isAbsolute(file) ? path.relative(root, file) : file);
-  if (rel.startsWith('..')) throw new HttpError(400, 'Path is outside the repository');
-  const tracked = await git(root, ['ls-files', '--error-unmatch', '--', rel]);
-  if (tracked.code !== 0) {
-    await fsp.rm(path.join(root, rel), { force: true, recursive: true });
+  const change = await changeOf(root, repoPath(root, file));
+  // Nothing to throw away (already clean, or ignored).
+  if (!change) return;
+  const abs = path.join(root, change.path);
+  const run = async (args: string[]) => {
+    const r = await git(root, args);
+    if (r.code !== 0) throw new HttpError(500, r.err.trim() || 'Could not discard changes');
+  };
+  if (change.xy === '??') {
+    await fsp.rm(abs, { force: true, recursive: true });
     return;
   }
-  const hasHead = (await git(root, ['rev-parse', '--verify', 'HEAD'])).code === 0;
-  const r = hasHead ? await git(root, ['checkout', 'HEAD', '--', rel]) : await git(root, ['rm', '--cached', '-f', '--', rel]);
-  if (r.code !== 0) throw new HttpError(500, r.err.trim() || 'Could not discard changes');
+  const [x, y] = change.xy;
+  if (x === 'R' || x === 'A' || x === 'C' || y === 'A') {
+    await run(['rm', '-q', '--cached', '-f', '--ignore-unmatch', '--', change.path]);
+    await fsp.rm(abs, { force: true });
+    if (x === 'R' && change.from) await run(['checkout', 'HEAD', '--', change.from]);
+    return;
+  }
+  await run(['checkout', 'HEAD', '--', change.path]);
 }
 
 export async function stage(dir: string, file: string, staged: boolean): Promise<void> {

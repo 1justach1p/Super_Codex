@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
+import type { Readable } from 'node:stream';
 import zlib from 'node:zlib';
 import type { ID, PairedDevice, ServerEvent } from '../shared/types.ts';
 import type { EventBus } from './store.ts';
@@ -56,18 +58,18 @@ export class Router {
   }
 
   match(method: string, pathname: string): { route: Route; params: Record<string, string> } | undefined {
-    const segs = pathname.split('/').filter(Boolean);
+    const segs = pathname.split('/').filter(Boolean).map(decodeSegment);
     outer: for (const route of this.routes) {
       if (route.method !== method) continue;
       const params: Record<string, string> = {};
       for (let i = 0; i < route.parts.length; i++) {
         const p = route.parts[i];
         if (p === '*') {
-          params['*'] = segs.slice(i).map(decodeURIComponent).join('/');
+          params['*'] = segs.slice(i).join('/');
           return { route, params };
         }
         if (i >= segs.length) continue outer;
-        if (p.startsWith(':')) params[p.slice(1)] = decodeURIComponent(segs[i]);
+        if (p.startsWith(':')) params[p.slice(1)] = segs[i];
         else if (p !== segs[i]) continue outer;
       }
       if (segs.length !== route.parts.length) continue;
@@ -75,6 +77,22 @@ export class Router {
     }
     return undefined;
   }
+}
+
+/** A malformed escape (`%E0`) is a bad request, not a server error. */
+function decodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    throw new HttpError(400, 'Malformed URL');
+  }
+}
+
+/** Stream a file into a response; a client that goes away, or a read that fails, closes both. */
+export function sendFileStream(src: Readable, res: ServerResponse, ...through: NodeJS.ReadWriteStream[]): void {
+  pipeline([src, ...through, res] as unknown as [Readable, NodeJS.WritableStream], (err) => {
+    if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') console.error('[http] stream failed', errMessage(err));
+  });
 }
 
 const MAX_JSON_BODY = 64 * 1024 * 1024;
@@ -149,10 +167,12 @@ export function mimeFor(file: string): string {
 
 /** Serve a file from `root`; falls back to index.html for client-side routes. */
 export async function serveStatic(req: IncomingMessage, res: ServerResponse, root: string, pathname: string): Promise<boolean> {
-  let rel = decodeURIComponent(pathname);
+  let rel = decodeSegment(pathname);
   if (rel.endsWith('/')) rel += 'index.html';
   let file = path.join(root, rel);
-  if (!file.startsWith(path.resolve(root))) return false;
+  // With the separator: `web/dist-old` is not inside `web/dist`.
+  const base = path.resolve(root);
+  if (!file.startsWith(base.endsWith(path.sep) ? base : base + path.sep)) return false;
   let stat = await fsp.stat(file).catch(() => null);
   if (!stat || stat.isDirectory()) {
     // Unknown asset-looking paths are a real 404; everything else is an app route.
@@ -161,7 +181,8 @@ export async function serveStatic(req: IncomingMessage, res: ServerResponse, roo
     stat = await fsp.stat(file).catch(() => null);
     if (!stat) return false;
   }
-  const hashed = /[\\/]assets[\\/]/.test(file);
+  // Judged by the path under the root: the folder the app is installed in may be called "assets" too.
+  const hashed = /[\\/]assets[\\/]/.test(path.sep + path.relative(base, file));
   const headers: Record<string, string | number> = {
     'content-type': mimeFor(file),
     'cache-control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache',
@@ -182,13 +203,16 @@ export async function serveStatic(req: IncomingMessage, res: ServerResponse, roo
   const compressible = /\.(html|js|mjs|css|json|svg|webmanifest|map|txt)$/i.test(file);
   if (compressible && stat.size > 1024 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
     res.writeHead(200, { ...headers, 'content-encoding': 'gzip', vary: 'accept-encoding' });
-    fs.createReadStream(file).pipe(zlib.createGzip({ level: 6 })).pipe(res);
+    sendFileStream(fs.createReadStream(file), res, zlib.createGzip({ level: 6 }));
   } else {
     res.writeHead(200, { ...headers, 'content-length': stat.size });
-    fs.createReadStream(file).pipe(res);
+    sendFileStream(fs.createReadStream(file), res);
   }
   return true;
 }
+
+/** How often the event stream says it is alive (the web client reconnects after ~2.5 of these in silence). */
+export const SSE_PING_MS = 15_000;
 
 interface SseClient {
   id: string;
@@ -203,14 +227,22 @@ export class SseHub {
   private clients = new Map<string, SseClient>();
   /** Subscriptions that arrived before their event stream finished connecting. */
   private pending = new Map<string, { threads: Set<ID>; at: number }>();
+  /** The last `seq` given to each thread's events (see `ThreadSnapshot.seq`). */
+  private seqs = new Map<ID, number>();
   readonly serverId = newId('srv');
 
   constructor(bus: EventBus) {
     bus.on((ev) => this.broadcast(ev));
+    // A real event (a comment never reaches the page): the client reconnects when they stop coming.
     const beat = setInterval(() => {
-      for (const c of this.clients.values()) this.raw(c, ': ping\n\n');
-    }, 15000);
+      for (const c of this.clients.values()) this.raw(c, 'event: ping\ndata: {}\n\n');
+    }, SSE_PING_MS);
     beat.unref();
+  }
+
+  /** The `seq` of the thread's last event so far (0 = none yet in this run). */
+  seqOf(threadId: ID): number {
+    return this.seqs.get(threadId) ?? 0;
   }
 
   get size(): number {
@@ -267,10 +299,17 @@ export class SseHub {
 
   private broadcast(ev: ServerEvent): void {
     const scoped = ev.t === 'item' || ev.t === 'delta' || ev.t === 'item_del';
+    // Numbered as it happens, whether or not anyone listens: a snapshot taken later says which
+    // of the events it already holds.
+    let seq: number | undefined;
+    if (scoped) {
+      seq = this.seqOf(ev.threadId) + 1;
+      this.seqs.set(ev.threadId, seq);
+    } else if (ev.t === 'thread' && ev.op === 'del') this.seqs.delete(ev.thread.id);
     let payload: string | undefined;
     for (const c of this.clients.values()) {
       if (scoped && !c.threads.has((ev as { threadId: ID }).threadId)) continue;
-      payload ??= `data: ${JSON.stringify(ev)}\n\n`;
+      payload ??= `data: ${JSON.stringify(seq === undefined ? ev : { ...ev, seq })}\n\n`;
       this.raw(c, payload);
     }
   }

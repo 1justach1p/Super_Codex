@@ -9,7 +9,7 @@ import { useT } from '../../i18n/index.ts';
 import { actions, reportError, useStore } from '../../store.ts';
 import { Button, EmptyState, IconButton, Spinner, Switch, useNow } from '../../ui.tsx';
 import { cx } from '../../util.ts';
-import { ModelTag, STAGGER_CAP, ViewShell, WorkspaceChip, absolute, attempt, describeTrigger, nextRunOf, putScheduleLocal, relative, useFirstPaint, useLeaving } from './common.tsx';
+import { ModelTag, STAGGER_CAP, ViewShell, WorkspaceChip, absolute, attempt, describeTrigger, nextRunOf, putScheduleLocal, relative, useFirstPaint, useHostTimeZone, useLeaving } from './common.tsx';
 
 const TRIGGER_ICON = { interval: Repeat, daily: Sun, weekly: CalendarDays, once: CalendarClock } as const;
 
@@ -87,6 +87,8 @@ const PlanCard = memo(function PlanCard(props: { s: Schedule; ws: Workspace | un
   const t = useT();
   const { s, now } = props;
   const lastSessionOpen = useStore((st) => !!(s.lastSessionId && st.sessions[s.lastSessionId]));
+  // Timetables run on the host's clock.
+  const tz = useHostTimeZone();
   const [runState, setRunState] = useState<'idle' | 'busy' | 'done'>('idle');
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
@@ -94,7 +96,7 @@ const PlanCard = memo(function PlanCard(props: { s: Schedule; ws: Workspace | un
 
   const setEnabled = async (enabled: boolean) => {
     // Optimistic, with the next run computed locally until the server answers.
-    putScheduleLocal({ ...s, enabled, nextRunAt: enabled ? nextRunOf(s.trigger, s.lastRunAt) : undefined });
+    putScheduleLocal({ ...s, enabled, nextRunAt: enabled ? nextRunOf(s.trigger, s.lastRunAt, Date.now(), tz) : undefined });
     try {
       putScheduleLocal(await api.updateSchedule(s.id, { enabled }));
     } catch (e) {
@@ -126,7 +128,7 @@ const PlanCard = memo(function PlanCard(props: { s: Schedule; ws: Workspace | un
           <div className="pl-top">
             <div className="pl-titles">
               <h3 className="pl-name">{s.name}</h3>
-              <div className="pl-trigger">{describeTrigger(s.trigger)}</div>
+              <div className="pl-trigger">{describeTrigger(s.trigger, tz)}</div>
             </div>
             <Switch checked={s.enabled} onChange={(v) => void setEnabled(v)} label={t('plans.enable')} />
           </div>

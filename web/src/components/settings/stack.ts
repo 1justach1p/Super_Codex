@@ -63,6 +63,31 @@ export function beneath<T extends Open['type']>(type: T): Extract<Open, { type: 
 }
 
 /**
+ * Settings pages holding unsaved changes (an MCP server being edited), by the function that drops
+ * the hold. Settings asks before switching tab or closing while any is held; only these count,
+ * not editors elsewhere in the app that a tab switch does not touch.
+ */
+const held = new Set<() => void>();
+
+/** Hold Settings open for unsaved changes; `release` (also returned) lets go. */
+export function holdEdits(release: () => void): () => void {
+  held.add(release);
+  return () => {
+    held.delete(release);
+  };
+}
+
+export function editsHeld(): boolean {
+  return held.size > 0;
+}
+
+/** The user chose to discard: every page lets go before navigation continues, so nothing asks twice. */
+export function dropHeldEdits(): void {
+  for (const release of [...held]) release();
+  held.clear();
+}
+
+/**
  * Ask for confirmation with the app's shared confirm dialog while keeping the current
  * dialog underneath. The shared dialog closes itself by clearing the modal slot; the
  * subscription below then restores what was there.

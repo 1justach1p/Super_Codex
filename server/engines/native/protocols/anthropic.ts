@@ -3,7 +3,7 @@ import type { ModelInfo, Provider, Settings } from '../../../../shared/types.ts'
 import { OUT_OF_CREDIT, ProviderError, apiTrace, dispatcherFor, fetchWith } from '../../../net.ts';
 import { bareModelId, detectFamily } from '../../../providers/models.ts';
 import { abortError, errMessage } from '../../../util.ts';
-import { effectiveEffort, fullUrlFetch, imageBase64, providerHeaders, requireBase, requireKey } from './common.ts';
+import { effectiveEffort, fullUrlFetch, imageBase64, missingImageText, providerHeaders, requireBase, requireKey } from './common.ts';
 import type { AnthropicDialect } from './dialects.ts';
 import { anthropicDialect, bareId, mapEffort, sameFamily, sanitizeSchema } from './dialects.ts';
 import { officialBearer } from './official.ts';
@@ -16,8 +16,10 @@ import { learnFromBadRequest, quirksFor } from './types.ts';
 // shape, effort, cache markers and server-side search come from `dialects.ts` (ANTHROPIC);
 // anything else an endpoint rejects is dropped on demand.
 
-const DROPPABLE = ['fallbacks', 'speed', 'eager_input_streaming', 'output_config', 'thinking', 'cache_control', 'web_search', 'metadata'];
+// (A field inside another comes before it: an error naming `thinking.block_binding` must not cost `thinking`.)
+const DROPPABLE = ['fallbacks', 'speed', 'eager_input_streaming', 'output_config', 'thinking.block_binding', 'thinking', 'cache_control', 'web_search', 'metadata'];
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
+const BINDING_BETA = 'thinking-binding-controls-2026-08-01';
 const CLAUDE_API = 'https://api.anthropic.com';
 const CLAUDE_API_VERSION = '2026-10-21';
 
@@ -68,7 +70,7 @@ async function clientFor(provider: Provider, settings: Settings): Promise<Anthro
   // unless the provider is configured otherwise.
   const authMode = provider.options?.anthropicAuth ?? (isOfficial(provider) ? 'bearer' : 'both');
   const version = provider.options?.anthropicVersion ?? '';
-  const cacheKey = [provider.id, base, key, provider.proxy ?? '', settings.proxy.mode, settings.proxy.url ?? '', authMode, version, JSON.stringify(provider.headers ?? {}), provider.options?.fullUrl ?? ''].join('|');
+  const cacheKey = [provider.id, base, key, provider.proxy ?? '', settings.proxy.mode, settings.proxy.url ?? '', authMode, version, JSON.stringify(provider.headers ?? {}), provider.options?.fullUrl ?? '', provider.options?.userAgent ?? ''].join('|');
   let c = clients.get(cacheKey);
   if (c) return c;
   const headers: Record<string, string | null> = providerHeaders(provider);
@@ -122,6 +124,22 @@ async function linkedBillingClient(provider: Provider, settings: Settings, acces
   });
 }
 
+/**
+ * Tool-use ids must match `^[a-zA-Z0-9_-]+$`; ids written by other vendors (Kimi's
+ * `functions.read_file:0`) are mapped stably, the same way for the call and its result.
+ */
+export function toolUseId(id: string): string {
+  if (/^[a-zA-Z0-9_-]+$/.test(id)) return id;
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0;
+  return `${id.replace(/[^a-zA-Z0-9_-]/g, '_')}_${h.toString(36)}`;
+}
+
+async function imageBlock(path: string, mediaType: string): Promise<Anthropic.ImageBlockParam | Anthropic.TextBlockParam> {
+  const data = await imageBase64(path);
+  return data === undefined ? { type: 'text', text: missingImageText(path) } : { type: 'image', source: { type: 'base64', media_type: mediaType as 'image/png', data } };
+}
+
 async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[]> {
   const out: Anthropic.MessageParam[] = [];
   const family = req.model.family ?? detectFamily(bareId(req.model.id));
@@ -139,7 +157,7 @@ async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[
         if (p.t === 'text') {
           if (p.text) blocks.push({ type: 'text', text: p.text });
         } else {
-          blocks.push({ type: 'image', source: { type: 'base64', media_type: p.mediaType as 'image/png', data: await imageBase64(p.path) } });
+          blocks.push(await imageBlock(p.path, p.mediaType));
         }
       }
       push('user', blocks);
@@ -156,7 +174,7 @@ async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[
         } else if (p.t === 'text') {
           if (p.text.trim()) blocks.push({ type: 'text', text: p.text });
         } else {
-          blocks.push({ type: 'tool_use', id: p.id, name: p.name, input: p.custom ? { input: p.input ?? '' } : (p.args ?? {}) });
+          blocks.push({ type: 'tool_use', id: toolUseId(p.id), name: p.name, input: p.custom ? { input: p.input ?? '' } : (p.args ?? {}) });
         }
       }
       push('assistant', blocks);
@@ -164,10 +182,10 @@ async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[
       let content: Anthropic.ToolResultBlockParam['content'] = msg.output || '(no output)';
       if (msg.images?.length) {
         const parts: Anthropic.ContentBlockParam[] = [{ type: 'text', text: msg.output || '(no output)' }];
-        for (const im of msg.images) parts.push({ type: 'image', source: { type: 'base64', media_type: im.mediaType as 'image/png', data: await imageBase64(im.path) } });
+        for (const im of msg.images) parts.push(await imageBlock(im.path, im.mediaType));
         content = parts as Anthropic.ToolResultBlockParam['content'];
       }
-      push('user', [{ type: 'tool_result', tool_use_id: msg.callId, content, is_error: msg.isError || undefined }]);
+      push('user', [{ type: 'tool_result', tool_use_id: toolUseId(msg.callId), content, is_error: msg.isError || undefined }]);
     }
   }
   return out;
@@ -248,14 +266,24 @@ export async function buildParams(req: ModelRequest, q: Quirks): Promise<{ param
 
   if (req.fast && req.model.fast && official && !q.drop.has('speed')) params.speed = 'fast';
 
-  let beta = false;
+  const betas: string[] = [];
+  const thinking = params.thinking as Record<string, unknown> | undefined;
+  if (official && !linkedBilling && (thinking?.type === 'adaptive' || thinking?.type === 'enabled') && !q.drop.has('thinking.block_binding')) {
+    // Thinking is signed for the request it was written in: system prompt, tools and every
+    // message before it. Those change for good reasons (settings, MCP servers, a newer version of
+    // the app, old tool output cleared to save context), and the API then rejects the old block
+    // with a 400 that every later request of the conversation repeats. Ask it to drop such
+    // blocks instead: the model loses that earlier reasoning, the conversation goes on.
+    thinking.block_binding = { prefix_mismatch_behavior: 'drop_block' };
+    betas.push(BINDING_BETA);
+  }
   if (official && !linkedBilling && wantsFallbacks(req.model.id) && !q.drop.has('fallbacks') && req.provider.options?.fallbacks !== 'off') {
     // A policy decline is re-run server-side on a fallback model inside the same call.
-    params.betas = [FALLBACK_BETA];
+    betas.push(FALLBACK_BETA);
     params.fallbacks = 'default';
-    beta = true;
   }
-  return { params, beta };
+  if (betas.length) params.betas = betas;
+  return { params, beta: betas.length > 0 };
 }
 
 /** The provider's own words: the SDK's message is the status followed by the whole JSON body. */
@@ -295,15 +323,19 @@ function mapError(e: unknown, signal?: AbortSignal): Error {
     const status = e.status ?? 0;
     const text = said(e);
     if (status >= 500 || status === 409 || status === 408) return new ProviderError('SERVER', status ? `${text} (HTTP ${status})` : text, { status });
+    // An `event: error` in the stream carries no status, only the error type.
+    const type = String((e as { type?: unknown }).type ?? (e.error as { error?: { type?: unknown } } | undefined)?.error?.type ?? '');
+    if (!status && type === 'rate_limit_error') return new ProviderError('RATE_LIMIT', text);
+    if (!status && (type === 'api_error' || type === 'overloaded_error' || type === 'timeout_error')) return new ProviderError('SERVER', text);
     if (/overloaded/i.test(e.message)) return new ProviderError('SERVER', text, { status });
     return new ProviderError('UNKNOWN', text, { status, retryable: false });
   }
   return e instanceof Error ? e : new Error(errMessage(e));
 }
 
-async function* run(req: ModelRequest, q: Quirks, access?: OfficialAccess): AsyncGenerator<StreamEvent> {
+async function* run(req: ModelRequest, built: { params: Record<string, unknown>; beta: boolean }, access?: OfficialAccess): AsyncGenerator<StreamEvent> {
   const client = access ? await linkedBillingClient(req.provider, req.settings, access) : await clientFor(req.provider, req.settings);
-  const { params, beta } = await buildParams(req, q);
+  const { params, beta } = built;
   const opts = { signal: req.signal };
   const stream = beta ? client.beta.messages.stream(params as never, opts) : client.messages.stream(params as never, opts);
 
@@ -366,7 +398,9 @@ async function* run(req: ModelRequest, q: Quirks, access?: OfficialAccess): Asyn
   }
 
   const u = final.usage ?? {};
-  apiTrace('<', { anthropic: 'message', model: final.model, stop_reason: final.stop_reason, content: (final.content ?? []).map((b: { type: string }) => b.type), usage: u });
+  // Thinking blocks the API dropped from the request (`drop_block`) are listed here.
+  const transformed = Array.isArray(final.input_transformations) && final.input_transformations.length ? final.input_transformations : undefined;
+  apiTrace('<', { anthropic: 'message', model: final.model, stop_reason: final.stop_reason, content: (final.content ?? []).map((b: { type: string }) => b.type), usage: u, input_transformations: transformed });
   const cacheRead = u.cache_read_input_tokens ?? 0;
   const cacheWrite = u.cache_creation_input_tokens ?? 0;
   const input = (u.input_tokens ?? 0) + cacheRead + cacheWrite;
@@ -402,8 +436,10 @@ async function* stream(req: ModelRequest, access?: OfficialAccess): AsyncGenerat
   const q = quirksFor(req.provider, req.model.id);
   for (let attempt = 0; ; attempt++) {
     let yielded = false;
+    let built: Awaited<ReturnType<typeof buildParams>> | undefined;
     try {
-      for await (const ev of run(req, q, access)) {
+      built = await buildParams(req, q);
+      for await (const ev of run(req, built, access)) {
         yielded = true;
         yield ev;
       }
@@ -411,7 +447,7 @@ async function* stream(req: ModelRequest, access?: OfficialAccess): AsyncGenerat
     } catch (e) {
       const err = mapError(e, req.signal);
       // Retry transparently only if nothing was shown yet and the endpoint rejected a field we can omit.
-      if (!yielded && err instanceof ProviderError && err.code === 'INVALID_REQUEST' && attempt < 6 && learnFromBadRequest(q, err.message, DROPPABLE)) continue;
+      if (!yielded && err instanceof ProviderError && err.code === 'INVALID_REQUEST' && attempt < 6 && learnFromBadRequest(q, err.message, DROPPABLE, built?.params)) continue;
       throw err;
     }
   }

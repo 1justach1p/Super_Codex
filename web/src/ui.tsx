@@ -5,8 +5,8 @@ import type { CSSProperties, ReactNode, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { ModelFamily } from '../../shared/types.ts';
 import { useT } from './i18n/index.ts';
-import { actions, useStore } from './store.ts';
-import { cx } from './util.ts';
+import { actions, reportError, toast, useStore } from './store.ts';
+import { copyText, cx } from './util.ts';
 
 // ───────────────────────────── basics ─────────────────────────────
 
@@ -160,6 +160,33 @@ export function useNow(intervalMs: number, enabled = true): number {
     return () => window.clearInterval(id);
   }, [intervalMs, enabled]);
   return now;
+}
+
+/**
+ * Copy to the clipboard with something to see: `copied` stays true for a moment once the text
+ * is there (buttons show a check and "Copied"), and a failure says so instead of doing nothing.
+ */
+export function useCopy(ms = 1600): [boolean, (text: string) => void] {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const copy = useCallback(
+    (text: string) => {
+      void copyText(text).then((ok) => {
+        window.clearTimeout(timer.current);
+        if (!ok) {
+          setCopied(false);
+          toast(t('common.copyFailed'), 'warn', 3200);
+          return;
+        }
+        setCopied(true);
+        timer.current = window.setTimeout(() => setCopied(false), ms);
+      });
+    },
+    [ms, t],
+  );
+  return [copied, copy];
 }
 
 // ───────────────────────────── popover / menu ─────────────────────────────
@@ -388,9 +415,13 @@ export function ConfirmModal() {
             variant={modal.danger ? 'danger' : 'primary'}
             busy={busy}
             onClick={async () => {
+              if (busy) return;
               setBusy(true);
               try {
                 await modal.onConfirm();
+              } catch (e) {
+                // A failed action says why, rather than the dialog just closing.
+                reportError(e);
               } finally {
                 setBusy(false);
                 close();
@@ -419,10 +450,13 @@ export function PromptModal() {
   if (!active) return null;
   const close = () => actions.modal(null);
   const submit = async () => {
-    if (!value.trim()) return;
+    // (Enter can be pressed again while the first submission is under way.)
+    if (!value.trim() || busy) return;
     setBusy(true);
     try {
       await active.onSubmit(value.trim());
+    } catch (e) {
+      reportError(e);
     } finally {
       setBusy(false);
       close();

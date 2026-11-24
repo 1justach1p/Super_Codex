@@ -7,7 +7,7 @@ import type { Auth } from './auth.ts';
 import { describeError, generateCommitMessage } from './engines/native/engine.ts';
 import * as fsapi from './fsapi.ts';
 import * as git from './git.ts';
-import { HANDLED, Router, mimeFor, readBody } from './http.ts';
+import { HANDLED, Router, mimeFor, readBody, sendFileStream } from './http.ts';
 import type { SseHub } from './http.ts';
 import { appVersion, dataDir } from './paths.ts';
 import { registerImportRoutes } from './importers/routes.ts';
@@ -22,12 +22,13 @@ import { applyImport, currentInCcSwitch, previewImport } from './providers/ccswi
 import { PRESETS } from './providers/presets.ts';
 import { externalRuntimeOf, isNativeType } from './providers/registry.ts';
 import { registerProviderToolRoutes } from './providers/routes.ts';
+import { redactSecrets } from './providers/tools/draft.ts';
 import type { Runtime } from './runtime.ts';
 import { searchTranscripts } from './search.ts';
 import { listCommands } from './skills.ts';
 import type { ProxyInUse } from './sysproxy.ts';
 import { transcribe } from './transcribe.ts';
-import { HttpError, expandHome, isInside, localIPs, newId } from './util.ts';
+import { HttpError, errMessage, expandHome, isInside, localIPs, newId } from './util.ts';
 
 /** Official-CLI runtimes (Codex, Claude Code, ACP agents): status and account actions. */
 export interface EngineControl {
@@ -58,12 +59,29 @@ export interface ApiDeps {
   /** Current listening port (may differ from the configured one when that was taken). */
   port(): number;
   https: boolean;
+  /** Started with --port / --host: the network setting does not move the server (see `RemoteInfo.pinned`). */
+  pinnedAddress?: boolean;
   relisten(): Promise<void>;
   /** The outbound route in effect, for the settings page. */
   proxy?(): ProxyInUse | Promise<ProxyInUse>;
 }
 
 const IMAGE_TYPES = /^image\/(png|jpe?g|gif|webp)$/;
+
+/**
+ * A network path (`\\host\share`, `//host/share`, `\\?\…`, `\\.\…`). Merely looking at one makes
+ * Windows connect to that host and offer it the user's credentials, so it is refused before
+ * anything touches the file system, whoever asks.
+ */
+function assertNotNetworkPath(p: string | undefined | null): void {
+  if (p && /^\s*[\\/]{2}/.test(p)) throw new HttpError(400, 'Network paths are not supported', 'NETWORK_PATH');
+}
+
+/** Names Windows keeps for devices (`con.txt` is the console, whatever its extension). */
+const RESERVED_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
+
+/** Pages and drawings that arrive as attachments are shown as inert documents: no script runs on this origin. */
+const INERT = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 
 /** A session is one of two kinds; anything else a client sends is not stored. */
 function permissionModeOf(v: unknown): PermissionMode | undefined {
@@ -141,6 +159,7 @@ export function buildApi(d: ApiDeps): Router {
       engines: d.engines.statuses(),
       usage: usage.summary(),
       schedules: d.scheduler.list(),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
   });
 
@@ -161,15 +180,17 @@ export function buildApi(d: ApiDeps): Router {
   r.patch('/api/settings', async (c) => {
     const before = store.settings.lan;
     const next = store.updateSettings((c.body ?? {}) as Partial<Settings>);
-    if (next.lan.enabled !== before.enabled || next.lan.port !== before.port) void d.relisten();
+    if (next.lan.enabled !== before.enabled || next.lan.port !== before.port) void d.relisten().catch((e) => console.error('[server]', errMessage(e)));
     return next;
   });
 
   // ───────────── workspaces ─────────────
 
   r.post('/api/workspaces', async (c) => {
+    assertNotNetworkPath(String(c.body?.path ?? ''));
     const p = path.resolve(expandHome(String(c.body?.path ?? '').trim()));
     if (!c.body?.path) throw new HttpError(400, 'A folder path is required');
+    assertNotNetworkPath(p);
     if (c.body?.create) await fsp.mkdir(p, { recursive: true });
     const st = await fsp.stat(p).catch(() => null);
     if (!st?.isDirectory()) throw new HttpError(400, `Not a folder: ${p}`);
@@ -202,8 +223,14 @@ export function buildApi(d: ApiDeps): Router {
     return { ok: true };
   });
 
-  r.get('/api/fs/browse', (c) => fsapi.browse(c.query.get('path') ?? undefined));
-  r.post('/api/fs/mkdir', async (c) => ({ path: await fsapi.makeDir(String(c.body?.parent ?? ''), String(c.body?.name ?? '')) }));
+  r.get('/api/fs/browse', (c) => {
+    assertNotNetworkPath(c.query.get('path'));
+    return fsapi.browse(c.query.get('path') ?? undefined);
+  });
+  r.post('/api/fs/mkdir', async (c) => {
+    assertNotNetworkPath(String(c.body?.parent ?? ''));
+    return { path: await fsapi.makeDir(String(c.body?.parent ?? ''), String(c.body?.name ?? '')) };
+  });
 
   // ───────────── sessions ─────────────
 
@@ -253,7 +280,14 @@ export function buildApi(d: ApiDeps): Router {
 
   // ───────────── threads ─────────────
 
-  r.get('/api/threads/:id', async (c): Promise<ThreadSnapshot> => ({ thread: thread(c.params.id), items: await store.getItems(c.params.id) }));
+  r.get('/api/threads/:id', async (c): Promise<ThreadSnapshot> => {
+    thread(c.params.id);
+    const items = await store.getItems(c.params.id);
+    // Taken in one tick with the number of the last event they include: the items are live
+    // objects that streamed text keeps changing, so they are copied here, not when the answer
+    // is written out (later, and after compression).
+    return { thread: { ...thread(c.params.id) }, items: items.map((it) => ({ ...it })), seq: sse.seqOf(c.params.id), server: sse.serverId };
+  });
 
   r.patch('/api/threads/:id', (c) => runtime.updateThread(c.params.id, c.body ?? {}));
 
@@ -263,7 +297,13 @@ export function buildApi(d: ApiDeps): Router {
     return { ok: true };
   });
 
-  r.post('/api/threads/:id/messages', (c) => runtime.sendMessage(c.params.id, { text: String(c.body?.text ?? ''), attachments: Array.isArray(c.body?.attachments) ? c.body.attachments : [] }));
+  r.post('/api/threads/:id/messages', (c) => {
+    const attachments: Attachment[] = Array.isArray(c.body?.attachments) ? c.body.attachments : [];
+    // Engines read an attachment from its path.
+    for (const a of attachments) assertNotNetworkPath(typeof a?.path === 'string' ? a.path : undefined);
+    // `mode: 'queue'`: after the running turn rather than into it.
+    return runtime.sendMessage(c.params.id, { text: String(c.body?.text ?? ''), attachments, mode: c.body?.mode === 'queue' ? 'queue' : 'steer' });
+  });
 
   // Codex's `/goal edit`: a new objective for the standing goal.
   r.post('/api/threads/:id/goal', (c) => runtime.editGoal(c.params.id, String(c.body?.objective ?? '')));
@@ -303,6 +343,10 @@ export function buildApi(d: ApiDeps): Router {
     return { ok: true };
   });
 
+  // The stop button on one running tool call (the turn goes on).
+  r.post('/api/threads/:id/items/:itemId/stop', (c) => runtime.stopItem(c.params.id, c.params.itemId));
+  // A queued message sent now: into the running turn, or as the next one.
+  r.post('/api/threads/:id/queued/:queuedId/send', (c) => runtime.sendQueuedNow(c.params.id, c.params.queuedId));
   r.del('/api/threads/:id/queued/:queuedId', (c) => {
     runtime.removeQueued(c.params.id, c.params.queuedId);
     return { ok: true };
@@ -317,7 +361,14 @@ export function buildApi(d: ApiDeps): Router {
   r.post(
     '/api/upload',
     async (c) => {
-      const name = path.basename(String(c.query.get('name') ?? 'file')).replace(/[^\w.\- ()\[\]一-鿿À-ɏ]/g, '_').slice(0, 120) || 'file';
+      let name =
+        path
+          .basename(String(c.query.get('name') ?? 'file'))
+          .replace(/[^\w.\- ()\[\]一-鿿À-ɏ]/g, '_')
+          .slice(0, 120)
+          // Windows drops trailing dots and spaces, and gives device names to the device.
+          .replace(/[. ]+$/, '') || 'file';
+      if (RESERVED_NAME.test(name)) name = `_${name}`;
       const mediaType = String(c.req.headers['content-type'] ?? 'application/octet-stream').split(';')[0];
       const buf = await readBody(c.req, 40 * 1024 * 1024);
       if (!buf.length) throw new HttpError(400, 'Empty upload');
@@ -350,8 +401,8 @@ export function buildApi(d: ApiDeps): Router {
     const file = path.join(dataDir('attachments', c.params.id), path.basename(c.params.name));
     const st = await fsp.stat(file).catch(() => null);
     if (!st?.isFile()) throw new HttpError(404, 'Not found');
-    c.res.writeHead(200, { 'content-type': mimeFor(file), 'content-length': st.size, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
-    fs.createReadStream(file).pipe(c.res);
+    c.res.writeHead(200, { 'content-type': mimeFor(file), 'content-length': st.size, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': INERT });
+    sendFileStream(fs.createReadStream(file), c.res);
     return HANDLED;
   });
 
@@ -380,7 +431,7 @@ export function buildApi(d: ApiDeps): Router {
     const st = await fsp.stat(file).catch(() => null);
     if (!st?.isFile()) throw new HttpError(404, 'Not found');
     c.res.writeHead(200, { 'content-type': mimeFor(file), 'content-length': st.size, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:" });
-    fs.createReadStream(file).pipe(c.res);
+    sendFileStream(fs.createReadStream(file), c.res);
     return HANDLED;
   });
   r.get('/api/ws/:id/files', (c) => fsapi.searchFiles(workspace(c.params.id).path, c.query.get('q') ?? ''));
@@ -393,7 +444,10 @@ export function buildApi(d: ApiDeps): Router {
 
   r.get('/api/media', async (c) => {
     const root = store.workspaces.get(c.query.get('ws') ?? '')?.path;
+    assertNotNetworkPath(c.query.get('path'));
+    assertNotNetworkPath(root);
     const file = resolveMediaPath(c.query.get('path') ?? '', root, os.homedir());
+    assertNotNetworkPath(file);
     const type = mediaType(file);
     if (!type) throw new HttpError(415, 'Not a media file', 'NOT_MEDIA');
     const inside = [...store.workspaces.values()].some((w) => isInside(w.path, file));
@@ -405,7 +459,7 @@ export function buildApi(d: ApiDeps): Router {
   // ───────────── git ─────────────
 
   r.get('/api/ws/:id/git/status', (c) => git.status(workspace(c.params.id).path));
-  r.get('/api/ws/:id/git/diff', async (c) => ({ diff: await git.diffFile(workspace(c.params.id).path, c.query.get('path') ?? '', { staged: c.query.get('staged') === '1' }) }));
+  r.get('/api/ws/:id/git/diff', async (c) => ({ diff: await git.diffFile(workspace(c.params.id).path, c.query.get('path') ?? '', { staged: c.query.get('staged') === '1', from: c.query.get('from') || undefined }) }));
   r.post('/api/ws/:id/git/commit', async (c) => {
     const ws = workspace(c.params.id);
     const out = await git.commit(ws.path, String(c.body?.message ?? ''), { files: Array.isArray(c.body?.files) && c.body.files.length ? c.body.files : undefined, push: !!c.body?.push });
@@ -479,8 +533,11 @@ export function buildApi(d: ApiDeps): Router {
     try {
       return registry.view(await registry.refreshModels(c.params.id));
     } catch (e) {
-      if (e instanceof HttpError) throw e;
-      throw new HttpError(502, describeError(e));
+      // An endpoint may echo the key (or a secret header) back in its error.
+      const p = registry.get(c.params.id);
+      const clean = (s: string) => (p ? redactSecrets(s, p) : s);
+      if (e instanceof HttpError) throw new HttpError(e.status, clean(e.message), e.code);
+      throw new HttpError(502, clean(describeError(e)));
     }
   });
   r.get('/api/providers/import', () => previewImport(registry));
@@ -534,7 +591,7 @@ export function buildApi(d: ApiDeps): Router {
     const qrUrl = urls.length ? `${urls[0]}/#pair=${auth.newQrToken()}` : '';
     // The drawing code is loaded when the first code is asked for.
     const qrSvg = qrUrl ? await (await import('qrcode')).default.toString(qrUrl, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#000000', light: '#ffffff' } }) : '';
-    return { enabled, port, urls, pairingCode: code.code, pairingCodeExpiresAt: code.expiresAt, qrUrl, qrSvg, devices: auth.listDevices(c.device?.id), https: d.https };
+    return { enabled, port, urls, pairingCode: code.code, pairingCodeExpiresAt: code.expiresAt, qrUrl, qrSvg, devices: auth.listDevices(c.device?.id), https: d.https, ...(d.pinnedAddress ? { pinned: true } : {}) };
   });
 
   r.del('/api/remote/devices/:id', (c) => {

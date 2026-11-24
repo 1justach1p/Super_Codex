@@ -1,15 +1,17 @@
 import '../../i18n/mcp.ts';
 import '../../styles/mcp.css';
-import { ArrowLeft, ChevronRight, Download, Pencil, Plug, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, ChevronRight, Download, Pencil, Plug, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import type { McpCandidate, McpServerConfig, McpServerState } from '../../../../shared/mcp-types.ts';
+import type { McpCandidate, McpImportResult, McpServerConfig, McpServerState } from '../../../../shared/mcp-types.ts';
 import { ApiError, http } from '../../api.ts';
 import { t as tr, useT } from '../../i18n/index.ts';
-import { actions, toast, useStore } from '../../store.ts';
+import { toast, useStore } from '../../store.ts';
 import { Button, Collapse, EmptyState, Field, IconButton, Segmented, Spinner, Switch } from '../../ui.tsx';
+import { registerUnsaved } from '../../unsaved.ts';
 import { cx } from '../../util.ts';
-import { Checkbox, ChipsInput, KeyValueRows, Pane, Section, Stepper } from './shared.tsx';
+import { Checkbox, KeyValueRows, Pane, Section, Stepper } from './shared.tsx';
+import { confirmOnTop, holdEdits } from './stack.ts';
 
 // Settings → MCP servers: the servers whose tools the agent may use, their state, and bringing
 // over the ones already configured in other harnesses.
@@ -20,7 +22,8 @@ const mcpApi = {
   remove: (name: string) => http.del(`/api/mcp/${encodeURIComponent(name)}`),
   restart: (name: string) => http.post<McpServerState>(`/api/mcp/${encodeURIComponent(name)}/restart`),
   discover: () => http.get<McpCandidate[]>('/api/mcp/discover'),
-  importKeys: (keys: string[]) => http.post<McpServerState[]>('/api/mcp/import', { keys }),
+  // An older server answers with the list of added servers only.
+  importKeys: (keys: string[]) => http.post<McpImportResult | McpServerState[]>('/api/mcp/import', { keys }),
 };
 
 const NAME_RE = /^[A-Za-z0-9_-]{1,48}$/;
@@ -30,6 +33,12 @@ const pluralKey = (key: string, n: number) => tr(`${key}.${n === 1 ? 'one' : 'ot
 
 function errText(e: unknown): string {
   return e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
+}
+
+/** A save the server refused because a masked secret (in the URL or an argument) no longer matches: say which, and what to do. */
+function saveErrText(e: unknown): string {
+  if (e instanceof ApiError && e.status === 400 && /could not be restored/i.test(e.message)) return tr(/\burl\b/i.test(e.message) ? 'mcp.err.restoreUrl' : 'mcp.err.restoreArgs');
+  return errText(e);
 }
 
 function putLocal(s: McpServerState): void {
@@ -109,15 +118,26 @@ function ServerCard({ server: s, index, onEdit }: { server: McpServerState; inde
   const t = useT();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const off = new Set(s.disabledTools ?? []);
-  const enabledTools = s.tools.filter((x) => x.enabled).length;
+  // Tools switched off as the user wants them while saves are on their way (null: as the server says).
+  const [wantOff, setWantOff] = useState<string[] | null>(null);
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const pending = useRef(0);
+  const off = new Set(wantOff ?? s.disabledTools ?? []);
+  const enabledTools = s.tools.filter((x) => !off.has(x.name)).length;
 
-  const save = async (patch: Partial<McpServerConfig>) => {
-    try {
-      putLocal(await mcpApi.save(s.name, { ...s, ...patch }));
-    } catch (e) {
-      toast(errText(e), 'error');
-    }
+  // One save at a time, each on top of what the server returned last, so quick toggles do not undo each other.
+  const save = (patch: Partial<McpServerConfig>) => {
+    pending.current++;
+    queue.current = queue.current.then(async () => {
+      try {
+        const cur = useStore.getState().mcp?.find((x) => x.name === s.name) ?? s;
+        putLocal(await mcpApi.save(s.name, { ...cur, ...patch }));
+      } catch (e) {
+        toast(errText(e), 'error');
+      } finally {
+        if (--pending.current === 0) setWantOff(null);
+      }
+    });
   };
   const restart = async () => {
     setBusy(true);
@@ -130,14 +150,18 @@ function ServerCard({ server: s, index, onEdit }: { server: McpServerState; inde
     }
   };
   const remove = () =>
-    actions.confirm({
+    confirmOnTop({
       title: t('mcp.delete.title', { name: s.name }),
       message: t('mcp.delete.text'),
       confirmLabel: t('mcp.delete'),
       danger: true,
       onConfirm: async () => {
-        await mcpApi.remove(s.name);
-        useStore.setState((st) => ({ mcp: (st.mcp ?? []).filter((x) => x.name !== s.name) }));
+        try {
+          await mcpApi.remove(s.name);
+          useStore.setState((st) => ({ mcp: (st.mcp ?? []).filter((x) => x.name !== s.name) }));
+        } catch (e) {
+          toast(errText(e), 'error');
+        }
       },
     });
 
@@ -167,7 +191,7 @@ function ServerCard({ server: s, index, onEdit }: { server: McpServerState; inde
             </span>
           </span>
         </button>
-        <Switch checked={s.enabled} onChange={(enabled) => void save({ enabled })} label={t('mcp.enable')} />
+        <Switch checked={s.enabled} onChange={(enabled) => save({ enabled })} label={t('mcp.enable')} />
       </div>
       <Collapse open={open}>
         <div className="mcp-card-body">
@@ -186,15 +210,16 @@ function ServerCard({ server: s, index, onEdit }: { server: McpServerState; inde
               {s.tools.length ? (
                 <div className="mcp-tools">
                   {s.tools.map((tool) => (
-                    <label key={tool.name} className={cx('mcp-tool', !tool.enabled && 'off')}>
+                    <label key={tool.name} className={cx('mcp-tool', off.has(tool.name) && 'off')}>
                       <Checkbox
-                        checked={tool.enabled}
+                        checked={!off.has(tool.name)}
                         label={tool.name}
                         onChange={(on) => {
                           const next = new Set(off);
                           if (on) next.delete(tool.name);
                           else next.add(tool.name);
-                          void save({ disabledTools: [...next] });
+                          setWantOff([...next]);
+                          save({ disabledTools: [...next] });
                         }}
                       />
                       <span className="mcp-tool-text">
@@ -234,6 +259,58 @@ function Back({ onClick }: { onClick: () => void }) {
   return <IconButton icon={ArrowLeft} label={t('common.back')} onClick={onClick} />;
 }
 
+/**
+ * Command-line arguments, one entry each: Enter adds what was typed as one argument, spaces,
+ * commas and repeats included (a Windows path, `-e A -e B`).
+ */
+function ArgsInput({ value, onChange, placeholder, ariaLabel }: { value: string[]; onChange: (v: string[]) => void; placeholder?: string; ariaLabel?: string }) {
+  const t = useT();
+  const [text, setText] = useState('');
+  const ref = useRef<HTMLInputElement>(null);
+  const add = () => {
+    const v = text.trim();
+    if (!v) return;
+    onChange([...value, v]);
+    setText('');
+  };
+  return (
+    <div className="st-chips" onClick={() => ref.current?.focus()}>
+      {value.map((v, i) => (
+        <span key={i} className="st-chip">
+          {v}
+          <button
+            type="button"
+            aria-label={t('common.remove')}
+            onClick={(e) => {
+              e.stopPropagation();
+              onChange(value.filter((_, j) => j !== i));
+            }}
+          >
+            <X size={11} strokeWidth={2.2} />
+          </button>
+        </span>
+      ))}
+      <input
+        ref={ref}
+        value={text}
+        aria-label={ariaLabel}
+        placeholder={value.length ? '' : placeholder}
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            add();
+          } else if (e.key === 'Backspace' && !text && value.length) onChange(value.slice(0, -1));
+        }}
+        onBlur={add}
+      />
+    </div>
+  );
+}
+
 function Editor({ server, existing, onDone }: { server?: McpServerState; existing: McpServerState[]; onDone: () => void }) {
   const t = useT();
   const [name, setName] = useState(server?.name ?? '');
@@ -247,6 +324,34 @@ function Editor({ server, existing, onDone }: { server?: McpServerState; existin
   const [timeoutSecs, setTimeoutSecs] = useState(server?.timeoutSecs ?? 120);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const snapshot = () => JSON.stringify([name, type, command, args, env, cwd, url, headers, timeoutSecs]);
+  const [initial] = useState(snapshot);
+  const dirty = snapshot() !== initial;
+  // While there are unsaved changes, navigation elsewhere in the app (unsaved.ts) and Settings
+  // switching tab or closing (stack.ts, incl. Escape) ask first. `release` lets go of both.
+  const release = useRef<() => void>(() => {});
+  useEffect(() => {
+    if (!dirty) return;
+    const offApp = registerUnsaved(() => true);
+    const done = () => {
+      offApp();
+      offSettings();
+    };
+    const offSettings = holdEdits(done);
+    release.current = done;
+    return done;
+  }, [dirty]);
+  /** Leave the editor: let go of the unsaved-changes holds first, so nothing asks a second time. */
+  const leave = () => {
+    release.current();
+    onDone();
+  };
+
+  /** Back to the list, asking first when there are unsaved changes. */
+  const back = () => {
+    if (!dirty) return onDone();
+    confirmOnTop({ title: t('mcp.discard.title'), message: t('mcp.discard.text'), confirmLabel: t('mcp.discard.confirm'), danger: true, onConfirm: leave });
+  };
 
   const validate = (): string => {
     const n = name.trim();
@@ -267,9 +372,9 @@ function Editor({ server, existing, onDone }: { server?: McpServerState; existin
           ? { type, command: command.trim(), args, env, cwd: cwd.trim() || undefined, timeoutSecs, enabled: server?.enabled ?? true, disabledTools: server?.disabledTools }
           : { type, url: url.trim(), headers, timeoutSecs, enabled: server?.enabled ?? true, disabledTools: server?.disabledTools };
       putLocal(await mcpApi.save(name.trim(), cfg));
-      onDone();
+      leave();
     } catch (e) {
-      setError(errText(e));
+      setError(saveErrText(e));
     } finally {
       setBusy(false);
     }
@@ -278,7 +383,7 @@ function Editor({ server, existing, onDone }: { server?: McpServerState; existin
   return (
     <Pane
       title={server ? t('mcp.editor.edit', { name: server.name }) : t('mcp.editor.new')}
-      back={<Back onClick={onDone} />}
+      back={<Back onClick={back} />}
       actions={
         <Button size="sm" variant="primary" busy={busy} onClick={() => void submit()}>
           {busy ? t('mcp.saving') : t('mcp.save')}
@@ -312,7 +417,7 @@ function Editor({ server, existing, onDone }: { server?: McpServerState; existin
               <input className="input mono" value={command} spellCheck={false} autoCapitalize="off" placeholder={t('mcp.field.command.ph')} onChange={(e) => setCommand(e.target.value)} />
             </Field>
             <Field label={t('mcp.field.args')}>
-              <ChipsInput value={args} onChange={setArgs} placeholder={t('mcp.field.args.ph')} ariaLabel={t('mcp.field.args')} />
+              <ArgsInput value={args} onChange={setArgs} placeholder={t('mcp.field.args.ph')} ariaLabel={t('mcp.field.args')} />
             </Field>
             <Field label={t('mcp.field.env')} hint={t('mcp.secret.hint')}>
               <KeyValueRows value={env} onChange={setEnv} keyPlaceholder={t('mcp.key')} valuePlaceholder={t('mcp.value')} addLabel={t('mcp.addRow')} />
@@ -350,18 +455,23 @@ function ImportView({ onDone }: { onDone: () => void }) {
   const [found, setFound] = useState<McpCandidate[] | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<McpImportResult['failed']>([]);
 
-  useEffect(() => {
+  /** Look for servers again; `keep` ticks these keys instead of every new one. */
+  const discover = (keep?: string[]) =>
     mcpApi.discover().then(
       (list) => {
         setFound(list);
-        setPicked(new Set(list.filter((c) => !c.exists).map((c) => c.key)));
+        setPicked(new Set(keep ? list.filter((c) => keep.includes(c.key)).map((c) => c.key) : list.filter((c) => !c.exists).map((c) => c.key)));
       },
       (e) => {
         toast(errText(e), 'error');
-        setFound([]);
+        setFound((cur) => cur ?? []);
       },
     );
+
+  useEffect(() => {
+    void discover();
   }, []);
 
   const groups = useMemo(() => {
@@ -372,11 +482,17 @@ function ImportView({ onDone }: { onDone: () => void }) {
 
   const go = async () => {
     setBusy(true);
+    setFailed([]);
     try {
-      const out = await mcpApi.importKeys([...picked]);
+      const res = await mcpApi.importKeys([...picked]);
+      const out = Array.isArray(res) ? res : res.servers;
+      const bad = Array.isArray(res) ? [] : (res.failed ?? []);
       for (const s of out) putLocal(s);
-      toast(pluralKey('mcp.import.done', out.length), 'success');
-      onDone();
+      if (out.length) toast(pluralKey('mcp.import.done', out.length), 'success');
+      if (!bad.length) return onDone();
+      // Stay here: list what failed, with only those ticked (the others are added now).
+      setFailed(bad);
+      await discover(bad.map((f) => f.key));
     } catch (e) {
       toast(errText(e), 'error');
     } finally {
@@ -395,6 +511,18 @@ function ImportView({ onDone }: { onDone: () => void }) {
         </Button>
       }
     >
+      {failed.length ? (
+        <div className="mcp-error" role="alert">
+          <div>{t('mcp.import.failed')}</div>
+          <ul>
+            {failed.map((f) => (
+              <li key={f.key}>
+                <span className="mono">{f.name}</span> ({f.source}): {f.error}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {found === null ? (
         <div className="mcp-list">
           {[0, 1, 2].map((i) => (

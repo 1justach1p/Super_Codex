@@ -22,16 +22,24 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
   const [sel, setSel] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
   const seq = useRef(0);
+  // Which workspace and query the hits on screen answer; Enter never acts on older ones.
+  const want = `${workspaceId}\u0000${q.trim()}`;
+  const [hitsFor, setHitsFor] = useState('');
+  const enterOnArrival = useRef(false);
 
   useEffect(() => {
+    enterOnArrival.current = false;
     if (!open) return;
     setQ('');
     setSel(0);
-  }, [open]);
+    setHits(null);
+    setHitsFor('');
+  }, [open, workspaceId]);
 
   useEffect(() => {
     if (!open) return;
     const my = ++seq.current;
+    const key = `${workspaceId}\u0000${q.trim()}`;
     setBusy(true);
     const id = window.setTimeout(
       async () => {
@@ -39,10 +47,19 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
           const r = await api.findFiles(workspaceId, q.trim());
           if (my === seq.current) {
             setHits(r);
+            setHitsFor(key);
             setSel(0);
+            if (enterOnArrival.current) {
+              enterOnArrival.current = false;
+              if (r[0]) choose(r[0]);
+            }
           }
         } catch {
-          if (my === seq.current) setHits([]);
+          if (my === seq.current) {
+            enterOnArrival.current = false;
+            setHits([]);
+            setHitsFor(key);
+          }
         } finally {
           if (my === seq.current) setBusy(false);
         }
@@ -83,8 +100,11 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
             if (e.key === 'ArrowDown') setSel((s) => (n ? (s + 1) % n : 0));
             else if (e.key === 'ArrowUp') setSel((s) => (n ? (s - 1 + n) % n : 0));
             else if (e.key === 'Enter') {
-              const h = hits?.[sel];
-              if (h) choose(h);
+              if (hitsFor !== want) enterOnArrival.current = true;
+              else {
+                const h = hits?.[sel];
+                if (h) choose(h);
+              }
             } else return;
             e.preventDefault();
           }}

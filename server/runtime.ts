@@ -46,10 +46,27 @@ interface ActiveTurn {
   turnId: ID;
   abort: AbortController;
   steer: TurnInput[];
+  /** The entries of `steer` the user typed (as opposed to the app's own nudges about the goal). */
+  userSteer: Set<TurnInput>;
   approvals: Map<ID, PendingApproval>;
   usage: UsageInfo;
   engine: Engine;
   flush(): void;
+  /** The engine is done with the turn; what is left is putting it on record. */
+  settled: boolean;
+  /** Resolves once the turn has unwound completely. */
+  done: Promise<void>;
+  finished(): void;
+}
+
+/** What is on record about the files of one turn: its snapshots, the folder they belong to, or why there are none. */
+type TurnRecord = Partial<TurnSnapshot> & { workspaceId?: ID; unavailable?: string };
+
+/** The engine state without what outside clients keep there (the built-in engine's `marks` stay). */
+function withoutOutsideState(st: Thread['engineState']): Thread['engineState'] {
+  if (!st) return undefined;
+  const out = Object.fromEntries(Object.entries(st).filter(([k]) => !/^(codex|claude|acp)/.test(k)));
+  return Object.keys(out).length ? out : undefined;
 }
 
 const DELTA_FLUSH_MS = 33;
@@ -73,6 +90,12 @@ export class Runtime {
   private engines = new Map<Engine['id'], Engine>();
   private active = new Map<ID, ActiveTurn>();
   private gitTimers = new Map<ID, NodeJS.Timeout>();
+  /** Wakes that came while a turn was already wrapping up (its engine will not hear them): sent once it is over. */
+  private missedWakes = new Map<ID, string>();
+  /** Threads being deleted: no new turn starts in them. */
+  private deleting = new Set<ID>();
+  /** Sessions being handed off between folders. */
+  private handingOff = new Set<ID>();
 
   constructor(store: Store, registry: ProviderRegistry, usage: UsageLog) {
     this.store = store;
@@ -104,8 +127,22 @@ export class Runtime {
   /** Start a turn nobody typed (see `EngineHost.wake`). */
   wake(threadId: ID, notice: string): void {
     const th = this.store.threads.get(threadId);
-    if (!th || this.closing || this.active.has(threadId)) return;
+    if (!th || this.closing || this.deleting.has(threadId) || this.handingOff.has(th.sessionId)) return;
+    const act = this.active.get(threadId);
+    if (act) {
+      // A running engine picks the news up itself; one that is already done would never hear it.
+      if (act.settled) this.missedWakes.set(threadId, notice);
+      return;
+    }
     void this.runTurn(th, { text: '', attachments: [] }, 'wake', { text: notice, code: 'WAKE' });
+  }
+
+  /** A wake that arrived while the turn that just ended was wrapping up. */
+  private wakeIfMissed(threadId: ID): void {
+    const notice = this.missedWakes.get(threadId);
+    if (notice === undefined) return;
+    this.missedWakes.delete(threadId);
+    this.wake(threadId, notice);
   }
 
   // ───────────── references to other conversations (`@` a chat) ─────────────
@@ -237,7 +274,7 @@ export class Runtime {
       await this.goalNotice(threadId, 'Goal updated.', 'GOAL_UPDATED', this.goalData(g), 'info', act.turnId);
       if (g.status !== 'active') return;
       const steer: TurnInput = { text: goalUpdatedPrompt(g, this.reportingOf(act.engine.id)), attachments: [] };
-      const delivered = act.engine.steer ? await act.engine.steer(thread, steer).catch(() => false) : false;
+      const delivered = !act.settled && act.engine.steer ? await act.engine.steer(thread, steer).catch(() => false) : false;
       // Otherwise the next continuation carries the new objective.
       if (!delivered && act.engine.id === 'native') act.steer.push(steer);
       return;
@@ -379,7 +416,8 @@ export class Runtime {
       const prevEngine = th.model ? this.engineIdFor(th.model) : undefined;
       th.model = patch.model;
       const nextEngine = th.model ? this.engineIdFor(th.model) : undefined;
-      if (prevEngine && nextEngine && prevEngine !== nextEngine && prevEngine !== 'native') th.engineState = undefined;
+      // The built-in engine's own marks stay: they tell it which turns it has to catch up on.
+      if (prevEngine && nextEngine && prevEngine !== nextEngine && prevEngine !== 'native') th.engineState = withoutOutsideState(th.engineState);
       this.store.updateSettings({ defaultModel: patch.model });
     }
     if (patch.effort !== undefined) {
@@ -424,29 +462,50 @@ export class Runtime {
     return r ? this.registry.engineOf(r.provider) : undefined;
   }
 
-  async deleteThread(threadId: ID): Promise<void> {
+  /** Stop the thread's turn and give it a moment to unwind, so nothing it still writes outlives the thread. */
+  private async stopAndSettle(threadId: ID): Promise<void> {
+    const act = this.active.get(threadId);
     await this.interrupt(threadId);
-    for (const e of this.engines.values()) await e.dispose?.(threadId).catch(() => {});
-    const th = this.store.threads.get(threadId);
-    await this.store.deleteThread(threadId);
-    // A session without tabs has nothing left to show.
-    const se = th ? this.store.sessions.get(th.sessionId) : undefined;
-    if (se && !se.threadIds.length) await this.store.deleteSession(se.id);
+    if (!act) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([act.done, new Promise<void>((r) => (timer = setTimeout(r, 5000)))]);
+    clearTimeout(timer);
+  }
+
+  async deleteThread(threadId: ID): Promise<void> {
+    this.deleting.add(threadId);
+    try {
+      await this.stopAndSettle(threadId);
+      for (const e of this.engines.values()) await e.dispose?.(threadId).catch(() => {});
+      const th = this.store.threads.get(threadId);
+      await this.store.deleteThread(threadId);
+      // A session without tabs has nothing left to show (and its worktree goes with it).
+      const se = th ? this.store.sessions.get(th.sessionId) : undefined;
+      if (se && !se.threadIds.length) await this.deleteSession(se.id);
+    } finally {
+      this.deleting.delete(threadId);
+    }
   }
 
   async deleteSession(sessionId: ID): Promise<void> {
     const se = this.store.sessions.get(sessionId);
     if (!se) return;
-    for (const tid of [...se.threadIds]) {
-      await this.interrupt(tid);
-      for (const e of this.engines.values()) await e.dispose?.(tid).catch(() => {});
-    }
-    // Its worktree goes with it (a branch made there stays in the repository).
-    const wt = se.worktreeId ? this.store.workspaces.get(se.worktreeId) : undefined;
-    await this.store.deleteSession(sessionId);
-    if (wt?.worktree) {
-      void this.snapshots.drop(wt.id);
-      await this.worktrees.discard(wt).catch((e) => console.error('[worktree]', errMessage(e)));
+    const ids = [...se.threadIds];
+    for (const tid of ids) this.deleting.add(tid);
+    try {
+      for (const tid of ids) {
+        await this.stopAndSettle(tid);
+        for (const e of this.engines.values()) await e.dispose?.(tid).catch(() => {});
+      }
+      // Its worktree goes with it (a branch made there stays in the repository).
+      const wt = se.worktreeId ? this.store.workspaces.get(se.worktreeId) : undefined;
+      await this.store.deleteSession(sessionId);
+      if (wt?.worktree) {
+        void this.snapshots.drop(wt.id);
+        await this.worktrees.discard(wt).catch((e) => console.error('[worktree]', errMessage(e)));
+      }
+    } finally {
+      for (const tid of ids) this.deleting.delete(tid);
     }
   }
 
@@ -519,6 +578,17 @@ export class Runtime {
   async handOff(sessionId: ID, to: 'worktree' | 'local', opts: { carry?: 'move' | 'copy'; discard?: boolean } = {}): Promise<Session> {
     const se = this.sessionOf(sessionId);
     this.assertIdle(se);
+    // The move takes a while (Git, copying files): no second one, and no turn, may start meanwhile.
+    if (this.handingOff.has(sessionId)) throw new HttpError(409, 'This conversation is already being handed off.', 'HANDOFF_BUSY');
+    this.handingOff.add(sessionId);
+    try {
+      return await this.handOffNow(se, to, opts);
+    } finally {
+      this.handingOff.delete(sessionId);
+    }
+  }
+
+  private async handOffNow(se: Session, to: 'worktree' | 'local', opts: { carry?: 'move' | 'copy'; discard?: boolean }): Promise<Session> {
     const here = this.store.workspaces.get(se.workspaceId);
     if (!here) throw new HttpError(404, 'Workspace not found');
     if (to === 'worktree') {
@@ -534,8 +604,8 @@ export class Runtime {
       const project = this.store.workspaces.get(here.worktree.parentId);
       if (!project) throw new HttpError(409, 'The project this worktree was made from is gone.', 'WORKTREE_PARENT_GONE');
       await this.releaseEngines(se);
-      const { applied } = await this.worktrees.bringBack(here, { discard: opts.discard });
-      await this.moveSession(se, project, 'local', [], applied);
+      const { applied, warnings } = await this.worktrees.bringBack(here, { discard: opts.discard });
+      await this.moveSession(se, project, 'local', warnings ?? [], applied);
     }
     return se;
   }
@@ -630,35 +700,54 @@ export class Runtime {
 
   // ───────────── putting files back ─────────────
 
-  /** The snapshot to return to, and the files changed since, when rewinding to just before `itemId`. */
-  private async rewindTarget(threadId: ID, itemId: ID): Promise<{ workspace: Workspace; tree?: string; files: string[] }> {
+  /**
+   * The snapshot to return to, and the files changed since, when rewinding to just before
+   * `itemId`; or why the files cannot be put back (a turn since then was not recorded, or the
+   * conversation has worked in another folder since).
+   */
+  private async rewindTarget(threadId: ID, itemId: ID): Promise<{ workspace?: Workspace; tree?: string; files: string[]; reason?: string }> {
     const th = this.store.threads.get(threadId);
-    const workspace = th ? this.store.workspaces.get(th.workspaceId) : undefined;
-    if (!th || !workspace) throw new HttpError(404, 'Thread not found');
+    const current = th ? this.store.workspaces.get(th.workspaceId) : undefined;
+    if (!th || !current) throw new HttpError(404, 'Thread not found');
     const items = await this.store.getItems(threadId);
     const idx = items.findIndex((i) => i.id === itemId);
     if (idx < 0) throw new HttpError(404, 'Message not found');
+    const later = items.slice(idx);
     const turns: ID[] = [];
-    for (const it of items.slice(idx)) if (!turns.includes(it.turnId)) turns.push(it.turnId);
-    const all = await this.store.readThreadFile<Record<string, TurnSnapshot>>(threadId, 'snapshots.json', {});
-    const first = turns.find((t) => all[t]?.before);
+    for (const it of later) if (!turns.includes(it.turnId)) turns.push(it.turnId);
+    const all = await this.store.readThreadFile<Record<string, TurnRecord>>(threadId, 'snapshots.json', {});
+    const records = turns.map((t) => all[t]).filter((r): r is TurnRecord => !!r);
+    if (!records.length) return { files: [], reason: this.snapshots.reason(current) ?? 'No snapshot was taken for this point of the conversation.' };
+    // A turn whose changes are unknown would be left out of the rewind without a word.
+    const gap = records.find((r) => r.unavailable || !r.before || !r.files);
+    if (gap) return { files: [], reason: gap.unavailable ?? 'The files a turn since then changed were not recorded, so they cannot be put back.' };
+    // Each snapshot belongs to the folder (and snapshot repository) it was taken in.
+    const handedOff = later.some((i) => i.type === 'notice' && i.code === 'WORKTREE_HANDOFF');
+    const folders = new Set(records.map((r) => r.workspaceId ?? (handedOff ? '' : current.id)));
+    if (folders.has('') || folders.size > 1) return { files: [], reason: 'The conversation was handed off to another folder since then; files can only be put back within one folder.' };
+    const workspace = this.store.workspaces.get([...folders][0]);
+    if (!workspace || !fs.existsSync(workspace.path)) return { files: [], reason: 'The folder these snapshots were taken in no longer exists.' };
     const files = new Set<string>();
-    for (const t of turns) for (const f of all[t]?.files ?? []) files.add(f);
-    return { workspace, tree: first ? all[first].before : undefined, files: [...files] };
+    for (const r of records) for (const f of r.files ?? []) files.add(f);
+    return { workspace, tree: records[0].before, files: [...files] };
   }
 
   /** What `restoreCode` would do for this message, without doing it. */
   async checkpoint(threadId: ID, itemId: ID): Promise<{ available: boolean; reason?: string; files: RestorePlan[] }> {
-    const { workspace, tree, files } = await this.rewindTarget(threadId, itemId);
-    if (!tree) return { available: false, reason: this.snapshots.reason(workspace), files: [] };
-    return { available: true, files: await this.snapshots.plan(workspace, tree, files) };
+    const { workspace, tree, files, reason } = await this.rewindTarget(threadId, itemId);
+    if (!tree || !workspace) return { available: false, reason, files: [] };
+    try {
+      return { available: true, files: await this.snapshots.plan(workspace, tree, files) };
+    } catch (e) {
+      return { available: false, reason: errMessage(e), files: [] };
+    }
   }
 
   /** Put the files changed since just before `itemId` back to how they were then. */
   async restoreCode(threadId: ID, itemId: ID): Promise<{ restored: string[]; removed: string[]; failed: string[] }> {
     if (this.active.has(threadId)) throw new HttpError(409, 'Stop the running turn before restoring files.');
-    const { workspace, tree, files } = await this.rewindTarget(threadId, itemId);
-    if (!tree) throw new HttpError(409, 'There is no snapshot for this point of the conversation.');
+    const { workspace, tree, files, reason } = await this.rewindTarget(threadId, itemId);
+    if (!tree || !workspace) throw new HttpError(409, reason ?? 'There is no snapshot for this point of the conversation.', 'NO_SNAPSHOT');
     const out = await this.snapshots.restore(workspace, tree, files);
     this.store.bus.emit({ t: 'fs', workspaceId: workspace.id });
     this.scheduleGitRefresh(workspace, 100);
@@ -667,12 +756,18 @@ export class Runtime {
 
   // ───────────── messaging ─────────────
 
-  async sendMessage(threadId: ID, input: { text: string; attachments?: Attachment[] }): Promise<{ queued: boolean }> {
+  /**
+   * `mode` matters while a turn runs: `steer` (the default) puts the message into that turn, where
+   * the engine can take it (otherwise it waits like a queued one); `queue` keeps it until the turn
+   * is over and then sends it as the next one (Codex: Enter / Tab).
+   */
+  async sendMessage(threadId: ID, input: { text: string; attachments?: Attachment[]; mode?: 'steer' | 'queue' }): Promise<{ queued: boolean }> {
     const thread = this.store.threads.get(threadId);
     if (!thread) throw new HttpError(404, 'Thread not found');
     const text = (input.text ?? '').trim();
     const attachments = input.attachments ?? [];
     if (!text && !attachments.length) throw new HttpError(400, 'Message is empty');
+    if (this.handingOff.has(thread.sessionId)) throw new HttpError(409, 'The conversation is being moved to another folder. Send the message again in a moment.', 'HANDOFF_BUSY');
     // A message for a closed tab (a scheduled run, another device) brings the tab back.
     if (thread.closed) {
       this.setClosed(thread, false);
@@ -680,6 +775,12 @@ export class Runtime {
     }
 
     const act = this.active.get(threadId);
+    if (act && input.mode === 'queue') {
+      // Read when it goes out (`sendQueued`), as if typed then: `/goal …` and `/compact` included.
+      thread.queued.push({ id: newId('q'), text, attachments: attachments.length ? attachments : undefined, ts: now() });
+      this.store.putThread(thread);
+      return { queued: true };
+    }
     if (act) {
       const goal = parseGoalCommand(text);
       if (goal && goal.kind !== 'set') {
@@ -699,9 +800,13 @@ export class Runtime {
       }
       const steer: TurnInput = { text: goal?.kind === 'set' ? goalStartPrompt(thread.goal!, this.reportingOf(act.engine.id)) : text, attachments };
       // Engines that can take input mid-turn get it now; otherwise it waits for the turn to end.
-      const delivered = act.engine.steer ? await act.engine.steer(thread, steer).catch(() => false) : false;
+      // (One that is done with its turn already would take it and never act on it.)
+      const delivered = !act.settled && act.engine.steer ? await act.engine.steer(thread, steer).catch(() => false) : false;
       if (delivered || act.engine.id === 'native') {
-        if (!delivered) act.steer.push(steer);
+        if (!delivered) {
+          act.steer.push(steer);
+          act.userSteer.add(steer);
+        }
         await this.store.putItem({ id: newId('it'), threadId, turnId: act.turnId, ts: now(), type: 'user', text, attachments: attachments.length ? attachments : undefined, steered: true });
         return { queued: false };
       }
@@ -712,7 +817,7 @@ export class Runtime {
     }
 
     if (text === '/compact') {
-      void this.compact(threadId);
+      void this.compact(threadId).catch(() => {});
       return { queued: false };
     }
     const goal = parseGoalCommand(text);
@@ -722,6 +827,64 @@ export class Runtime {
     }
     void this.runTurn(thread, { text, attachments });
     return { queued: false };
+  }
+
+  /** Send a message that waited in the queue, read the way `sendMessage` reads one typed while the thread is idle. */
+  private sendQueued(thread: Thread, q: QueuedMessage): void {
+    const input: TurnInput = { text: q.text, attachments: q.attachments ?? [] };
+    // Typed in during a turn that never got to it: already in the transcript.
+    if (q.recorded) return void this.runTurn(thread, input, 'turn', undefined, { recorded: true });
+    if (q.text === '/compact') return void this.compact(thread.id).catch(() => {});
+    const goal = parseGoalCommand(q.text);
+    // `/goal …` typed while the turn ran set the goal then; this turn starts on it.
+    const g = thread.goal;
+    if (goal?.kind === 'set' && g?.status === 'active' && g.objective === goal.objective.trim()) {
+      return void this.runTurn(thread, input, 'turn', undefined, { goalPrompt: (r) => goalStartPrompt(g, r) });
+    }
+    if (goal) return void this.goalCommand(thread, goal, q.text, input.attachments).catch((e) => console.error('[runtime] queued goal command failed', errMessage(e)));
+    void this.runTurn(thread, input);
+  }
+
+  /**
+   * Send a queued message now instead of after the turn: into the running turn (as `steer` would),
+   * or as the next turn when none runs. It stays queued, where it was, when the running turn
+   * cannot take messages (an engine without mid-turn input).
+   */
+  async sendQueuedNow(threadId: ID, queuedId: ID): Promise<{ queued: boolean }> {
+    const thread = this.store.threads.get(threadId);
+    if (!thread) throw new HttpError(404, 'Thread not found');
+    const q = thread.queued.find((x) => x.id === queuedId);
+    if (!q) throw new HttpError(404, 'This message is no longer queued', 'NOT_QUEUED');
+    if (this.handingOff.has(thread.sessionId)) throw new HttpError(409, 'The conversation is being moved to another folder. Send the message again in a moment.', 'HANDOFF_BUSY');
+    const act = this.active.get(threadId);
+    // (One already shown in the transcript as a steered message waits for the next turn: sent
+    // into this one, it would be shown twice.)
+    if (act && (q.recorded || act.settled || (act.engine.id !== 'native' && !act.engine.steer))) return { queued: true };
+    thread.queued = thread.queued.filter((x) => x !== q);
+    this.store.putThread(thread);
+    if (!act) {
+      this.sendQueued(thread, q);
+      return { queued: false };
+    }
+    return this.sendMessage(threadId, { text: q.text, attachments: q.attachments, mode: 'steer' });
+  }
+
+  /**
+   * The user's stop button on one running tool call: the engine stops that call alone (a command,
+   * a sub-agent, a background command) and the turn goes on. A row nothing runs any more (its turn
+   * is over, or the app restarted under it) only looked running: it is marked stopped.
+   */
+  async stopItem(threadId: ID, itemId: ID): Promise<{ stopped: boolean }> {
+    if (!this.store.threads.has(threadId)) throw new HttpError(404, 'Thread not found');
+    const item = await this.store.getItem(threadId, itemId);
+    if (!item || item.type !== 'tool') throw new HttpError(404, 'Tool call not found');
+    // Over already (what the page shows is out of date).
+    if (item.status !== 'running') return { stopped: false };
+    for (const engine of this.engines.values()) if (engine.stopTool?.(threadId, itemId)) return { stopped: true };
+    const act = this.active.get(threadId);
+    if (act && act.turnId === item.turnId && act.engine.id !== 'native') throw new HttpError(409, 'This agent cannot stop one tool call on its own: stop the turn instead.', 'STOP_UNSUPPORTED');
+    await this.store.putItem({ ...item, status: 'cancelled' });
+    return { stopped: true };
   }
 
   removeQueued(threadId: ID, queuedId: ID): void {
@@ -762,15 +925,46 @@ export class Runtime {
 
   // ───────────── running a turn ─────────────
 
-  private async runTurn(thread: Thread, input: TurnInput, mode: 'turn' | 'compact' | 'wake' = 'turn', wakeNotice?: { text: string; code: string; data?: NoticeItem['data'] }, opts: { goalPrompt?: (r: GoalReporting) => string } = {}): Promise<void> {
+  /**
+   * `recorded`: the message is in the transcript already (typed in during a turn that never got
+   * to it), so no user row is written for it.
+   */
+  private async runTurn(thread: Thread, input: TurnInput, mode: 'turn' | 'compact' | 'wake' = 'turn', wakeNotice?: { text: string; code: string; data?: NoticeItem['data'] }, opts: { goalPrompt?: (r: GoalReporting) => string; recorded?: boolean } = {}): Promise<void> {
+    const slot: { act?: ActiveTurn } = {};
+    try {
+      await this.turn(thread, input, mode, wakeNotice, opts, slot);
+    } catch (e) {
+      // Whatever broke on the way, the thread must not be left busy for good.
+      console.error('[runtime] turn broke', errMessage(e));
+      const act = slot.act;
+      if (act && this.active.get(thread.id) === act) {
+        this.active.delete(thread.id);
+        this.store.updateThread(thread.id, { status: 'error', lastError: describeError(e), runStartedAt: undefined }, { touch: true });
+      }
+    } finally {
+      slot.act?.finished();
+    }
+  }
+
+  private async turn(thread: Thread, input: TurnInput, mode: 'turn' | 'compact' | 'wake', wakeNotice: { text: string; code: string; data?: NoticeItem['data'] } | undefined, opts: { goalPrompt?: (r: GoalReporting) => string; recorded?: boolean }, slot: { act?: ActiveTurn }): Promise<void> {
     const threadId = thread.id;
+    // Deleted, or being deleted, or the server is stopping: nothing starts here any more.
+    if (this.closing || this.deleting.has(threadId) || this.store.isDeleted(threadId)) return;
+    if (this.active.has(threadId)) {
+      // Never two turns at once in one thread: a message waits for the running one.
+      if (mode === 'turn') {
+        thread.queued.push({ id: newId('q'), text: input.text, attachments: input.attachments.length ? input.attachments : undefined, ts: now(), ...(opts.recorded ? { recorded: true } : {}) });
+        this.store.putThread(thread);
+      }
+      return;
+    }
     const turnId = newId('tu');
     const t0 = now();
     const session = this.store.sessions.get(thread.sessionId);
     const workspace = this.store.workspaces.get(thread.workspaceId);
 
     const failEarly = async (message: string) => {
-      if (mode === 'turn') await this.store.putItem({ id: newId('it'), threadId, turnId, ts: now(), type: 'user', text: input.text, attachments: input.attachments.length ? input.attachments : undefined });
+      if (mode === 'turn' && !opts.recorded) await this.store.putItem({ id: newId('it'), threadId, turnId, ts: now(), type: 'user', text: input.text, attachments: input.attachments.length ? input.attachments : undefined });
       await this.store.putItem({ id: newId('it'), threadId, turnId, ts: now(), type: 'turn_end', status: 'failed', durationMs: 0, error: message });
       this.store.updateThread(threadId, { status: 'error', lastError: message }, { touch: true });
     };
@@ -789,8 +983,9 @@ export class Runtime {
       this.normalizeEffort(thread);
       if (was && this.registry.dormant(was)) {
         // The conversation ran through an outside client that is switched off now: it goes on in
-        // the built-in engine, which starts from the transcript. Not done silently.
-        thread.engineState = undefined;
+        // the built-in engine, which starts from the transcript (from where its own marks say it
+        // left off). Not done silently.
+        thread.engineState = withoutOutsideState(thread.engineState);
         const next = this.registry.resolve(def);
         movedNotice = `This conversation ran through ${was.name}, an outside client that is switched off. It continues with ${next?.model.name ?? def.modelId} in the built-in engine.`;
       }
@@ -804,6 +999,24 @@ export class Runtime {
       return failEarly('WORKTREE_REMOVED');
     }
     if (!fs.existsSync(workspace.path)) return failEarly(`The workspace folder does not exist: ${workspace.path}`);
+
+    // The thread is busy from here on, before anything is awaited: a message sent meanwhile is
+    // steered or queued, never the start of a second turn.
+    const abort = new AbortController();
+    const pending = new Map<string, { itemId: ID; field: 'text' | 'output'; buf: string }>();
+    let flushTimer: NodeJS.Timeout | undefined;
+    const flush = () => {
+      flushTimer = undefined;
+      for (const p of pending.values()) void this.store.appendDelta(threadId, p.itemId, p.field, p.buf);
+      pending.clear();
+    };
+    let finished = () => {};
+    const done = new Promise<void>((r) => (finished = r));
+    const act: ActiveTurn = { turnId, abort, steer: [], userSteer: new Set(), approvals: new Map(), usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, costUsd: 0 }, engine, flush, settled: false, done, finished: () => finished() };
+    this.active.set(threadId, act);
+    slot.act = act;
+    // The news of a wake that came too late for the last turn reaches the engine in this one.
+    this.missedWakes.delete(threadId);
 
     // A leading slash command may stand for a longer prompt; the transcript keeps what the user typed.
     let modelText = input.text;
@@ -825,19 +1038,8 @@ export class Runtime {
     // Only the built-in engine reads them with a tool; outside clients got them inline above.
     const referencing = this.reportingOf(engine.id) === 'tools' && (refs.length > 0 || (await this.store.getItems(threadId)).some((i) => i.type === 'user' && threadRefs(i.text).length > 0));
 
-    const abort = new AbortController();
-    const pending = new Map<string, { itemId: ID; field: 'text' | 'output'; buf: string }>();
-    let flushTimer: NodeJS.Timeout | undefined;
-    const flush = () => {
-      flushTimer = undefined;
-      for (const p of pending.values()) void this.store.appendDelta(threadId, p.itemId, p.field, p.buf);
-      pending.clear();
-    };
-    const act: ActiveTurn = { turnId, abort, steer: [], approvals: new Map(), usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, costUsd: 0 }, engine, flush };
-    this.active.set(threadId, act);
-
     const firstMessage = thread.stats.turns === 0 && mode === 'turn';
-    if (mode === 'turn') {
+    if (mode === 'turn' && !opts.recorded) {
       await this.store.putItem({ id: newId('it'), threadId, turnId, ts: t0, type: 'user', text: input.text, attachments: input.attachments.length ? input.attachments : undefined });
       if (!thread.titleLocked && !thread.title) thread.title = firstLine(input.text, 80) || input.attachments[0]?.name || '';
     } else if (mode === 'wake' && wakeNotice) {
@@ -990,33 +1192,46 @@ export class Runtime {
     };
 
     // The state of the workspace before the agent touches it (see `restoreCode`).
-    const snapBefore = mode !== 'compact' && this.store.settings.checkpoints !== false ? await this.snapshots.take(workspace).catch(() => undefined) : undefined;
+    const checkpoints = mode !== 'compact' && this.store.settings.checkpoints !== false;
+    const snapBefore = checkpoints ? await this.snapshots.take(workspace).catch(() => undefined) : undefined;
 
     let outcome: TurnOutcome;
     try {
       await this.beforeTurn?.().catch(() => {});
-      outcome = mode === 'compact' ? engine.compact ? await engine.compact(ctx) : { status: 'failed', error: 'This runtime cannot compact conversations.' } : await engine.runTurn(ctx);
+      // Stopped before it got going.
+      if (abort.signal.aborted) outcome = { status: 'interrupted' };
+      else outcome = mode === 'compact' ? engine.compact ? await engine.compact(ctx) : { status: 'failed', error: 'This runtime cannot compact conversations.' } : await engine.runTurn(ctx);
     } catch (e) {
       outcome = abort.signal.aborted ? { status: 'interrupted' } : { status: 'failed', error: describeError(e) };
       if (outcome.status === 'failed') console.error('[runtime] turn failed', errMessage(e));
     }
+    act.settled = true;
     if (outcome.status === 'failed' && resolved.provider.officialAccount && this.registry.dormant(resolved.provider)) this.registry.announce();
     if (flushTimer) clearTimeout(flushTimer);
     flush();
     for (const p of act.approvals.values()) p.reject(abortError());
-    // The turn is not over until what it changed on disk is on record.
-    if (snapBefore && this.store.threads.has(threadId)) {
+    // The turn is not over until what it changed on disk is on record, or that it could not be:
+    // a turn left out silently would make a later rewind put back only part of the files.
+    if (mode !== 'compact' && this.store.threads.has(threadId)) {
       try {
-        const after = await this.snapshots.take(workspace);
-        const files = after ? await this.snapshots.changed(workspace, snapBefore, after) : undefined;
-        const all = await this.store.readThreadFile<Record<string, TurnSnapshot>>(threadId, 'snapshots.json', {});
-        all[turnId] = { before: snapBefore, after, files };
+        let record: TurnRecord;
+        if (!snapBefore) {
+          record = { workspaceId: workspace.id, unavailable: checkpoints ? (this.snapshots.reason(workspace) ?? 'No snapshot could be taken before this turn.') : 'Checkpoints were turned off for this turn.' };
+        } else {
+          // Taken even when the opening snapshot proved too slow, which turns them off from the next turn on.
+          const after = await this.snapshots.take(workspace, { after: true }).catch(() => undefined);
+          const files = after ? await this.snapshots.changed(workspace, snapBefore, after).catch(() => undefined) : undefined;
+          record = { before: snapBefore, after, files, workspaceId: workspace.id };
+          if (!files) record.unavailable = this.snapshots.reason(workspace) ?? 'No snapshot could be taken after this turn.';
+        }
+        const all = await this.store.readThreadFile<Record<string, TurnRecord>>(threadId, 'snapshots.json', {});
+        all[turnId] = record;
         await this.store.writeThreadFile(threadId, 'snapshots.json', all);
       } catch (e) {
         console.error('[runtime] snapshot failed', errMessage(e));
       }
     }
-    this.active.delete(threadId);
+    if (this.active.get(threadId) === act) this.active.delete(threadId);
 
     // Whatever the engine left "live" is settled now.
     const items = await this.store.getItems(threadId);
@@ -1029,24 +1244,41 @@ export class Runtime {
     }
 
     const live = this.store.threads.get(threadId);
-    if (!live) return; // deleted while running
+    if (!live) {
+      this.missedWakes.delete(threadId);
+      return; // deleted while running
+    }
     await this.store.putItem({ id: newId('it'), threadId, turnId, ts: now(), type: 'turn_end', status: outcome.status, durationMs: now() - t0, usage: act.usage, error: outcome.error, model: outcome.model ?? resolved.model.name ?? resolved.model.id, providerName: resolved.provider.name });
-    live.status = outcome.status === 'failed' ? 'error' : 'idle';
-    live.lastError = outcome.error;
-    live.runStartedAt = undefined;
+    // (A turn started in the meantime has the thread's status now.)
+    if (!this.active.has(threadId)) {
+      live.status = outcome.status === 'failed' ? 'error' : 'idle';
+      live.lastError = outcome.error;
+      live.runStartedAt = undefined;
+    }
     if (mode !== 'compact') live.stats.turns++;
+    // Messages typed in for this turn that it never got to (it was wrapping up, or ended early)
+    // are shown in the transcript already; they go out first, as the next turn.
+    const unheard = act.steer.filter((s) => act.userSteer.has(s));
+    if (unheard.length) live.queued.unshift(...unheard.map((s): QueuedMessage => ({ id: newId('q'), text: s.text, attachments: s.attachments.length ? s.attachments : undefined, ts: now(), recorded: true })));
     this.store.putThread(live, { touch: true });
     this.scheduleGitRefresh(workspace);
 
     const goalGoesOn = mode !== 'compact' ? await this.settleGoal(live, outcome, turnId, goalTrack, engine.id) : false;
     // Messages queued during the turn go out next, unless the turn broke.
-    if (outcome.status !== 'failed' && live.queued.length) {
+    // (While the server stops they stay queued, for the next start.)
+    if (outcome.status !== 'failed' && live.queued.length && !this.active.has(threadId) && !this.closing) {
       const next = live.queued.shift()!;
       this.store.putThread(live);
-      void this.runTurn(live, { text: next.text, attachments: next.attachments ?? [] });
+      this.sendQueued(live, next);
       return;
     }
     if (goalGoesOn) this.continueGoal(live);
+    this.wakeIfMissed(threadId);
+    // News the engine took in while the turn ran but never passed on (the turn ended before its
+    // next step: an output or step limit, a refusal) gets a turn of its own, as it would have had
+    // with the thread idle. Not after a turn that failed or was stopped: there it waits for the
+    // next turn, rather than the thread starting again by itself.
+    if (outcome.status === 'completed' && !this.active.has(threadId) && engine.hasPendingNotes?.(threadId)) this.wake(threadId, 'Background command finished.');
   }
 
   /** Give the session a short descriptive title in the background. */

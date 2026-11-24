@@ -23,7 +23,7 @@ import { Store } from './store.ts';
 import { SystemProxyFollower } from './sysproxy.ts';
 import type { ProxyInUse } from './sysproxy.ts';
 import { UsageLog } from './usage.ts';
-import { HttpError, errMessage, isWindows, localIPs } from './util.ts';
+import { HttpError, errMessage, isWindows, localIPs, readJsonSync, writeFileAtomic } from './util.ts';
 
 interface Args {
   port?: number;
@@ -37,24 +37,120 @@ interface Args {
   help: boolean;
 }
 
+class ArgError extends Error {}
+
+/**
+ * Options as `--name value` or `--name=value`. Anything not understood stops the start: a
+ * mistyped `--require-auth` or a `--cert` without its `--key` must not quietly give a server
+ * that is more open than the one asked for.
+ */
 function parseArgs(argv: string[]): Args {
   const a: Args = { open: false, requireAuth: false, help: false };
   for (let i = 0; i < argv.length; i++) {
-    const v = argv[i];
-    const next = () => argv[++i];
-    if (v === '--port' || v === '-p') a.port = Number(next());
-    else if (v.startsWith('--port=')) a.port = Number(v.slice(7));
-    else if (v === '--host') a.host = next();
-    else if (v === '--lan') a.lan = true;
-    else if (v === '--no-lan' || v === '--local') a.lan = false;
-    else if (v === '--open') a.open = true;
-    else if (v === '--data-dir') a.dataDir = next();
-    else if (v === '--require-auth') a.requireAuth = true;
-    else if (v === '--cert') a.cert = next();
-    else if (v === '--key') a.key = next();
-    else if (v === '--help' || v === '-h') a.help = true;
+    const arg = argv[i];
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    const inline = eq > 0 ? arg.slice(eq + 1) : undefined;
+    const value = (): string => {
+      const v = inline ?? argv[++i];
+      if (v === undefined || v === '' || (inline === undefined && v.startsWith('-'))) throw new ArgError(`${name} needs a value`);
+      return v;
+    };
+    const flag = () => {
+      if (inline !== undefined) throw new ArgError(`${name} takes no value`);
+    };
+    switch (name) {
+      case '--port':
+      case '-p': {
+        const v = value();
+        if (!/^\d+$/.test(v) || Number(v) > 65535) throw new ArgError(`Not a port number: ${v}`);
+        a.port = Number(v);
+        break;
+      }
+      case '--host':
+        a.host = value();
+        break;
+      case '--lan':
+        flag();
+        a.lan = true;
+        break;
+      case '--no-lan':
+      case '--local':
+        flag();
+        a.lan = false;
+        break;
+      case '--open':
+        flag();
+        a.open = true;
+        break;
+      case '--data-dir':
+        a.dataDir = value();
+        break;
+      case '--require-auth':
+        flag();
+        a.requireAuth = true;
+        break;
+      case '--cert':
+        a.cert = value();
+        break;
+      case '--key':
+        a.key = value();
+        break;
+      case '--help':
+      case '-h':
+        a.help = true;
+        break;
+      default:
+        throw new ArgError(`Unknown option: ${arg}`);
+    }
   }
+  if (!!a.cert !== !!a.key) throw new ArgError('--cert and --key are given together (HTTPS needs both)');
   return a;
+}
+
+/** Exit code when another server already holds the data directory (the launchers know it). */
+const ALREADY_RUNNING = 3;
+
+/** True when something answers HTTP at `url` within `timeoutMs` (any status will do). */
+function answers(url: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    let req: http.ClientRequest | undefined;
+    const finish = (v: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      req?.destroy();
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    try {
+      req = (url.startsWith('https:') ? https : http).get(url, { rejectUnauthorized: false, headers: { accept: 'application/json' } }, (res) => {
+        res.resume();
+        finish(true);
+      });
+      req.on('error', () => finish(false));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+/** The server `<dataDir>/server.json` names, if that process is alive and answers; a stale file is ignored. */
+async function runningServer(): Promise<{ url: string; pid: number } | undefined> {
+  const info = readJsonSync<{ pid?: unknown; port?: unknown; host?: unknown; url?: unknown } | null>(dataDir('server.json'), null);
+  if (!info || typeof info.pid !== 'number' || info.pid === process.pid || typeof info.port !== 'number') return undefined;
+  try {
+    process.kill(info.pid, 0);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EPERM') return undefined;
+  }
+  const advertised = typeof info.url === 'string' ? info.url : '';
+  const scheme = /^https:/i.test(advertised) ? 'https' : 'http';
+  const h = typeof info.host === 'string' ? info.host : '';
+  const host = !h || h === '0.0.0.0' || h === '::' || h === 'localhost' ? '127.0.0.1' : h.includes(':') ? `[${h}]` : h;
+  const local = `${scheme}://${host}:${info.port}`;
+  return (await answers(`${local}/api/auth/status`, 1500)) ? { url: advertised || local, pid: info.pid } : undefined;
 }
 
 const HELP = `Super Codex ${appVersion()}
@@ -72,13 +168,28 @@ Usage: super-codex [options]
 `;
 
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  let args: Args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    if (!(e instanceof ArgError)) throw e;
+    console.error(`${e.message}\n\n${HELP}`);
+    process.exit(2);
+  }
   if (args.help) {
     console.log(HELP);
     return;
   }
   if (args.dataDir) setDataHome(args.dataDir);
   ensureDataDirs();
+  const startedAt = Date.now();
+
+  // One server per data directory: a second one would write the same files as the first.
+  const other = await runningServer();
+  if (other) {
+    console.log(`Super Codex is already running at ${other.url} (pid ${other.pid})`);
+    process.exit(ALREADY_RUNNING);
+  }
 
   const store = new Store();
   store.load();
@@ -151,7 +262,14 @@ async function main(): Promise<void> {
   const sse = new SseHub(store.bus);
   const tls = args.cert && args.key ? { cert: fs.readFileSync(args.cert), key: fs.readFileSync(args.key) } : undefined;
   let listeningPort = 0;
-  let server: http.Server | https.Server;
+  let listeningHost = '';
+  /** The port asked for when the server last bound (it may have moved up from there). */
+  let boundWant = -1;
+  let server: http.Server | https.Server | undefined;
+  /** A server being replaced: what it still answers closes its connection afterwards. */
+  let retiring: http.Server | https.Server | undefined;
+  /** Changes of address, one at a time. */
+  let relistening: Promise<void> = Promise.resolve();
 
   const api = buildApi({
     runtime,
@@ -163,17 +281,18 @@ async function main(): Promise<void> {
     providerAccounts,
     port: () => listeningPort,
     https: !!tls,
+    pinnedAddress: args.port !== undefined || args.host !== undefined,
     proxy: async () => {
       await sysProxy.fresh(3000);
       return sysProxy.inUse();
     },
-    relisten: async () => {
-      await listen();
-    },
+    relisten: () => (relistening = relistening.catch(() => {}).then(listen)),
   });
 
-  const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const handler = async (req: IncomingMessage, res: ServerResponse, from?: http.Server | https.Server): Promise<void> => {
     try {
+      // Being replaced: answer, then let go of the connection instead of keeping it alive.
+      if (from && from === retiring) res.setHeader('connection', 'close');
       const url = new URL(req.url || '/', 'http://local');
       const access = auth.check(req);
       if (!access.hostOk) {
@@ -191,7 +310,8 @@ async function main(): Promise<void> {
         auth.assertSameOrigin(req);
         let body: unknown;
         if (!match.route.raw && req.method !== 'GET' && req.method !== 'HEAD') {
-          const buf = await readBody(req);
+          // Routes open to unpaired devices take small bodies only.
+          const buf = await readBody(req, match.route.open ? 64 * 1024 : undefined);
           if (buf.length) {
             try {
               body = JSON.parse(buf.toString('utf8'));
@@ -222,38 +342,94 @@ async function main(): Promise<void> {
     }
   };
 
-  const listen = async (): Promise<void> => {
-    const want = args.port ?? store.settings.lan.port ?? 4680;
-    const host = args.host ?? (store.settings.lan.enabled ? '0.0.0.0' : '127.0.0.1');
-    if (server) {
-      sse.closeAll();
-      await new Promise<void>((r) => server.close(() => r()));
-      (server as http.Server).closeAllConnections?.();
-    }
-    for (let port = want; port < want + 30; port++) {
-      const s = tls ? https.createServer(tls, handler) : http.createServer(handler);
-      // Long-lived event streams must not be cut by idle timers.
-      s.requestTimeout = 0;
+  const serverFile = dataDir('server.json');
+  /** Where this server is, for launchers and the desktop shell (`<dataDir>/server.json`). */
+  const advertise = () => {
+    const h = listeningHost;
+    const shown = !h || h === '0.0.0.0' || h === '::' || h === '127.0.0.1' || h === '::1' ? 'localhost' : h.includes(':') ? `[${h}]` : h;
+    const info = { pid: process.pid, port: listeningPort, host: listeningHost, url: `${tls ? 'https' : 'http'}://${shown}:${listeningPort}`, startedAt };
+    void writeFileAtomic(serverFile, JSON.stringify(info, null, 1)).catch((e) => console.error('[server] could not write server.json:', errMessage(e)));
+  };
+
+  /** Bind to `host` on port `want` or the next free one; false when there is none. */
+  const bind = async (want: number, host: string): Promise<boolean> => {
+    for (let port = want; port < Math.min(want + 30, 65536); port++) {
+      const s: http.Server | https.Server = tls ? https.createServer(tls, (q, r) => void handler(q, r, s)) : http.createServer((q, r) => void handler(q, r, s));
+      // The time to receive a request (an upload included); event streams are responses, which it does not limit.
+      s.requestTimeout = 10 * 60_000;
       s.headersTimeout = 60_000;
       s.keepAliveTimeout = 75_000;
-      const ok = await new Promise<boolean>((resolve) => {
+      const code = await new Promise<string | undefined>((resolve) => {
         s.once('error', (e: NodeJS.ErrnoException) => {
           if (e.code !== 'EADDRINUSE') console.error('[server]', e.message);
-          resolve(false);
+          resolve(e.code ?? 'ERROR');
         });
-        s.listen(port, host, () => resolve(true));
+        try {
+          s.listen(port, host, () => resolve(undefined));
+        } catch (e) {
+          console.error('[server]', errMessage(e));
+          resolve('ERROR');
+        }
       });
-      if (ok) {
+      if (code === undefined) {
         server = s;
-        listeningPort = port;
-        banner(port, host, !!tls, auth.currentCode().code, store.settings.lan.enabled || !!args.host, args.requireAuth, sysProxy.inUse());
+        const addr = s.address();
+        listeningPort = addr && typeof addr === 'object' ? addr.port : port;
+        listeningHost = host;
+        boundWant = want;
+        banner(listeningPort, host, !!tls, auth.currentCode().code, store.settings.lan.enabled || !!args.host, args.requireAuth, sysProxy.inUse());
+        advertise();
+        return true;
+      }
+      // Only a taken port is worth moving up from (and port 0 is any port already).
+      if (code !== 'EADDRINUSE' || want === 0) return false;
+    }
+    return false;
+  };
+
+  const listen = async (): Promise<void> => {
+    const saved = store.settings.lan.port;
+    const want = args.port ?? (Number.isInteger(saved) && saved > 0 && saved < 65536 ? saved : 4680);
+    const host = args.host ?? (store.settings.lan.enabled ? '0.0.0.0' : '127.0.0.1');
+    const old = server;
+    if (old) {
+      if (want === boundWant && host === listeningHost) {
+        // A --port or --host given at start-up wins over the setting.
+        if (args.port !== undefined || args.host !== undefined) console.log('[server] Started with --port/--host: the network setting applies when the server is started without them.');
         return;
       }
+      const before = { port: listeningPort, host: listeningHost };
+      retiring = old;
+      sse.closeAll();
+      const closed = new Promise<void>((r) => old.close(() => r()));
+      // Requests under way get their answer (their connection closes after it); whatever is
+      // still open after a moment (a browser's idle connection, an event stream) is cut.
+      const cut = setTimeout(() => old.closeAllConnections(), 2000);
+      old.closeIdleConnections();
+      await closed;
+      clearTimeout(cut);
+      retiring = undefined;
+      server = undefined;
+      if (await bind(want, host)) return;
+      // The old address is better than none at all.
+      if (await bind(before.port, before.host)) {
+        console.error(`[server] Could not listen on ${host}:${want}; still on ${before.host}:${listeningPort}.`);
+        return;
+      }
+      throw new Error(`No free port found between ${want} and ${want + 29}.`);
     }
-    throw new Error(`No free port found between ${want} and ${want + 29}.`);
+    if (!(await bind(want, host))) throw new Error(`No free port found between ${want} and ${want + 29}.`);
   };
 
   await listen();
+  // Only this process's own file goes, and only when it stops.
+  process.on('exit', () => {
+    try {
+      if (JSON.parse(fs.readFileSync(serverFile, 'utf8'))?.pid === process.pid) fs.rmSync(serverFile, { force: true });
+    } catch {
+      /* already gone */
+    }
+  });
   void engines.sync();
 
   if (args.open) openBrowser(`${tls ? 'https' : 'http'}://localhost:${listeningPort}`);

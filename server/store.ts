@@ -105,6 +105,12 @@ export class Store {
   readonly threads = new Map<ID, Thread>();
   private logs = new Map<ID, ThreadLog>();
   private dirtyThreads = new Set<ID>();
+  /**
+   * Threads deleted while this process runs. Work still unwinding for one (a turn that was
+   * stopped, a write already queued) must not bring its files or its record back. Ids are
+   * never reused, so the set only grows by one per deleted thread.
+   */
+  private deleted = new Set<ID>();
 
   private saveState = debounce(() => this.writeState(), 250);
   private saveThreads = debounce(() => this.writeThreads(), 400);
@@ -139,7 +145,8 @@ export class Store {
         }
       }
       // A thread can only be "running" while this process is alive; recover from a crash.
-      if (meta.status !== 'idle') {
+      // ("error" is how a finished turn left it: kept, and its transcript is complete.)
+      if (meta.status === 'running' || meta.status === 'waiting') {
         meta.status = 'idle';
         meta.runStartedAt = undefined;
         this.dirtyThreads.add(meta.id);
@@ -240,7 +247,13 @@ export class Store {
 
   // ─────────── threads ───────────
 
+  /** The thread was deleted (in this process); nothing may be written for it any more. */
+  isDeleted(id: ID): boolean {
+    return this.deleted.has(id);
+  }
+
   putThread(th: Thread, opts: { touch?: boolean; silent?: boolean } = {}): void {
+    if (this.deleted.has(th.id)) return;
     if (opts.touch) th.updatedAt = now();
     this.threads.set(th.id, th);
     this.dirtyThreads.add(th.id);
@@ -259,7 +272,9 @@ export class Store {
   async deleteThread(id: ID, updateSession = true): Promise<void> {
     const th = this.threads.get(id);
     if (!th) return;
+    this.deleted.add(id);
     this.threads.delete(id);
+    const log = this.logs.get(id);
     this.logs.delete(id);
     this.dirtyThreads.delete(id);
     if (updateSession) {
@@ -271,6 +286,8 @@ export class Store {
       }
     }
     this.bus.emit({ t: 'thread', op: 'del', thread: th });
+    // Writes already queued go first, so the folder is not made again behind the removal.
+    await log?.chain;
     await fsp.rm(threadDir(id), { recursive: true, force: true }).catch(() => {});
   }
 
@@ -279,15 +296,20 @@ export class Store {
   private async log(threadId: ID): Promise<ThreadLog> {
     let log = this.logs.get(threadId);
     if (log) return log;
+    // A deleted thread reads as empty and is not kept in memory.
+    if (this.deleted.has(threadId)) return { items: [], index: new Map(), lines: 0, chain: Promise.resolve() };
     let text = '';
     try {
       text = await fsp.readFile(path.join(threadDir(threadId), 'items.jsonl'), 'utf8');
-    } catch {
-      /* new thread */
+    } catch (e) {
+      // Only a missing file is a new thread. A file that could not be read this time (locked,
+      // say) is not taken for an empty transcript: the next call tries again.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
     // Another caller may have loaded it while we were reading.
     log = this.logs.get(threadId);
     if (log) return log;
+    if (this.deleted.has(threadId)) return { items: [], index: new Map(), lines: 0, chain: Promise.resolve() };
     const folded = foldLog(text);
     log = { items: folded.items, index: new Map(folded.items.map((it, i) => [it.id, i])), lines: folded.lines, chain: Promise.resolve() };
     this.logs.set(threadId, log);
@@ -298,6 +320,7 @@ export class Store {
 
   private compactLog(threadId: ID, log: ThreadLog): void {
     log.chain = log.chain.then(async () => {
+      if (this.deleted.has(threadId)) return;
       const body = log.items.map((i) => JSON.stringify(i)).join('\n') + (log.items.length ? '\n' : '');
       await writeFileAtomic(path.join(threadDir(threadId), 'items.jsonl'), body);
       log.lines = log.items.length;
@@ -319,7 +342,9 @@ export class Store {
    * once they settle, which keeps the log compact.
    */
   async putItem(item: Item, opts: { persist?: boolean; broadcast?: boolean } = {}): Promise<Item> {
+    if (this.deleted.has(item.threadId)) return item;
     const log = await this.log(item.threadId);
+    if (this.deleted.has(item.threadId)) return item;
     const i = log.index.get(item.id);
     if (i === undefined) {
       log.index.set(item.id, log.items.length);
@@ -354,6 +379,7 @@ export class Store {
 
   /** Replace a whole transcript (used by fork and by engines that rebuild history). */
   async replaceItems(threadId: ID, items: Item[]): Promise<void> {
+    if (this.deleted.has(threadId)) return;
     const log: ThreadLog = { items, index: new Map(items.map((it, i) => [it.id, i])), lines: items.length, chain: Promise.resolve() };
     this.logs.set(threadId, log);
     this.compactLog(threadId, log);
@@ -364,6 +390,7 @@ export class Store {
     log.lines++;
     log.chain = log.chain
       .then(async () => {
+        if (this.deleted.has(threadId)) return;
         const dir = threadDir(threadId);
         await fsp.mkdir(dir, { recursive: true });
         await fsp.appendFile(path.join(dir, 'items.jsonl'), line + '\n');
@@ -382,7 +409,14 @@ export class Store {
   }
 
   async writeThreadFile(threadId: ID, name: string, value: unknown): Promise<void> {
+    if (this.deleted.has(threadId)) return;
     await writeFileAtomic(path.join(threadDir(threadId), name), JSON.stringify(value));
+    await this.dropIfDeleted(threadId);
+  }
+
+  /** The thread was deleted while a write for it was under way: take away what the write made. */
+  private async dropIfDeleted(threadId: ID): Promise<void> {
+    if (this.deleted.has(threadId)) await fsp.rm(threadDir(threadId), { recursive: true, force: true }).catch(() => {});
   }
 
   // ─────────── persistence ───────────
@@ -400,8 +434,9 @@ export class Store {
     await Promise.all(
       ids.map(async (id) => {
         const th = this.threads.get(id);
-        if (!th) return;
+        if (!th || this.deleted.has(id)) return;
         await writeFileAtomic(path.join(threadDir(id), 'thread.json'), JSON.stringify(th));
+        await this.dropIfDeleted(id);
       }),
     );
   }
@@ -418,7 +453,7 @@ export class Store {
       writeFileAtomicSync(dataDir('state.json'), JSON.stringify({ workspaces: [...this.workspaces.values()], sessions: [...this.sessions.values()] }, null, 1));
       for (const id of this.dirtyThreads) {
         const th = this.threads.get(id);
-        if (th) writeFileAtomicSync(path.join(threadDir(id), 'thread.json'), JSON.stringify(th));
+        if (th && !this.deleted.has(id)) writeFileAtomicSync(path.join(threadDir(id), 'thread.json'), JSON.stringify(th));
       }
       this.dirtyThreads.clear();
     } catch (e) {

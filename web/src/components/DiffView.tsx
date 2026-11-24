@@ -87,7 +87,8 @@ export const DiffView = memo(function DiffView({ diff, file, maxHeight, classNam
     return p;
   }, [diff, file]);
   if (!parsed.rows.length) return <pre className={cx('diff diff-raw', className)} style={{ maxHeight }}>{diff.trim() || ' '}</pre>;
-  const width = String(Math.max(...parsed.rows.map((r) => r.newNo ?? r.oldNo ?? 0))).length;
+  // (A loop: spreading a huge diff's rows into Math.max overflows the call stack.)
+  const width = String(parsed.rows.reduce((n, r) => Math.max(n, r.newNo ?? r.oldNo ?? 0), 0)).length;
   return (
     <div className={cx('diff', className)} style={{ maxHeight, ['--ln-w' as string]: `${width + 1}ch` }}>
       <table>

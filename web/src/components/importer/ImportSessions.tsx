@@ -145,6 +145,11 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
     setCursor(-1);
     anchor.current = -1;
   }, [list.gen]);
+  // Fewer rows shown (imported ones hidden): keep the cursor and the anchor on a row that exists.
+  useEffect(() => {
+    setCursor((c) => Math.min(c, rows.length - 1));
+    if (anchor.current >= rows.length) anchor.current = -1;
+  }, [rows.length]);
 
   // ── preview ──
   const [preview, setPreview] = useState<ExternalSession | null>(null);
@@ -198,24 +203,37 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
   const busy = phase.kind === 'running' || phase.kind === 'file';
   const busyRef = useRef(busy);
   busyRef.current = busy;
+  // Once a stop is asked for, the dialog may close: the chunk in flight still lands through the event stream.
+  const locked = busy && !(phase.kind === 'running' && phase.stopping);
   const result: RunResult | null = phase.kind === 'result' ? phase.result : null;
   const options = () => ({ target, workspaceId: target === 'workspace' ? workspaceId || undefined : undefined, duplicate });
+  // The Stop button takes the Import button's place: the second click of a double-click must not stop the run.
+  const runStarted = useRef(0);
+  const startRun = (items: ExternalSession[]) => {
+    runStarted.current = performance.now();
+    void run.start(items, options());
+  };
+  const stopRun = () => {
+    if (performance.now() - runStarted.current < 600) return;
+    run.stop();
+  };
   const startImport = () => {
     const items = [...selected.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-    if (items.length) void run.start(items, options());
+    if (items.length) startRun(items);
   };
 
   // Imported and skipped ones leave the selection; failed and unattempted ones stay for a retry.
+  // Interrupted ones leave it too: the host may still import them, and a second run would copy them twice.
   useEffect(() => {
     if (!result || result.file) return;
-    const gone = new Set([...result.imported, ...result.skipped].map(keyOf));
+    const gone = new Set([...result.imported, ...result.skipped, ...result.interrupted].map(keyOf));
     if (gone.size) setSelected((prev) => new Map([...prev].filter(([k]) => !gone.has(k))));
   }, [result]);
 
   const retryFailed = () => {
     if (!result) return;
     const items = result.failed.map((f) => selRef.current.get(keyOf(f))).filter((s): s is ExternalSession => !!s);
-    if (items.length) void run.start(items, options());
+    if (items.length) startRun(items);
   };
 
   const acceptFiles = (files: FileList | File[]) => {
@@ -230,13 +248,19 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
 
   // ── opening an imported copy ──
   const [opening, setOpening] = useState<ID | null>(null);
+  // A copy still on its way must not take over the window once the dialog has closed.
+  const openWait = useRef<AbortController | null>(null);
+  useEffect(() => () => openWait.current?.abort(), []);
   const open = useCallback(
     async (sessionId: ID) => {
       // Opening closes the dialog: never in the middle of a run.
       if (busyRef.current) return;
+      openWait.current?.abort();
+      const wait = new AbortController();
+      openWait.current = wait;
       setOpening(sessionId);
-      const ok = await openWhenReady(sessionId);
-      if (!ok) {
+      const ok = await openWhenReady(sessionId, 4000, wait.signal);
+      if (!ok && !wait.signal.aborted) {
         setOpening(null);
         toast(t('imp.openMissing'), 'warn', 5200);
       }
@@ -246,9 +270,9 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
 
   // ── closing, focus, Escape ──
   const close = useCallback(() => actions.modal(null), []);
-  const live = useRef({ busy, drill, preview, dragging: false, close, closePreview });
+  const live = useRef({ locked, drill, preview, dragging: false, close, closePreview });
   const [dragging, setDragging] = useState(false);
-  live.current = { busy, drill, preview, dragging, close, closePreview };
+  live.current = { locked, drill, preview, dragging, close, closePreview };
 
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -268,7 +292,7 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
       e.stopPropagation();
       const st = live.current;
       if (st.dragging) return setDragging(false);
-      if (st.busy) return;
+      if (st.locked) return;
       const search = searchRef.current;
       if (search && document.activeElement === search && search.value) return setQ('');
       if (st.drill && st.preview) return st.closePreview();
@@ -322,7 +346,8 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
     const move = (to: number, extend = false) => {
       e.preventDefault();
       const next = clamp(to, 0, n - 1);
-      if (extend) setMany(cursor >= 0 ? [r[cursor], r[next]] : [r[next]], true);
+      const from = cursor >= 0 && cursor < n ? r[cursor] : undefined;
+      if (extend) setMany(from ? [from, r[next]] : [r[next]], true);
       setCursor(next);
       if (!extend) anchor.current = next;
     };
@@ -504,7 +529,7 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
       onPointerDown={(e) => (downOnBackdrop.current = e.target === e.currentTarget)}
       onClick={(e) => {
         // Outside clicks only dismiss while there is nothing to lose.
-        if (e.target === e.currentTarget && downOnBackdrop.current && !busy && (!selected.size || !!result)) close();
+        if (e.target === e.currentTarget && downOnBackdrop.current && !locked && (!selected.size || !!result)) close();
       }}
       onDragEnter={(e) => {
         if (!hasFiles(e)) return;
@@ -553,8 +578,8 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
               {t('imp.importFile')}
             </Button>
           )}
-          <span title={busy ? t('imp.busyClose') : undefined}>
-            <IconButton icon={X} label={busy ? t('imp.busyClose') : t('imp.close')} onClick={close} disabled={busy} />
+          <span title={locked ? t('imp.busyClose') : undefined}>
+            <IconButton icon={X} label={locked ? t('imp.busyClose') : t('imp.close')} onClick={close} disabled={locked} />
           </span>
           <input
             ref={fileRef}
@@ -621,7 +646,8 @@ function ImportDialog({ initialSource }: { initialSource?: string }) {
           already={already}
           onClear={() => setSelected(new Map())}
           onImport={startImport}
-          onStop={run.stop}
+          onStop={stopRun}
+          onCancelFile={run.stop}
           onBack={run.reset}
           onDone={close}
           onOpen={open}
@@ -672,6 +698,7 @@ function Footer(props: {
   onClear: () => void;
   onImport: () => void;
   onStop: () => void;
+  onCancelFile: () => void;
   onBack: () => void;
   onDone: () => void;
   onOpen: (id: ID) => void;
@@ -722,6 +749,7 @@ function Footer(props: {
             <span className="imp-bar-fill" />
           </div>
         </div>
+        <Button onClick={props.onCancelFile}>{t('common.cancel')}</Button>
       </footer>
     );
 

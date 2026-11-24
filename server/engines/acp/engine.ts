@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AcpAgentConfig, AssistantItem, EngineStatus, FileDiff, ModelInfo, PermissionMode, Provider, ReasoningItem, Settings, TodoItem, ToolItem, ToolKind } from '../../../shared/types.ts';
 import { appVersion, dataDir } from '../../paths.ts';
 import { PRESETS } from '../../providers/presets.ts';
@@ -31,6 +31,7 @@ import {
   flattenOptions,
   inputEdit,
   isAllow,
+  isPlanMode,
   modelCatalog,
   pickMode,
   planTodos,
@@ -158,6 +159,8 @@ interface AgentProcess {
   exited: boolean;
   /** Stopped on purpose (cancellation, restart, shutdown): no crash warning. */
   killed?: boolean;
+  /** Conversations getting it ready (opening a session, signing in, setting the model): in use. */
+  preparing: number;
   sessions: Map<string, AcpSession>;
   /** Updates for sessions we have not registered yet (sent before the `session/new` answer). */
   early: Map<string, AcpSessionUpdate[]>;
@@ -186,6 +189,8 @@ interface ToolEntry {
   agentDiffs: boolean;
   /** Changes written through `fs/write_text_file` while this call ran. */
   wrote: FileDiff[];
+  /** A terminal's new output waits for this before the row's output is rebuilt (see `follow`). */
+  outputTimer?: NodeJS.Timeout;
 }
 
 interface TurnState {
@@ -298,11 +303,48 @@ function methodNames(methods: AcpAuthMethod[]): string | undefined {
 function resolveAgentPath(cwd: string, p: unknown): string {
   if (typeof p !== 'string' || !p.trim()) throw new RpcError(-32602, 'A file path is required');
   let s = expandHome(p.trim());
-  if (s.startsWith('file://')) s = new URL(s).pathname.replace(/^\/([a-zA-Z]:)/, '$1');
+  if (s.startsWith('file://')) {
+    // Decoded: `%20`, and every character of a non-ASCII folder name, stand for themselves.
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      throw new RpcError(-32602, `Invalid file URI: ${s}`);
+    }
+  }
   // Agents run their commands in our terminal: a path copied from Git Bash names the same file here.
   s = fromShellPath(s);
   if (s.includes('\0')) throw new RpcError(-32602, 'Invalid path');
   return path.resolve(cwd, s);
+}
+
+/**
+ * Where a path really leads, with every link and junction in it followed. For a file that does
+ * not exist yet: its nearest existing folder's real place, and a dangling link's target (writing
+ * through the link would create that).
+ */
+export function realPath(p: string): string {
+  let cur = path.resolve(p);
+  const rest: string[] = [];
+  for (let hops = 0; hops < 64; hops++) {
+    try {
+      return path.join(fs.realpathSync.native(cur), ...[...rest].reverse());
+    } catch {
+      /* missing, or a link to something missing */
+    }
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        cur = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+        continue;
+      }
+    } catch {
+      /* not there at all */
+    }
+    const up = path.dirname(cur);
+    if (up === cur) break;
+    rest.push(path.basename(cur));
+    cur = up;
+  }
+  return path.resolve(p);
 }
 
 /** A text file's content for diffing: null when it does not exist, undefined when it is no small text file. */
@@ -327,6 +369,9 @@ const READS_FROM_DISK: AcpAgentConfig['agent'][] = ['gemini'];
 
 const samePath = (a: string, b: string) => (isWindows ? a.toLowerCase() === b.toLowerCase() : a === b);
 const FILE_KINDS: ToolKind[] = ['edit', 'write', 'delete'];
+/** How much of a terminal's output a tool row keeps (it shows at most this much, see `clipText`). */
+const TERM_KEEP = 200_000;
+const OUTPUT_EVERY_MS = 50;
 
 // ───────────────────────────── engine ─────────────────────────────
 
@@ -385,8 +430,20 @@ export class AcpEngine implements Engine {
   }
 
   private busy(ap: AgentProcess): boolean {
+    if (ap.preparing > 0) return true;
     for (const s of ap.sessions.values()) if (s.turn) return true;
     return false;
+  }
+
+  /** Mark the agent in use while `fn` gets a conversation ready, so it is not stopped as idle meanwhile. */
+  private async whilePreparing<T>(ap: AgentProcess, fn: () => Promise<T>): Promise<T> {
+    ap.preparing++;
+    try {
+      return await fn();
+    } finally {
+      ap.preparing--;
+      ap.lastUsed = Date.now();
+    }
   }
 
   // ───────────── idle agents ─────────────
@@ -478,6 +535,7 @@ export class AcpEngine implements Engine {
       startedAt: Date.now(),
       lastUsed: Date.now(),
       exited: false,
+      preparing: 0,
       sessions: new Map(),
       early: new Map(),
       stderr: [],
@@ -517,6 +575,8 @@ export class AcpEngine implements Engine {
       throw new Error(`${label} speaks ACP version ${init.protocolVersion}; Super Codex supports version ${ACP_PROTOCOL_VERSION}.`);
     }
     ap.init = init;
+    // The idle clock starts now: starting up can take a good part of the spare agent's allowance.
+    ap.lastUsed = Date.now();
     this.procs.set(target.key, ap);
     this.controllerFor(cfg.agent)?.noteInit(init);
     return ap;
@@ -696,8 +756,11 @@ export class AcpEngine implements Engine {
     if (!u || typeof u !== 'object' || typeof (u as { sessionUpdate?: unknown }).sessionUpdate !== 'string') return;
     const s = ap.sessions.get(params.sessionId);
     if (!s) {
+      // Sessions never registered (a sign-in check's, one given up on) are not held forever:
+      // the oldest makes room, so a new session's first updates are not the ones lost.
+      if (!ap.early.has(params.sessionId) && ap.early.size >= 20) ap.early.delete(ap.early.keys().next().value!);
       const list = ap.early.get(params.sessionId) ?? [];
-      if (list.length < 50 && (ap.early.size < 20 || ap.early.has(params.sessionId))) {
+      if (list.length < 50) {
         list.push(u);
         ap.early.set(params.sessionId, list);
       }
@@ -761,15 +824,24 @@ export class AcpEngine implements Engine {
   }
 
   private permissionMode(s: AcpSession): PermissionMode {
-    return this.runtime.store.threads.get(s.threadId)?.permissionMode ?? s.turn?.ctx.thread.permissionMode ?? 'ask';
+    const th = this.runtime.store.threads.get(s.threadId) ?? s.turn?.ctx.thread;
+    // Plan mode changes nothing. An agent in its own plan mode keeps to it; one that has none (or
+    // would not switch to it) is held to read-only here.
+    if (th?.planMode && !isPlanMode(s.modes?.currentModeId ?? findOption(s.configOptions, 'mode')?.currentValue)) return 'readonly';
+    return th?.permissionMode ?? 'ask';
+  }
+
+  /** Is the file inside the workspace, where it really is (a link inside may lead out of it)? */
+  private inside(s: AcpSession, file: string, root = s.cwd): boolean {
+    return isInside(root, file) && isInside(realPath(root), realPath(file));
   }
 
   /** May the agent touch this path? Inside the workspace always; elsewhere only with full access. */
   private checkPath(s: AcpSession, file: string, write: boolean): void {
     const mode = this.permissionMode(s);
     if (write && mode === 'readonly') throw new RpcError(-32603, 'This conversation is read-only; Super Codex refused the file write.');
-    if (mode === 'full' || isInside(s.cwd, file)) return;
-    if (!write && isInside(dataDir('attachments'), file)) return;
+    if (mode === 'full' || this.inside(s, file)) return;
+    if (!write && this.inside(s, file, dataDir('attachments'))) return;
     throw new RpcError(-32603, `Access outside the workspace is not allowed: ${file}`);
   }
 
@@ -922,7 +994,7 @@ export class AcpEngine implements Engine {
       if (yes) return yes;
     }
     // "Auto" approves edits inside the workspace, whether or not the agent has such a mode itself.
-    if (mode === 'auto' && approvalKind(item.kind) === 'edit' && item.kind !== 'delete' && entry.paths.length > 0 && entry.paths.every((x) => isInside(s.cwd, x))) {
+    if (mode === 'auto' && approvalKind(item.kind) === 'edit' && item.kind !== 'delete' && entry.paths.length > 0 && entry.paths.every((x) => this.inside(s, x))) {
       const yes = once();
       if (yes) return yes;
     }
@@ -1114,7 +1186,7 @@ export class AcpEngine implements Engine {
     // Not every agent reports a diff (opencode's `write`): remember each file as it is now, so
     // one can be worked out when the step completes.
     if (FILE_KINDS.includes(it.kind) && st !== 'completed' && st !== 'failed' && it.status !== 'completed' && it.status !== 'failed') {
-      for (const file of entry.paths) if (!entry.before.has(file) && isInside(s.cwd, file)) entry.before.set(file, await readSmallText(file));
+      for (const file of entry.paths) if (!entry.before.has(file) && this.inside(s, file)) entry.before.set(file, await readSmallText(file));
     }
     if (shown) {
       const sum = shown;
@@ -1183,17 +1255,25 @@ export class AcpEngine implements Engine {
     const f = this.terminals.follow(
       terminalId,
       (chunk) => {
-        e.termText.set(terminalId, (e.termText.get(terminalId) ?? '') + chunk);
-        const before = e.item.output ?? '';
-        const after = this.composeOutput(e);
-        if (after.startsWith(before) && after.length > before.length) t.ctx.delta(e.item.id, 'output', after.slice(before.length));
+        // Only the start and the end of long output are shown (see `clipText`): the copy kept for
+        // the row stays bounded, trimmed in batches.
+        let text = (e.termText.get(terminalId) ?? '') + chunk;
+        if (text.length > 2 * TERM_KEEP) text = clipText(text, TERM_KEEP).text;
+        e.termText.set(terminalId, text);
+        // Rebuilt at most every so often, not for every chunk of a chatty command.
+        e.outputTimer ??= setTimeout(() => {
+          e.outputTimer = undefined;
+          const before = e.item.output ?? '';
+          const after = this.composeOutput(e);
+          if (after.startsWith(before) && after.length > before.length) t.ctx.delta(e.item.id, 'output', after.slice(before.length));
+        }, OUTPUT_EVERY_MS);
       },
       (exit) => {
         if (typeof exit.exitCode === 'number') e.item.exitCode = exit.exitCode;
       },
     );
     if (!f) return;
-    e.termText.set(terminalId, f.text);
+    e.termText.set(terminalId, f.text.length > 2 * TERM_KEEP ? clipText(f.text, TERM_KEEP).text : f.text);
     if (f.exit && typeof f.exit.exitCode === 'number') e.item.exitCode = f.exit.exitCode;
     t.followers.get(terminalId)?.stop();
     t.followers.set(terminalId, f);
@@ -1339,14 +1419,19 @@ export class AcpEngine implements Engine {
       const cur = this.running(target.key);
       if (cur && controller?.loginOpenedSince(cur.startedAt) && !this.busy(cur)) this.kill(cur);
       ap = await untilAborted(this.process(target), ctx.signal);
-      try {
-        s = await this.session(ctx, ap, label);
-      } catch (e) {
-        if (!isAuthError(ap, e) || !(await this.autoAuthenticate(ap, provider))) throw e;
-        s = await this.session(ctx, ap, label);
-      }
-      if (ap.init.authMethods?.length) controller?.noteSignedIn();
-      await this.configure(s, ctx, label);
+      const agent = ap;
+      s = await this.whilePreparing(agent, async () => {
+        let ready: AcpSession;
+        try {
+          ready = await this.session(ctx, agent, label);
+        } catch (e) {
+          if (!isAuthError(agent, e) || !(await this.autoAuthenticate(agent, provider))) throw e;
+          ready = await this.session(ctx, agent, label);
+        }
+        if (agent.init.authMethods?.length) controller?.noteSignedIn();
+        await this.configure(ready, ctx, label);
+        return ready;
+      });
     } catch (e) {
       if (ctx.signal.aborted) return { status: 'interrupted' };
       if (isAuthError(ap, e)) return this.authFailure(ap!, label, controller);
@@ -1383,7 +1468,13 @@ export class AcpEngine implements Engine {
     await this.closeText(t);
     await this.closeReasoning(t);
     for (const f of t.followers.values()) f.stop();
-    for (const e of t.tools.values()) if (e.terminalIds.length) await ctx.update(e.item);
+    for (const e of t.tools.values()) {
+      if (e.outputTimer) clearTimeout(e.outputTimer);
+      e.outputTimer = undefined;
+      if (!e.terminalIds.length) continue;
+      this.composeOutput(e);
+      await ctx.update(e.item);
+    }
     if (s.turn === t) s.turn = undefined;
     // The idle clock starts when the agent stops working, not when it was asked.
     if (!ap.exited) this.touch(ap);
@@ -1462,6 +1553,13 @@ export class AcpEngine implements Engine {
       if (!others) {
         console.warn(`[acp] ${s.proc.label} did not stop after cancellation; restarting it`);
         this.kill(s.proc);
+      } else {
+        // The process stays for the other conversations, but this session is still busy with the
+        // old prompt: it is dropped, so the next message neither waits for that prompt nor gets
+        // its late updates. The next turn starts a new session from the transcript.
+        this.forget(s);
+        t.ctx.setEngineState({ acpSessionId: undefined });
+        if (s.proc.init.agentCapabilities?.sessionCapabilities?.close) void s.proc.peer.request('session/close', { sessionId: s.id }, 10_000).catch(() => {});
       }
       t.abandon?.();
     }, this.opts.cancelGraceMs);
@@ -1529,8 +1627,10 @@ export class AcpEngine implements Engine {
     // An agent started before the terminal sign-in may still hold the old credentials.
     const { ap } = await this.ensureFor(agent, { fresh: !!cur && !!this.controllers.get(agent)?.loginOpenedSince(cur.startedAt) });
     try {
-      const res = await ap.peer.request<AcpSessionResponse>('session/new', { cwd: dataDir('runtime'), mcpServers: [] }, this.opts.sessionTimeoutMs);
-      if (res?.sessionId && ap.init.agentCapabilities?.sessionCapabilities?.close) await ap.peer.request('session/close', { sessionId: res.sessionId }, 10_000).catch(() => {});
+      await this.whilePreparing(ap, async () => {
+        const res = await ap.peer.request<AcpSessionResponse>('session/new', { cwd: dataDir('runtime'), mcpServers: [] }, this.opts.sessionTimeoutMs);
+        if (res?.sessionId && ap.init.agentCapabilities?.sessionCapabilities?.close) await ap.peer.request('session/close', { sessionId: res.sessionId }, 10_000).catch(() => {});
+      });
       return true;
     } catch (e) {
       if (isAuthError(ap, e)) return false;

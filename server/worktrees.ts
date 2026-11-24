@@ -370,8 +370,14 @@ export class Worktrees {
         this.store.putWorkspace(ws);
         return ws;
       };
-      if (fs.existsSync(info.root)) return done();
+      if (fs.existsSync(info.root)) {
+        // Still a checkout of its own (a drive that was away is back): nothing to make.
+        const own = await git(info.root, ['rev-parse', '--show-toplevel']);
+        if (own.code === 0 && normPath(own.out.trim()) === normPath(info.root)) return done();
+      }
       const top = await this.topOf(this.parentOf(ws));
+      // What a deletion that failed half-way left behind (see `bringBack`) is cleared first.
+      if (fs.existsSync(info.root)) await this.deleteFolder(info.root, top);
       const snap = info.snapshot && (await git(top, ['cat-file', '-e', `${info.snapshot}^{commit}`])).code === 0 ? info.snapshot : undefined;
       let start = snap ? (await must(top, ['rev-parse', `${snap}^`])).out.trim() : info.baseCommit;
       if ((await git(top, ['cat-file', '-e', `${start}^{commit}`])).code !== 0) start = (await must(top, ['rev-parse', 'HEAD'])).out.trim();
@@ -415,7 +421,7 @@ export class Worktrees {
    * `discard` drops the changes instead (an untouched conversation going back). Nothing changes
    * on either side when the changes do not apply cleanly.
    */
-  bringBack(ws: Workspace, opts: { discard?: boolean } = {}): Promise<{ applied: boolean }> {
+  bringBack(ws: Workspace, opts: { discard?: boolean } = {}): Promise<{ applied: boolean; warnings?: string[] }> {
     const info = ws.worktree;
     if (!info) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
     return this.serial(info.parentId, async () => {
@@ -436,10 +442,16 @@ export class Worktrees {
         }
       }
       const parent = this.store.workspaces.get(info.parentId);
-      await this.deleteFolder(info.root, parent ? top : null);
+      // The changes are in the local checkout now: a folder that cannot be deleted (a file held
+      // open on Windows) must not undo the hand-off, or it would be applied a second time. It is
+      // tried again at start-up (see `tidy`).
+      const warnings: string[] = [];
+      await this.deleteFolder(info.root, parent ? top : null).catch((e) => {
+        warnings.push(`The worktree folder could not be deleted (${info.root}): ${errMessage(e)}`);
+      });
       ws.worktree = { ...info, removedAt: now(), removedWhy: 'handoff', snapshot: snap };
       this.store.putWorkspace(ws);
-      return { applied };
+      return warnings.length ? { applied, warnings } : { applied };
     });
   }
 
@@ -481,6 +493,15 @@ export class Worktrees {
       const used = [...this.store.sessions.values()].some((s) => s.workspaceId === w.id || s.worktreeId === w.id);
       if (!used) await this.discard(w).catch(() => {});
       else if (!w.worktree.removedAt && !fs.existsSync(w.worktree.root)) this.markMissing(w);
+      else if (w.worktree.removedAt && w.worktree.removedWhy !== 'missing' && fs.existsSync(w.worktree.root)) {
+        // Removed, but its folder could not be deleted then (see `bringBack`): another try.
+        const info = w.worktree;
+        await this.serial(info.parentId, async () => {
+          const parent = this.store.workspaces.get(info.parentId);
+          const top = parent && fs.existsSync(parent.path) ? await repoRoot(parent.path) : null;
+          await this.deleteFolder(info.root, top);
+        }).catch((e) => console.error('[worktree] could not delete', info.root, errMessage(e)));
+      }
     }
     await this.enforceLimit(busy);
   }

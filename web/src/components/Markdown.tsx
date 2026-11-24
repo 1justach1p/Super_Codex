@@ -1,12 +1,13 @@
 import { Check, Copy } from 'lucide-react';
 import { marked } from 'marked';
 import type { Token, Tokens } from 'marked';
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import { highlight, resolveLang } from '../highlight.ts';
 import { useT } from '../i18n/index.ts';
 import { actions } from '../store.ts';
-import { copyText, cx } from '../util.ts';
+import { useCopy } from '../ui.tsx';
+import { cx } from '../util.ts';
 import { MediaEmbed, mediaKind } from './Media.tsx';
 
 // Markdown is rendered from marked's token tree straight to React elements — no HTML strings
@@ -19,28 +20,21 @@ const FILE_REF = /^(?!https?:)(?:\.{0,2}[\\/])?[\w@.\-]+(?:[\\/][\w@.\-]+)*\.[A-
 
 function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   const t = useT();
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopy();
   const html = useMemo(() => highlight(code, lang), [code, lang]);
   const label = (lang ?? '').trim().split(/\s+/)[0];
   return (
     <div className="md-code">
       <div className="md-code-head">
         <span className="md-code-lang">{label || (resolveLang(lang) ? lang : 'text')}</span>
-        <button
-          type="button"
-          className="md-code-copy"
-          title={t('md.copyCode')}
-          onClick={() =>
-            void copyText(code).then((ok) => {
-              if (!ok) return;
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
-            })
-          }
-        >
+        <button type="button" className={cx('md-code-copy', copied && 'copied')} title={copied ? undefined : t('md.copyCode')} aria-label={t('md.copyCode')} onClick={() => copy(code)}>
           <span className={cx('swap', copied && 'on')}>
             <Copy size={13} strokeWidth={1.8} />
             <Check size={13} strokeWidth={2.2} />
+          </span>
+          {/* "Copied" slides in beside the check, as GitHub's code blocks do. */}
+          <span className="md-code-copied" aria-hidden>
+            {t('common.copied')}
           </span>
         </button>
       </div>
@@ -74,7 +68,8 @@ function inline(tokens: Token[] | undefined, keyPrefix = ''): ReactNode[] {
         out.push(<del key={key}>{inline((tok as Tokens.Del).tokens, `${key}.`)}</del>);
         break;
       case 'codespan': {
-        const text = decode((tok as Tokens.Codespan).text);
+        // The code as written (marked leaves escaping to its renderer): `&lt;` stays `&lt;`.
+        const text = (tok as Tokens.Codespan).text;
         if (FILE_REF.test(text) && text.length < 200) {
           const file = text.replace(/:\d+(?:[-:]\d+)?$/, '');
           out.push(
@@ -133,13 +128,16 @@ function inline(tokens: Token[] | undefined, keyPrefix = ''): ReactNode[] {
               {im.text || im.href}
             </a>
           ) : (
-            <span key={key}>{im.text}</span>
+            <span key={key}>{im.text || im.href}</span>
           ),
         );
         break;
       }
       case 'html':
         out.push(decode((tok as Tokens.HTML).text ?? (tok as Tokens.HTML).raw));
+        break;
+      case 'checkbox':
+        // A task-list marker (loose lists): the list item draws its own box.
         break;
       default:
         out.push('raw' in tok ? (tok as { raw: string }).raw : '');
@@ -160,6 +158,8 @@ function decode(s: string): string {
 function block(tok: Token, key: string): ReactNode {
   switch (tok.type) {
     case 'space':
+    // A task-list marker (tight lists): the list item draws its own box.
+    case 'checkbox':
       return null;
     case 'heading': {
       const h = tok as Tokens.Heading;

@@ -315,7 +315,8 @@
 }
 .msg-user:hover .msg-user-foot,
 .msg-user:focus-within .msg-user-foot,
-.msg-user-foot:has([aria-expanded="true"]) {
+.msg-user-foot:has([aria-expanded="true"]),
+.msg-user-foot:has(.copied) {
   opacity: 1;
   transform: none;
 }
@@ -582,14 +583,18 @@
   font-family: var(--font-mono);
 }
 .md-code-copy {
-  width: 24px;
+  min-width: 24px;
   height: 22px;
+  padding: 0 5px;
   border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--text-3);
-  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) var(--ease-out);
+}
+.md-code-copy:active {
+  transform: scale(0.94);
 }
 .md-code-copy:hover {
   background: var(--bg-hover);
@@ -668,6 +673,52 @@
 .swap.on > svg:last-child {
   opacity: 1;
   transform: none;
+}
+
+/* A copy that landed: the check (above), a green tint, and "Copied" popping up over the button. */
+.icon-btn.copied,
+.icon-btn.copied:hover:not(:disabled) {
+  color: var(--green);
+  background: var(--green-bg);
+}
+.copy-tip {
+  position: absolute;
+  bottom: calc(100% + 5px);
+  left: 50%;
+  z-index: 5;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 4px) scale(0.9);
+  transition: opacity var(--t-fast) ease, transform var(--t-med) var(--ease-spring);
+}
+.copy-btn.copied .copy-tip {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+.md-code-copy.copied,
+.md-code-copy.copied:hover {
+  color: var(--green);
+}
+.md-code-copied {
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  white-space: nowrap;
+  font-size: 11.5px;
+  transition: max-width var(--t-med) var(--ease-out), opacity var(--t-fast) ease, margin var(--t-med) var(--ease-out);
+}
+.md-code-copy.copied .md-code-copied {
+  max-width: 90px;
+  margin-left: 5px;
+  opacity: 1;
 }
 
 /* ───────────── Tool rows ───────────── */
@@ -1299,6 +1350,28 @@
   opacity: 1;
   transform: none;
 }
+/* A running call: its row, and the button that stops it alone. */
+.pill-card-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+.pill-card-item > .pill-card-row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pill-card-stop {
+  flex: none;
+  margin-top: 3px;
+  color: var(--text-3);
+}
+.pill-card-stop:hover:not(:disabled) {
+  color: var(--stop);
+}
+.pill-card-stop svg {
+  fill: currentColor;
+  border-radius: 2px;
+}
 .pill-card-file {
   flex: 0 1 auto;
   min-width: 20px;
@@ -1602,6 +1675,15 @@
 }
 .send-btn.stop svg {
   border-radius: 2.5px;
+}
+/* While the agent works: "after this turn" beside "into this turn", quieter than it. */
+.send-btn.later {
+  background: transparent;
+  color: var(--text-2);
+  box-shadow: inset 0 0 0 1.5px var(--border-strong);
+}
+.send-btn.later:hover:not(:disabled) {
+  color: var(--text);
 }
 
 /* One slot, three faces: voice (empty and idle) ↔ send (text typed) ↔ stop (running). */
@@ -3020,6 +3102,193 @@ button.attach-thumb:focus-visible {
   width: 1px;
   height: 16px;
   background: var(--border-strong);
+}
+.sel-reply button.copied {
+  color: var(--green);
+}
+.sel-reply button.copied svg {
+  animation: copy-pop var(--t-slow) var(--ease-spring);
+}
+@keyframes copy-pop {
+  from {
+    transform: scale(0.4) rotate(-30deg);
+    opacity: 0;
+  }
+}
+
+/* The reply box beside a selected passage (or a quote card): the passage, a field, Add / Send. */
+.reply-box {
+  position: fixed;
+  z-index: 710;
+  width: min(440px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 10px 9px 12px;
+  border-radius: 12px;
+  background: var(--bg-pop);
+  box-shadow: var(--shadow-pop), inset 0 0 0 1px var(--border-strong);
+  transform-origin: var(--origin, top left);
+  animation: pop-in var(--t-med) var(--ease-out) backwards;
+}
+.reply-box-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.reply-box-head .icon-btn {
+  margin: -3px -3px 0 0;
+  color: var(--text-3);
+}
+.reply-box-quote {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 1px 0 1px 9px;
+  border-left: 2px solid var(--text-3);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.reply-box-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  outline: 0;
+  resize: none;
+  background: var(--bg-input);
+  box-shadow: inset 0 0 0 1px var(--border-input);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.45;
+  overflow-y: auto;
+  transition: box-shadow var(--t-fast) ease;
+}
+.reply-box-input:focus {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.reply-box-input::placeholder {
+  color: var(--text-3);
+}
+.reply-box-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.reply-key {
+  margin-left: 2px;
+  font-size: 11px;
+  font-weight: 400;
+  opacity: 0.62;
+}
+
+/* Quotes waiting above the message field (Reply), one per line. */
+.quote-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 4px 4px;
+}
+.quote-chip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 8px;
+  background: var(--bg-active);
+  animation: pill-in var(--t-slow) var(--ease-spring) backwards;
+}
+.quote-chip-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 4px 0 9px;
+  border-radius: 8px 0 0 8px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: left;
+  transition: color var(--t-fast) ease;
+}
+.quote-chip-body:not(:disabled):hover {
+  color: var(--text);
+}
+.quote-chip-body:disabled {
+  cursor: default;
+}
+.quote-chip-body > svg {
+  color: var(--text-3);
+}
+.quote-chip-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-chip-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+.quote-chip-x {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-right: 2px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+.quote-chip-x:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* A sent message's quotes (Reply): a quiet block over what was written, a few lines of it. */
+.bubble-quote {
+  margin: 0 0 8px;
+  padding: 1px 0 1px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--text) 38%, transparent);
+  color: color-mix(in srgb, var(--text) 72%, transparent);
+  font-size: 0.93em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
+}
+.bubble-quote.open {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: none;
+}
+.bubble-text + .bubble-quote {
+  margin-top: 12px;
+}
+.bubble-quote:last-child {
+  margin-bottom: 0;
 }
 
 /* A conversation referenced in a message (`@` a chat): a chip that opens it. */

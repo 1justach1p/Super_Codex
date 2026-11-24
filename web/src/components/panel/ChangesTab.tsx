@@ -31,16 +31,29 @@ function DiffPane({ ws, path, entry, prefix }: { ws: Workspace; path: string; en
   const { name, dir } = splitName(path);
   const wsPath = repoToWs(path, prefix);
   const deleted = entry ? statusOf(entry.status).letter === 'D' : false;
+  // A renamed file is diffed against its old path, so the diff shows the edit, not a whole new file.
+  const from = entry?.renamedFrom;
 
+  // Only the latest request may fill the pane: an older answer arriving late is dropped.
+  const seq = useRef(0);
+  useEffect(
+    () => () => {
+      seq.current++;
+    },
+    [],
+  );
   const load = useCallback(async () => {
+    const my = ++seq.current;
     try {
-      const r = await api.gitDiff(ws.id, path);
+      const r = await api.gitDiff(ws.id, path, false, from);
+      if (my !== seq.current) return;
       setDiff(r.diff);
       setError(null);
     } catch (e) {
+      if (my !== seq.current) return;
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [ws.id, path]);
+  }, [ws.id, path, from]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -128,7 +141,8 @@ export function ChangesTab({ ws }: { ws: Workspace }) {
     const { name } = splitName(f.path);
     actions.confirm({
       title: t('changes.discardTitle', { name }),
-      message: t(f.status === '??' ? 'changes.discardUntracked' : 'changes.discardText'),
+      // An untracked or newly added (staged) file is deleted by discarding it.
+      message: t(f.status === '??' || f.status.startsWith('A') ? 'changes.discardUntracked' : 'changes.discardText'),
       confirmLabel: t('changes.discard'),
       danger: true,
       onConfirm: async () => {

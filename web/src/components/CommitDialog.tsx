@@ -16,7 +16,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? (e.message === 'NETWORK
 
 function DiffPreview({ workspaceId, file, cache }: { workspaceId: string; file: GitFileStatus | undefined; cache: Map<string, string> }) {
   const t = useT();
-  const key = file ? `${file.path}|${file.status}|${file.added}|${file.removed}` : '';
+  const key = file ? `${file.path}|${file.renamedFrom ?? ''}|${file.status}|${file.added}|${file.removed}` : '';
   const [diff, setDiff] = useState<string | null>(() => (key ? (cache.get(key) ?? null) : null));
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -29,7 +29,8 @@ function DiffPreview({ workspaceId, file, cache }: { workspaceId: string; file: 
     }
     setDiff(null);
     let live = true;
-    api.gitDiff(workspaceId, file.path).then(
+    // A renamed file is diffed against its old path, so the diff shows the edit, not a whole new file.
+    api.gitDiff(workspaceId, file.path, false, file.renamedFrom).then(
       (r) => {
         cache.set(key, r.diff);
         if (live) setDiff(r.diff);
@@ -74,6 +75,10 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const errRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => actions.modal(null), []);
+  /** After the commit: close only this dialog, never one opened meanwhile. */
+  const closeDone = () => {
+    if (useStore.getState().modal?.type === 'commit') close();
+  };
 
   useEffect(() => {
     let alive = true;
@@ -135,7 +140,7 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
       const r = await api.gitCommit(workspaceId, message.trim(), { files: scope(), push });
       toast(t(r.pushed ? 'commit.donePushed' : 'commit.done', { hash: r.hash }), 'success');
       void actions.refreshGit(workspaceId);
-      close();
+      closeDone();
     } catch (e) {
       const text = errText(e);
       setGitErr(text === 'NETWORK' ? t('err.network') : text);
@@ -171,6 +176,15 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
 
   const loading = !status && !loadErr;
   const empty = status && (!status.isRepo || !files.length);
+  const errorBox = gitErr ? (
+    <div className="cm-error" role="alert" ref={errRef}>
+      <div className="cm-error-title">
+        <TriangleAlert size={13} strokeWidth={2} />
+        {t('commit.failed')}
+      </div>
+      <pre className="mono">{gitErr}</pre>
+    </div>
+  ) : null;
 
   let body: React.ReactNode;
   if (loading)
@@ -180,7 +194,14 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
       </div>
     );
   else if (loadErr && !status) body = <EmptyState icon={TriangleAlert} title={t('commit.loadError')} text={loadErr} />;
-  else if (empty) body = <EmptyState icon={CircleCheck} title={status?.isRepo ? t('commit.cleanTitle') : t('git.noRepo')} text={status?.isRepo ? t('commit.cleanText') : t('changes.noRepoText')} />;
+  else if (empty)
+    body = (
+      <>
+        <EmptyState icon={CircleCheck} title={status?.isRepo ? t('commit.cleanTitle') : t('git.noRepo')} text={status?.isRepo ? t('commit.cleanText') : t('changes.noRepoText')} />
+        {/* A commit that went through before its push failed leaves the tree clean: the failure must stay in view. */}
+        {errorBox ? <div className="cm-msg">{errorBox}</div> : null}
+      </>
+    );
   else
     body = (
       <>
@@ -288,15 +309,7 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
               )}
             </div>
           ) : null}
-          {gitErr ? (
-            <div className="cm-error" role="alert" ref={errRef}>
-              <div className="cm-error-title">
-                <TriangleAlert size={13} strokeWidth={2} />
-                {t('commit.failed')}
-              </div>
-              <pre className="mono">{gitErr}</pre>
-            </div>
-          ) : null}
+          {errorBox}
         </div>
       </>
     );
@@ -311,7 +324,9 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
       ) : null}
       <span className="grow" />
       {!isMobile && !empty && status ? <span className="cm-hint dimmer">{t('commit.shortcut', { key: modKey })}</span> : null}
-      <Button onClick={close}>{t('common.cancel')}</Button>
+      <Button onClick={close} disabled={!!busy}>
+        {t('common.cancel')}
+      </Button>
       {!empty && status ? (
         <div className="cm-split">
           <Button variant="primary" icon={GitCommitHorizontal} busy={!!busy} disabled={!canCommit} onClick={() => void commit(false)}>
@@ -337,7 +352,8 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
           {ws ? <span className="cm-title-ws">{ws.name}</span> : null}
         </span>
       }
-      onClose={close}
+      // While git works the dialog stays: its outcome (a failed push especially) is shown here.
+      onClose={busy ? () => {} : close}
       width={920}
       className={cx('cm', isMobile && 'cm-mobile')}
       bare

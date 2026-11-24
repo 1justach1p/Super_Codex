@@ -13,7 +13,7 @@ import { oneLine } from '../../util.ts';
 import { ConvBuilder } from '../builder.ts';
 import { changeDiffs, commandText, describeGeneric, displayCommand, parseTodos, patchDiffs, patchTitle, stripOutputHeader } from '../describe.ts';
 import type { Candidate, ImportEnv, Importer, NImage, NRow, NTool, ParsedConversation, SessionMeta } from '../types.ts';
-import { envDir, existsSync, headLines, imageFromDataUrl, isWrappedInTag, num, parseArgs, parseJson, readLines, sniffType, str, titleLine, toMs, walkFiles } from '../util.ts';
+import { envDir, existsSync, headLines, imageFromDataUrl, isCompressedName, isWrappedInTag, num, parseArgs, parseJson, readLines, sniffType, str, titleLine, toMs, walkFiles, zstdContentSize, zstdFrames } from '../util.ts';
 
 const INJECTED_PREFIXES = ['# AGENTS.md instructions', '<environment_context>', '<user_instructions>', '<turn_aborted>', '<permissions instructions>', '<collaboration_mode>'];
 const IDE_PREFIX = '# Context from my IDE setup:';
@@ -151,6 +151,25 @@ interface Pending {
   flavor: 'exec' | 'shell' | 'patch' | 'mcp' | 'other';
   cmds: string[];
   recs: Rec[];
+  /** `patch_apply_end` reported a failure (usually before the call's output). */
+  failed?: boolean;
+}
+
+/** Add a structured record to a call; the same item reported twice (`exec_command_end` and `item_completed`) is merged. */
+function addRec(pend: Pending, rec: Rec): void {
+  const prev = rec.id ? pend.recs.find((r) => r.k === rec.k && r.id === rec.id) : undefined;
+  if (!prev) {
+    pend.recs.push(rec);
+    return;
+  }
+  if (prev.k === 'cmd' && rec.k === 'cmd') {
+    prev.exitCode ??= rec.exitCode;
+    prev.durationMs ??= rec.durationMs;
+    prev.cwd ??= rec.cwd;
+    if (!prev.command && rec.command) prev.command = rec.command;
+    if (!prev.output && rec.output) prev.output = rec.output;
+    if (prev.status === 'completed' && rec.status !== 'completed') prev.status = rec.status;
+  }
 }
 
 function mcpText(result: any): string {
@@ -467,7 +486,7 @@ export class CodexParser {
     if (!rec) return;
     const direct = this.pending.get(rec.id);
     if (direct) {
-      direct.recs.push(rec);
+      addRec(direct, rec);
       return;
     }
     const done = this.finished.get(rec.id);
@@ -496,7 +515,7 @@ export class CodexParser {
     } else if (rec.k === 'file') target = this.openOf(['patch']) ?? this.openOf(['exec']);
     else if (rec.k === 'mcp') target = this.openOf(['exec']);
     else target = [...this.pending.values()].pop();
-    if (target) target.recs.push(rec);
+    if (target) addRec(target, rec);
     else this.b.row({ ...this.rowOf(rec, ts) });
   }
 
@@ -507,12 +526,13 @@ export class CodexParser {
 
   private output(callId: string, raw: unknown, ts?: number): void {
     const text = outputText(raw);
-    const pend = this.pending.get(callId);
+    // Repeated call ids are registered as `id_`…: the call still waiting for this id.
+    const pend = this.pending.get(callId) ?? this.pending.get(this.b.resolveId(callId) ?? callId);
     if (!pend) {
       this.b.result(callId, { output: text }, ts);
       return;
     }
-    this.pending.delete(callId);
+    this.pending.delete(pend.tool.callId);
     this.finished.set(callId, pend);
     this.finishCall(pend, text, ts);
   }
@@ -549,7 +569,7 @@ export class CodexParser {
         r.title = patchTitle(diffs, this.cwd ?? '') || tool.title;
       }
       if (files.some((f) => f.status !== 'completed')) status = files.find((f) => f.status !== 'completed')!.status;
-      if (/^\s*(apply_patch verification failed|patch rejected|Failed to apply patch)/i.test(text ?? '')) status = 'failed';
+      if (pend.failed || /^\s*(apply_patch verification failed|patch rejected|Failed to apply patch)/i.test(text ?? '')) status = 'failed';
     } else if (pend.flavor === 'mcp') {
       const m = mcps[0];
       if (m) {
@@ -614,7 +634,12 @@ export class CodexParser {
       case 'patch_apply_end': {
         const id = str(p.call_id) ?? '';
         const pend = this.pending.get(id) ?? this.finished.get(id);
-        if (pend && p.success === false) pend.tool.status = 'failed';
+        if (pend && p.success === false) {
+          // Kept through `finishCall`, which otherwise derives the status from the output text alone.
+          pend.failed = true;
+          pend.tool.status = 'failed';
+          pend.tool.isError = true;
+        }
         return;
       }
       case 'error':
@@ -627,7 +652,7 @@ export class CodexParser {
 
   private attach(rec: Rec): void {
     const pend = this.pending.get(rec.id);
-    if (pend) pend.recs.push(rec);
+    if (pend) addRec(pend, rec);
     else {
       const done = this.finished.get(rec.id);
       if (done && rec.k === 'cmd' && !done.tool.rows) {
@@ -688,25 +713,19 @@ export async function parseCodexLines(lines: AsyncIterable<string>): Promise<Par
 
 /** Decompressed size of a rollout (zstd frame header when it records it). */
 async function rawSize(file: string): Promise<number> {
-  if (!file.endsWith('.zst')) return (await fsp.stat(file)).size;
-  const fh = await fsp.open(file, 'r');
-  try {
-    const head = Buffer.alloc(18);
-    await fh.read(head, 0, 18, 0);
-    if (head.readUInt32LE(0) === 0xfd2fb528) {
-      const fhd = head[4];
-      const fcs = fhd >> 6;
-      const single = (fhd >> 5) & 1;
-      const dict = [0, 1, 2, 4][fhd & 3];
-      const at = 5 + (single ? 0 : 1) + dict;
-      if (fcs === 3) return Number(head.readBigUInt64LE(at));
-      if (fcs === 2) return head.readUInt32LE(at);
-      if (fcs === 1) return head.readUInt16LE(at) + 256;
-      if (single) return head[at];
+  if (!isCompressedName(file)) return (await fsp.stat(file)).size;
+  // Every frame's recorded size (a rollout may be many frames appended over time).
+  const frames = zstdFrames(await fsp.readFile(file));
+  let total = 0;
+  for (const f of frames) {
+    const n = zstdContentSize(f);
+    if (n === undefined) {
+      total = -1;
+      break;
     }
-  } finally {
-    await fh.close();
+    total += n;
   }
+  if (frames.length && total >= 0) return total;
   let n = 0;
   for await (const line of readLines(file)) n += Buffer.byteLength(line) + 1;
   return n;

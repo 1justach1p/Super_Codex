@@ -11,7 +11,7 @@ import { actions, activeWorkspaceId, allModels, projectOf, reportError, resolveM
 import type { ModelChoice } from '../../store.ts';
 import { Button, Collapse, EmptyState, Field, Modal, Segmented, Switch } from '../../ui.tsx';
 import { cx, modelLabel, providerName } from '../../util.ts';
-import { describeTrigger, nextRunOf, parseHHMM, putScheduleLocal, relative, shortDateTime, weekOrder, weekdayName } from './common.tsx';
+import { describeTrigger, nextRunOf, parseHHMM, putScheduleLocal, relative, shortDateTime, useHostTimeZone, weekOrder, weekdayName, zonedParts, zonedTime } from './common.tsx';
 
 type TriggerType = Schedule['trigger']['type'];
 type Unit = 'minutes' | 'hours';
@@ -31,7 +31,7 @@ interface Form {
   unit: Unit;
   time: string;
   days: number[];
-  /** `YYYY-MM-DDTHH:MM`, local time, as used by `<input type="datetime-local">`. */
+  /** `YYYY-MM-DDTHH:MM` on the host's clock (this device's when unknown), as used by `<input type="datetime-local">`. */
   at: string;
   enabled: boolean;
 }
@@ -39,9 +39,15 @@ interface Form {
 type Errors = Partial<Record<'workspace' | 'prompt' | 'trigger', string>>;
 
 const pad = (n: number) => String(n).padStart(2, '0');
-function toLocalInput(ts: number): string {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+/** `ts` as a datetime-local value on the clock of `tz` (this device's when undefined). */
+function toLocalInput(ts: number, tz?: string): string {
+  const p = zonedParts(ts, tz);
+  return `${p.y}-${pad(p.mo + 1)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}`;
+}
+/** A datetime-local value read on the clock of `tz`; NaN when it is not one. */
+function fromLocalInput(v: string, tz?: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(v);
+  return m ? zonedTime(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), tz) : NaN;
 }
 const refKey = (r: { providerId: ID; modelId: string } | null | undefined) => (r ? `${r.providerId}|${r.modelId}` : '');
 function parseRef(v: string) {
@@ -49,10 +55,10 @@ function parseRef(v: string) {
   return i > 0 ? { providerId: v.slice(0, i), modelId: v.slice(i + 1) } : null;
 }
 
-function initialForm(s: Schedule | undefined, defaultWs: ID): Form {
-  const tomorrow = new Date();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  tomorrow.setHours(9, 0, 0, 0);
+function initialForm(s: Schedule | undefined, defaultWs: ID, tz?: string): Form {
+  // Dates and weekdays are the host's: that is the clock the timetable runs on.
+  const today = zonedParts(Date.now(), tz);
+  const tomorrow = zonedTime(today.y, today.mo, today.d + 1, 9, 0, tz);
   const base: Form = {
     name: '',
     workspaceId: defaultWs,
@@ -64,8 +70,8 @@ function initialForm(s: Schedule | undefined, defaultWs: ID): Form {
     every: '1',
     unit: 'hours',
     time: '09:00',
-    days: [new Date().getDay()],
-    at: toLocalInput(tomorrow.getTime()),
+    days: [today.wd],
+    at: toLocalInput(tomorrow, tz),
     enabled: true,
   };
   if (!s) return base;
@@ -79,12 +85,12 @@ function initialForm(s: Schedule | undefined, defaultWs: ID): Form {
   else if (tr.type === 'weekly') {
     f.time = tr.time;
     f.days = [...tr.days];
-  } else f.at = toLocalInput(tr.at);
+  } else f.at = toLocalInput(tr.at, tz);
   return f;
 }
 
 /** The trigger described by the form, or an error message key. */
-function buildTrigger(f: Form): Schedule['trigger'] | { error: string } {
+function buildTrigger(f: Form, tz?: string): Schedule['trigger'] | { error: string } {
   switch (f.type) {
     case 'interval': {
       const n = Number(f.every);
@@ -98,7 +104,7 @@ function buildTrigger(f: Form): Schedule['trigger'] | { error: string } {
       if (!f.days.length) return { error: 'schedule.err.days' };
       return { type: 'weekly', days: [...f.days].sort(), time: f.time };
     case 'once': {
-      const at = f.at ? new Date(f.at).getTime() : NaN;
+      const at = f.at ? fromLocalInput(f.at, tz) : NaN;
       return Number.isFinite(at) ? { type: 'once', at } : { error: 'schedule.err.once' };
     }
   }
@@ -122,14 +128,18 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
   const models = useMemo(() => allModels(providers), [providers]);
   const hints = useProviderHints();
   const close = () => actions.modal(null);
+  // Timetables run on the host's clock; this device's zone stands in until the server says.
+  const hostTz = useHostTimeZone();
 
   const [form, setForm] = useState<Form>(() => {
     const st = useStore.getState();
-    return initialForm(existing, projectOf(st.workspaces, activeWorkspaceId(st))?.id ?? topWorkspaces(st.workspaces)[0]?.id ?? '');
+    return initialForm(existing, projectOf(st.workspaces, activeWorkspaceId(st))?.id ?? topWorkspaces(st.workspaces)[0]?.id ?? '', hostTz);
   });
   const [original] = useState(form);
   const [errors, setErrors] = useState<Errors>({});
   const [busy, setBusy] = useState(false);
+  // Enter / Ctrl+Enter submit the form even while the Save button is disabled: one request at a time.
+  const savingRef = useRef(false);
   const wsRef = useRef<HTMLSelectElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const whenRef = useRef<HTMLDivElement>(null);
@@ -157,9 +167,12 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
     return mc ? modelLabel(mc.model, mc.ref.modelId) : '';
   })();
 
-  const trig = buildTrigger(form);
+  const trig = buildTrigger(form, hostTz);
   const valid = !('error' in trig);
-  const next = valid ? nextRunOf(trig, existing && JSON.stringify(existing.trigger) === JSON.stringify(trig) ? existing.lastRunAt : undefined) : undefined;
+  const next = valid ? nextRunOf(trig, existing && JSON.stringify(existing.trigger) === JSON.stringify(trig) ? existing.lastRunAt : undefined, Date.now(), hostTz) : undefined;
+  // Times entered here are read on the host's clock; name that zone (this device's when the host's is unknown).
+  const wallClock = !('error' in trig) && trig.type !== 'interval';
+  const shownTz = hostTz ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
 
   const validate = (): Errors => {
     const e: Errors = {};
@@ -172,6 +185,7 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
   };
 
   const save = async () => {
+    if (savingRef.current) return;
     const e = validate();
     setErrors(e);
     if (e.workspace) return wsRef.current?.focus();
@@ -190,6 +204,7 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
       enabled: form.enabled,
       trigger: trig,
     };
+    savingRef.current = true;
     setBusy(true);
     try {
       const out = existing ? await api.updateSchedule(existing.id, payload) : await api.createSchedule(payload);
@@ -198,6 +213,7 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
       close();
     } catch (err) {
       reportError(err);
+      savingRef.current = false;
       setBusy(false);
     }
   };
@@ -354,7 +370,7 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
               ) : form.type === 'once' ? (
                 <label className="sch-inline">
                   <span className="sch-word">{t('schedule.dateTime')}</span>
-                  <input className="input sch-dt tnum" type="datetime-local" value={form.at} min={toLocalInput(Date.now())} onChange={(e) => set('at', e.target.value, 'trigger')} />
+                  <input className="input sch-dt tnum" type="datetime-local" value={form.at} min={toLocalInput(Date.now(), hostTz)} onChange={(e) => set('at', e.target.value, 'trigger')} />
                 </label>
               ) : (
                 <>
@@ -381,11 +397,12 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
               {errors.trigger ? (
                 <FieldError text={errors.trigger} />
               ) : valid ? (
-                <span key={`${describeTrigger(trig)}|${next ?? ''}`} className="vw-swap sch-preview-text">
+                <span key={`${describeTrigger(trig, hostTz)}|${next ?? ''}`} className="vw-swap sch-preview-text" title={wallClock && shownTz ? t(hostTz ? 'schedule.tzHost' : 'schedule.tzHint', { tz: shownTz }) : undefined}>
                   <CalendarClock size={13} strokeWidth={1.9} />
                   <span>
-                    <strong>{describeTrigger(trig)}</strong>
-                    <span className="dimmer"> · {next ? t('schedule.preview', { when: `${shortDateTime(next)} (${relative(next, Date.now(), 'future')})` }) : t('schedule.previewNone')}</span>
+                    <strong>{describeTrigger(trig, hostTz)}</strong>
+                    <span className="dimmer"> · {next ? t('schedule.preview', { when: `${shortDateTime(next, hostTz)} (${relative(next, Date.now(), 'future')})` }) : t('schedule.previewNone')}</span>
+                    {wallClock && shownTz ? <span className="dimmer"> · {shownTz}</span> : null}
                   </span>
                 </span>
               ) : null}

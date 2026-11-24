@@ -148,28 +148,32 @@ export class AccountCredentials {
           }
         }
         try {
-          tokens = client.vendor === 'claude'
-            ? await refreshClaudeOAuth(config!, tokens.refreshToken, settings)
-            : await this.oauth.refresh(client, tokens, settings);
-        } catch (error) {
-          const needsConsent = client.vendor === 'chatgpt' && error instanceof HttpError && error.code === 'OAUTH_SCOPE';
-          const relink = (error instanceof OAuthTokenError || error instanceof ClaudeRefreshError) && error.requiresRelink;
-          if (relink || needsConsent) {
-            await this.save({ ...account, tokens: undefined, needsConsent, refreshOnHold: undefined });
-            throw authError();
+          try {
+            tokens = client.vendor === 'claude'
+              ? await refreshClaudeOAuth(config!, tokens.refreshToken, settings)
+              : await this.oauth.refresh(client, tokens, settings);
+          } catch (error) {
+            const needsConsent = client.vendor === 'chatgpt' && error instanceof HttpError && error.code === 'OAUTH_SCOPE';
+            const relink = (error instanceof OAuthTokenError || error instanceof ClaudeRefreshError) && error.requiresRelink;
+            if (relink || needsConsent) {
+              await this.save({ ...account, tokens: undefined, needsConsent, refreshOnHold: undefined });
+              throw authError();
+            }
+            // A generic failure after a Claude request may have consumed its token.
+            if (config && !(error instanceof ClaudeRefreshError)) throw authError();
+            const delay = error instanceof ClaudeRefreshError ? error.retryAfterMs : undefined;
+            if (config) await this.save({ ...account, refreshRetryAt: delay ? Date.now() + delay : undefined });
+            if (tokens.expiresAt <= Date.now()) {
+              if (delay) throw new ProviderError('RATE_LIMIT', 'The authorization service asked Super Codex to wait before renewing this session.', { retryable: false, retryAfterMs: delay });
+              throw new ProviderError('SERVER', 'Could not renew the official account session. Try again shortly.');
+            }
           }
-          // A generic failure after a Claude request may have consumed its token.
-          if (config && !(error instanceof ClaudeRefreshError)) throw authError();
-          const delay = error instanceof ClaudeRefreshError ? error.retryAfterMs : undefined;
-          if (config) await this.save({ ...account, refreshRetryAt: delay ? Date.now() + delay : undefined });
-          if (tokens.expiresAt <= Date.now()) {
-            if (delay) throw new ProviderError('RATE_LIMIT', 'The authorization service asked Super Codex to wait before renewing this session.', { retryable: false, retryAfterMs: delay });
-            throw new ProviderError('SERVER', 'Could not renew the official account session. Try again shortly.');
-          }
+          if (tokens !== account.tokens) await this.save({ ...account, tokens, refreshOnHold: undefined, refreshRetryAt: undefined });
         } finally {
+          // Only once the outcome is stored: until then the saved record still says "on hold",
+          // which would read as a dead session to every other caller.
           this.refreshingClaude.delete(provider.id);
         }
-        if (tokens !== account.tokens) await this.save({ ...account, tokens, refreshOnHold: undefined, refreshRetryAt: undefined });
       }
       signal?.throwIfAborted();
       if (this.disconnecting.has(provider.id) || tokens.expiresAt <= Date.now()) throw authError();

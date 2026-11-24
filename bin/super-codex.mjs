@@ -14,7 +14,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER = path.join(ROOT, 'server', 'main.ts');
 const argv = process.argv.slice(2);
-const { serverEntry } = createRequire(import.meta.url)('./server-entry.cjs');
+const require = createRequire(import.meta.url);
+const { serverEntry } = require('./server-entry.cjs');
+const { ALREADY_RUNNING, runningServer, serverHome } = require('../desktop/server-control.cjs');
 
 const [major, minor] = process.versions.node.split('.').map(Number);
 // Node runs the server's TypeScript sources directly from 22.18 / 23.6; 22.6–22.17 need a flag.
@@ -51,10 +53,31 @@ function electronBinary() {
   return fs.existsSync(guess) ? guess : undefined;
 }
 
+function openInBrowser(url) {
+  try {
+    const p = process.platform === 'win32' ? spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
+    p.on('error', () => {});
+    p.unref();
+  } catch {
+    /* the address is printed */
+  }
+}
+
 async function runServer(args) {
+  const help = args.includes('--help') || args.includes('-h');
+  // One server per data directory: a second one would write the same files as the first (the
+  // server refuses as well, with exit code 3; looking first saves building and loading it).
+  if (!help) {
+    const running = await runningServer(serverHome(args));
+    if (running) {
+      console.log(`Super Codex is already running at ${running.advertised} (pid ${running.pid})`);
+      if (args.includes('--open')) openInBrowser(running.url);
+      process.exit(ALREADY_RUNNING);
+    }
+  }
   // The built server when it matches the sources (it is rebuilt first when it does not), the
   // sources otherwise. `--help` and the like never trigger a build.
-  const entry = serverEntry(ROOT, { rebuild: !args.includes('--help') && !args.includes('-h') });
+  const entry = serverEntry(ROOT, { rebuild: !help });
   if (entry.note) console.error(`[super-codex] ${entry.note}`);
   if (entry.built) {
     process.argv = [process.argv[0], entry.file, ...args];
@@ -71,7 +94,14 @@ async function runServer(args) {
     process.exit(1);
   }
   const child = spawn(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', SERVER, ...args], { stdio: 'inherit' });
-  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => child.kill(sig));
+  if (process.platform === 'win32') {
+    // The console delivers Ctrl+C / closing the window to the server itself, which then shuts
+    // down cleanly. Forwarding would be TerminateProcess here (kill() on Windows), and dying
+    // first would take the server with us: wait for it instead.
+    for (const sig of ['SIGINT', 'SIGHUP', 'SIGBREAK']) process.on(sig, () => {});
+  } else {
+    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => child.kill(sig));
+  }
   child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
 }
 
@@ -101,7 +131,14 @@ Server options:`);
     const env = { ...process.env };
     // A Node-mode flag inherited from a parent Electron would stop the shell from starting as an app.
     delete env.ELECTRON_RUN_AS_NODE;
-    spawn(electron, [path.join(ROOT, 'desktop'), ...without('--desktop')], { cwd: ROOT, env, detached: true, stdio: 'ignore' }).unref();
+    const shell = spawn(electron, [path.join(ROOT, 'desktop'), ...without('--desktop')], { cwd: ROOT, env, detached: true, stdio: 'ignore' });
+    // Reported as an event, not thrown: fall back to the browser window as when it is missing.
+    shell.on('error', async (e) => {
+      console.error(`Could not start the Electron shell (${e.message}); opening a browser app window instead.`);
+      const { runBrowserApp } = await import(pathToFileURL(path.join(ROOT, 'desktop', 'browser-app.mjs')).href);
+      await runBrowserApp();
+    });
+    shell.unref();
   } else {
     // The electron package used here has no postinstall step: `npm install` does not fetch the binary.
     console.error('The Electron binary is not installed (run "npm run desktop:install" once); opening a browser app window instead.');

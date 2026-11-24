@@ -3,13 +3,14 @@
 // Starting, finding and stopping the Super Codex server. Shared by the Electron shell
 // (main.cjs) and the browser-window fallback (browser-app.mjs).
 
-const { spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 
-const { serverEntry } = require('../bin/server-entry.cjs');
+const { serverEntryAsync } = require('../bin/server-entry.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const IS_WIN = process.platform === 'win32';
@@ -48,8 +49,21 @@ function writeJson(file, value) {
   }
 }
 
-function readSettings() {
-  return readJson(path.join(dataHome(), 'settings.json'), {});
+/**
+ * The data directory of a server started with `args`: its --data-dir (the last one, as the
+ * server reads them), otherwise dataHome() — the same rule as server/main.ts and server/paths.ts.
+ */
+function serverHome(args = []) {
+  let dir;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--data-dir') dir = args[++i];
+    else if (String(args[i]).startsWith('--data-dir=')) dir = String(args[i]).slice('--data-dir='.length);
+  }
+  return dir ? path.resolve(expandHome(String(dir))) : dataHome();
+}
+
+function readSettings(home = dataHome()) {
+  return readJson(path.join(home, 'settings.json'), {});
 }
 
 /** Port given through SUPER_CODEX_PORT, if valid. */
@@ -58,35 +72,117 @@ function envPort() {
   return Number.isInteger(env) && env > 0 && env < 65536 ? env : undefined;
 }
 
-function configuredPort() {
+function configuredPort(home = dataHome()) {
   const env = envPort();
   if (env) return env;
-  const p = Number(readSettings()?.lan?.port);
+  const p = Number(readSettings(home)?.lan?.port);
   return Number.isInteger(p) && p > 0 && p < 65536 ? p : 4680;
 }
 
+/** How far the server moves up from its port when that one is taken (server/main.ts: `want + 30`). */
+const PORT_SPAN = 30;
+
 /** Resolves to the server's status object when a Super Codex server answers on `port`. */
 function probe(port, timeoutMs = 900) {
+  return probeUrl(`http://127.0.0.1:${port}`, timeoutMs);
+}
+
+/** Resolves to the server's status object when a Super Codex server answers at `base` (scheme://host:port). */
+function probeUrl(base, timeoutMs = 900) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/api/auth/status', timeout: timeoutMs, headers: { accept: 'application/json' } }, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (d) => {
-        if (body.length < 4096) body += d;
+    let u;
+    try {
+      u = new URL('/api/auth/status', base);
+    } catch {
+      resolve(null);
+      return;
+    }
+    let req;
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      req?.destroy();
+      resolve(v);
+    };
+    // A deadline of its own: the socket's idle timeout never fires while something keeps
+    // sending, and a body cut off after the headers ends in neither 'end' nor 'error'.
+    const deadline = setTimeout(() => finish(null), timeoutMs);
+    const mod = u.protocol === 'https:' ? https : http;
+    try {
+      req = mod.get(u, { timeout: timeoutMs, headers: { accept: 'application/json' }, rejectUnauthorized: false }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => {
+          body += d;
+          if (body.length > 4096) finish(null);
+        });
+        res.on('end', () => {
+          try {
+            const j = JSON.parse(body);
+            // Make sure it is our server and not something else that happens to listen here.
+            finish(res.statusCode === 200 && typeof j.version === 'string' && 'authorized' in j ? j : null);
+          } catch {
+            finish(null);
+          }
+        });
+        res.on('error', () => finish(null));
+        res.on('close', () => finish(null));
       });
-      res.on('end', () => {
-        try {
-          const j = JSON.parse(body);
-          // Make sure it is our server and not something else that happens to listen here.
-          resolve(res.statusCode === 200 && typeof j.version === 'string' && 'authorized' in j ? j : null);
-        } catch {
-          resolve(null);
-        }
-      });
-    });
-    req.on('timeout', () => req.destroy());
-    req.on('error', () => resolve(null));
+    } catch {
+      finish(null);
+      return;
+    }
+    req.on('timeout', () => finish(null));
+    req.on('error', () => finish(null));
   });
+}
+
+/** The lowest port in [from, from + count) where a Super Codex server answers, all asked at once. */
+async function scanPorts(from, count = PORT_SPAN, timeoutMs = 900) {
+  // In parallel: on Windows a refused connection to this computer takes about as long as the timeout.
+  const ports = [];
+  for (let p = from; p < from + count && p < 65536; p++) ports.push(p);
+  const hits = await Promise.all(ports.map((p) => probe(p, timeoutMs).then((j) => (j ? p : 0))));
+  return hits.find(Boolean);
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/** Where this computer reaches the server described in a server.json. */
+function localUrl(info) {
+  const scheme = /^https:/i.test(String(info.url || '')) ? 'https' : 'http';
+  const h = String(info.host || '');
+  const host = !h || h === '0.0.0.0' || h === '::' || h === 'localhost' ? '127.0.0.1' : h.includes(':') ? `[${h}]` : h;
+  return `${scheme}://${host}:${info.port}`;
+}
+
+/**
+ * The server that holds data directory `home`, as it says in `<home>/server.json` (written by
+ * the server once it listens, again after every change of port, removed when it stops), if
+ * that process is still alive and answers. `url` is the address to use from this computer,
+ * `advertised` the one the server wrote.
+ */
+async function runningServer(home = dataHome()) {
+  const info = readJson(path.join(home, 'server.json'), null);
+  if (!info || typeof info !== 'object' || !Number.isInteger(info.port) || !pidAlive(info.pid)) return null;
+  const url = localUrl(info);
+  if (!(await probeUrl(url))) return null;
+  return { url, port: info.port, pid: info.pid, advertised: typeof info.url === 'string' ? info.url : url };
+}
+
+/** A server this process did not start: used as it is, and left running. */
+function external(url, port, pid) {
+  return { url, port, pid, owned: false, stop: async () => {}, logTail: () => '', onExit: () => {} };
 }
 
 function versionAtLeast(v, major, minor) {
@@ -123,13 +219,15 @@ function which(cmd) {
   return undefined;
 }
 
+/** Asynchronous: the desktop shell's main process must not stall while a Node starts up. */
 function nodeVersion(file) {
-  try {
-    const r = spawnSync(file, ['-p', 'process.versions.node'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
-    return r.status === 0 ? r.stdout.trim() : undefined;
-  } catch {
-    return undefined;
-  }
+  return new Promise((resolve) => {
+    try {
+      execFile(file, ['-p', 'process.versions.node'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 }, (err, stdout) => resolve(err ? undefined : String(stdout).trim() || undefined));
+    } catch {
+      resolve(undefined);
+    }
+  });
 }
 
 /** The built server is plain JavaScript: any Node 22 runs it. */
@@ -142,7 +240,7 @@ function runsBuild(version) {
  * (inside Electron) Electron's own Node. `accept` says which versions will do: by default
  * those that run the TypeScript sources, for the built server any Node 22.
  */
-function findNode(accept = runsTypeScript) {
+async function findNode(accept = runsTypeScript, versions = new Map()) {
   const tried = [];
   const candidates = [];
   if (process.env.SUPER_CODEX_NODE) candidates.push(process.env.SUPER_CODEX_NODE);
@@ -151,7 +249,8 @@ function findNode(accept = runsTypeScript) {
   const onPath = which('node');
   if (onPath && !/\.cmd$/i.test(onPath)) candidates.push(onPath);
   for (const file of candidates) {
-    const v = file === process.execPath && !process.versions.electron ? process.versions.node : nodeVersion(file);
+    if (!versions.has(file)) versions.set(file, file === process.execPath && !process.versions.electron ? process.versions.node : await nodeVersion(file));
+    const v = versions.get(file);
     tried.push(`${file} (${v ?? 'not runnable'})`);
     if (v && accept(v)) return { file, version: v, env: {}, tried };
   }
@@ -165,18 +264,19 @@ function findNode(accept = runsTypeScript) {
  * What to start and with which Node: the built server when it is up to date (building it
  * first when it is not), otherwise the TypeScript sources, which need a newer Node.
  */
-function serverCommand() {
-  const any = findNode(runsBuild);
+async function serverCommand() {
+  const versions = new Map();
+  const any = await findNode(runsBuild, versions);
   let entry = { file: path.join(ROOT, 'server', 'main.ts'), built: false };
   if (any.file) {
     try {
-      entry = serverEntry(ROOT, { node: any.file, env: any.env });
+      entry = await serverEntryAsync(ROOT, { node: any.file, env: any.env });
     } catch (e) {
       entry.note = e.message;
     }
   }
   if (entry.built) return { node: any, entry };
-  return { node: findNode(runsTypeScript), entry };
+  return { node: await findNode(runsTypeScript, versions), entry };
 }
 
 function rotateLog(file) {
@@ -189,16 +289,21 @@ function rotateLog(file) {
 
 /**
  * Find a running server or start one.
- * @returns {Promise<{url: string, port: number, owned: boolean, stop(): Promise<void>, logTail(): string, onExit(cb: (code: number|null) => void): void}>}
+ * @returns {Promise<{url: string, port: number, pid?: number, owned: boolean, stop(): Promise<void>, logTail(): string, onExit(cb: (code: number|null) => void): void}>}
  */
 async function ensureServer(opts = {}) {
-  const want = configuredPort();
-  // The server moves up to the next free port when its own is taken, so look a little further.
-  for (let p = want; p < want + 6; p++) {
-    if (await probe(p)) return { url: `http://127.0.0.1:${p}`, port: p, owned: false, stop: async () => {}, logTail: () => '', onExit: () => {} };
-  }
+  const home = serverHome(opts.args || []);
+  // The server that holds this data directory, wherever it listens: never a second one beside
+  // it (both would write the same files, and the last write wins).
+  const running = await runningServer(home);
+  if (running) return external(running.url, running.port, running.pid);
+  // A server that does not write server.json (an older version): the server moves up to the
+  // next free port when its own is taken, so look as far as it goes.
+  const want = configuredPort(home);
+  const found = await scanPorts(want);
+  if (found) return external(`http://127.0.0.1:${found}`, found);
 
-  const { node, entry } = serverCommand();
+  const { node, entry } = await serverCommand();
   if (!node.file) {
     const e = new Error(`Node.js 22.18 or newer is required to run the Super Codex server.\nLooked at: ${node.tried.join('; ') || 'nothing on PATH'}\nInstall a current Node.js, or set SUPER_CODEX_NODE to its path.`);
     e.code = 'NO_NODE';
@@ -245,20 +350,23 @@ async function ensureServer(opts = {}) {
       fn(v);
     };
     const timer = setTimeout(() => finish(reject, Object.assign(new Error('The server did not become ready within 45 seconds.'), { code: 'TIMEOUT' })), 45_000);
-    // Belt and braces: besides reading the banner, poll the expected ports.
+    // Belt and braces: besides reading the banner, look for this very process in server.json
+    // (not just any server on the expected ports: that could be another one).
     const poll = setInterval(async () => {
-      for (let p = want; p < want + 6; p++) {
-        if (await probe(p, 500)) return finish(resolve, p);
-      }
+      const info = readJson(path.join(home, 'server.json'), null);
+      if (info && info.pid === child.pid && Number.isInteger(info.port) && (await probeUrl(localUrl(info), 500))) finish(resolve, info.port);
     }, 700);
-    child.stdout.on('data', (d) => {
-      const s = d.toString('utf8');
+    // Decoded as a stream: a character split between two chunks must not turn into two broken ones.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (s) => {
       keep(s);
       buf = (buf + s).slice(-4000);
-      const m = /This computer:\s+https?:\/\/localhost:(\d+)/.exec(buf);
+      // Up to the end of the line, so that a chunk ending inside the number is not read as a port.
+      const m = /This computer:\s+https?:\/\/localhost:(\d+)\s/.exec(buf);
       if (m) finish(resolve, Number(m[1]));
     });
-    child.stderr.on('data', (d) => keep(d.toString('utf8')));
+    child.stderr.on('data', (s) => keep(s));
     child.on('error', (e) => {
       keep(`\n[spawn error] ${e.message}\n`);
       finish(reject, Object.assign(new Error(`Could not start the server: ${e.message}`), { code: 'SPAWN' }));
@@ -266,8 +374,8 @@ async function ensureServer(opts = {}) {
     child.on('close', (code) => {
       exited = true;
       exitCode = code;
-      log.write(`\n===== server exited with code ${code} =====\n`);
-      finish(reject, Object.assign(new Error(`The server stopped while starting (exit code ${code}).`), { code: 'EXITED' }));
+      log.end(`\n===== server exited with code ${code} =====\n`);
+      finish(reject, Object.assign(new Error(`The server stopped while starting (exit code ${code}).`), { code: 'EXITED', exitCode: code }));
       for (const cb of exitListeners) {
         try {
           cb(code);
@@ -308,11 +416,21 @@ async function ensureServer(opts = {}) {
     e.logTail = tail;
     e.logFile = logFile;
     if (!exited) await stop();
+    // Exit code 3: another server already holds this data directory (it started in the
+    // meantime, or did not answer yet when we looked). Use that one.
+    if (e.exitCode === ALREADY_RUNNING) {
+      for (let i = 0; i < 10; i++) {
+        const other = await runningServer(home);
+        if (other) return external(other.url, other.port, other.pid);
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
     throw e;
   }
   return {
     url: `http://127.0.0.1:${port}`,
     port,
+    pid: child.pid,
     owned: true,
     stop,
     logTail: () => tail,
@@ -330,4 +448,7 @@ async function ensureServer(opts = {}) {
   };
 }
 
-module.exports = { ROOT, IS_WIN, dataHome, readJson, writeJson, readSettings, configuredPort, envPort, probe, findNode, serverCommand, runsTypeScript, runsBuild, versionAtLeast, which, ensureServer };
+/** The server's exit code when another one already holds its data directory (server/main.ts). */
+const ALREADY_RUNNING = 3;
+
+module.exports = { ROOT, IS_WIN, ALREADY_RUNNING, PORT_SPAN, dataHome, serverHome, readJson, writeJson, readSettings, configuredPort, envPort, probe, probeUrl, scanPorts, runningServer, findNode, serverCommand, runsTypeScript, runsBuild, versionAtLeast, which, ensureServer };

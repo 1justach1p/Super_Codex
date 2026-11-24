@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { EngineStatus, ID, Item, ModelInfo, Provider, RateLimitInfo, Settings, Thread } from '../../../shared/types.ts';
@@ -95,7 +95,7 @@ interface UsageTotals {
 
 interface LiveSession {
   threadId: ID;
-  /** Endpoint + credentials + working directory this process was started with. */
+  /** Endpoint + credentials + working directory + start-up options this process was started with. */
   key: string;
   providerKey: string;
   official: boolean;
@@ -116,6 +116,8 @@ interface LiveSession {
   thinking: boolean;
   /** The process may switch to bypassPermissions (only when started with the explicit opt-in). */
   allowBypass: boolean;
+  /** Model a third-party process has in ANTHROPIC_MODEL: going back to the default needs a new process. */
+  pinnedModel?: string;
   /** Cumulative per-model usage and cost reported so far in this session (results carry running totals). */
   usage: Map<string, Record<string, number>>;
   cost: number;
@@ -238,6 +240,25 @@ export class ClaudeEngine implements Engine {
     }
   }
 
+  /** Servers configured in Super Codex, next to the ones Claude Code loads from its own settings. */
+  private mcpServers(): NonNullable<SdkOptions['mcpServers']> {
+    const servers = this.runtime.mcp?.exportConfigs('claude-code') ?? [];
+    return Object.fromEntries(servers.map((sv) => [sv.name, sv.type === 'stdio' ? { type: 'stdio' as const, command: sv.command!, args: sv.args ?? [], env: sv.env } : { type: sv.type, url: sv.url!, headers: sv.headers }]));
+  }
+
+  /**
+   * What a process is started with and cannot change later: endpoint and credentials, folder, and
+   * the start-up options taken from the settings (instructions, proxy, MCP servers). A parked
+   * process whose key differs is replaced by a new one that resumes the session.
+   */
+  private sessionKey(ctx: TurnContext, pKey: string): string {
+    const startup = createHash('sha256')
+      .update(JSON.stringify([ctx.settings.customInstructions.trim(), ctx.settings.proxy, this.mcpServers()]))
+      .digest('hex')
+      .slice(0, 16);
+    return `${pKey}|${ctx.cwd}|${startup}`;
+  }
+
   private sink(ctx: TurnContext): MapperSink {
     const store = this.runtime.store;
     return {
@@ -276,11 +297,13 @@ export class ClaudeEngine implements Engine {
     // A resumed (or forked) session reports totals that include the turns its transcript saved.
     const saved = (thread.engineState?.claudeUsage ?? undefined) as UsageTotals | undefined;
     const seed = opts.resume && !opts.resumeAt && saved && saved.session === opts.resume ? saved : undefined;
+    const official = isOfficial(resolved.provider);
     const session = {
       threadId: thread.id,
-      key: `${pKey}|${ctx.cwd}`,
+      key: this.sessionKey(ctx, pKey),
       providerKey: pKey,
-      official: isOfficial(resolved.provider),
+      official,
+      pinnedModel: !official && modelId !== CLI_DEFAULT_MODEL ? modelId : undefined,
       input,
       abort,
       started: false,
@@ -316,12 +339,9 @@ export class ClaudeEngine implements Engine {
     if (allowBypass) options.allowDangerouslySkipPermissions = true;
     if (fast) options.settings = { fastMode: true };
     if (exe) options.pathToClaudeCodeExecutable = exe;
-    // Servers configured in Super Codex, next to the ones Claude Code loads from its own settings.
-    const servers = this.runtime.mcp?.exportConfigs('claude-code') ?? [];
-    if (servers.length) {
-      options.mcpServers = Object.fromEntries(
-        servers.map((sv) => [sv.name, sv.type === 'stdio' ? { type: 'stdio' as const, command: sv.command!, args: sv.args ?? [], env: sv.env } : { type: sv.type, url: sv.url!, headers: sv.headers }]),
-      );
+    const servers = this.mcpServers();
+    if (Object.keys(servers).length) {
+      options.mcpServers = servers;
       // Over stdin, so keys in `env` / `headers` stay off the command line. Needs Claude Code 2.1.261+:
       // guaranteed for the bundled binary, not for one the user pointed us at.
       if (!exe) options.mcpServersDelivery = 'initialize';
@@ -600,12 +620,14 @@ export class ClaudeEngine implements Engine {
     const { thread, resolved } = ctx;
     const exe = this.controller.executablePath();
     const pKey = providerKey(resolved.provider, exe);
-    const key = `${pKey}|${ctx.cwd}`;
+    const key = this.sessionKey(ctx, pKey);
     const mode = sdkMode(thread);
     let s = this.sessions.get(thread.id);
     // A process can only enter bypass mode if it was started with the explicit opt-in, and the
     // thinking configuration is fixed at start-up; either change means a new (resumed) process.
-    const restart = s && ((mode === 'bypassPermissions' && !s.allowBypass) || s.thinking !== this.thinkingFor(resolved.provider, resolved.model.id));
+    // So does going back to the default model where ANTHROPIC_MODEL still names the old one.
+    const restart =
+      s && ((mode === 'bypassPermissions' && !s.allowBypass) || s.thinking !== this.thinkingFor(resolved.provider, resolved.model.id) || (!!s.pinnedModel && resolved.model.id === CLI_DEFAULT_MODEL));
     if (s && (s.closed || s.key !== key || restart)) {
       this.close(s);
       s = undefined;
@@ -642,18 +664,30 @@ export class ClaudeEngine implements Engine {
     return this.start(ctx, { resume, fork, resumeAt });
   }
 
-  /** The user's text, preceded by the turns this Claude Code session has not seen (see `handoff.ts`). */
-  private async promptText(ctx: TurnContext, text: string, catchUp: boolean): Promise<string> {
-    if (!catchUp) return text;
+  /**
+   * The user's text, preceded by the turns this Claude Code session has not seen (see `handoff.ts`).
+   * `seen` is the marker to record once the message has actually been sent.
+   */
+  private async promptText(ctx: TurnContext, text: string, catchUp: boolean): Promise<{ text: string; seen?: ID }> {
+    if (!catchUp) return { text };
     const st = (ctx.thread.engineState ?? {}) as { claudeSeen?: string; claudeTurnEnds?: Record<string, string> };
     // Threads from before this bookkeeping existed have no marker: their last recorded turn stands in.
     const seen = st.claudeSeen !== undefined ? st.claudeSeen || undefined : Object.keys(st.claudeTurnEnds ?? {}).pop();
     const preamble = handoffText(await unseenItems(ctx, seen));
     // Claude Code only recognises a slash command at the very start of a message: send it
     // untouched and let the next ordinary message carry the catch-up.
-    if (preamble && text.startsWith('/')) return text;
-    ctx.setEngineState({ claudeSeen: ctx.turnId });
-    return withHandoff(preamble, text);
+    if (preamble && text.startsWith('/')) return { text };
+    return { text: withHandoff(preamble, text), seen: ctx.turnId };
+  }
+
+  /** Leave a process between turns; it is closed when nothing has used it for a while. */
+  private park(s: LiveSession): void {
+    s.lastUsed = Date.now();
+    if (s.idleTimer) clearTimeout(s.idleTimer);
+    s.idleTimer = undefined;
+    if (s.closed) return;
+    s.idleTimer = setTimeout(() => this.close(s), this.idleMs);
+    s.idleTimer.unref?.();
   }
 
   private async run(ctx: TurnContext, text: string, catchUp = false): Promise<TurnOutcome> {
@@ -663,8 +697,16 @@ export class ClaudeEngine implements Engine {
       try {
         s = await this.session(ctx, attempt > 0);
       } catch (e) {
+        if (ctx.signal.aborted) return { status: 'interrupted' };
         if (!sdkPackageDir()) return { status: 'failed', error: `The Claude Agent SDK is not installed. ${INSTALL_HINT}` };
         return { status: 'failed', error: `Claude Code could not be started: ${errMessage(e)}` };
+      }
+      const prompt = await this.promptText(ctx, text, catchUp);
+      const message = await userMessage({ text: prompt.text, attachments: ctx.input.attachments });
+      // Stopped while the process was being readied (nothing listened yet): send nothing at all.
+      if (ctx.signal.aborted) {
+        this.park(s);
+        return { status: 'interrupted' };
       }
       const turn = this.newTurn(ctx);
       s.turn = turn;
@@ -673,21 +715,19 @@ export class ClaudeEngine implements Engine {
       if (s.sessionId) ctx.setEngineState({ claudeSessionId: s.sessionId, claudeProviderKey: s.providerKey, claudeFork: false, claudeResumeAt: undefined });
       const onAbort = () => void this.stop(s, turn);
       ctx.signal.addEventListener('abort', onAbort, { once: true });
-      s.input.push(await userMessage({ text: await this.promptText(ctx, text, catchUp), attachments: ctx.input.attachments }));
+      s.input.push(message);
+      if (prompt.seen) ctx.setEngineState({ claudeSeen: prompt.seen });
 
       const outcome = await turn.promise;
       ctx.signal.removeEventListener('abort', onAbort);
       await turn.mapper.finish().catch(() => {});
       if (s.turn === turn) s.turn = undefined;
       s.pendingSteers.clear();
-      s.lastUsed = Date.now();
-      if (!s.closed) {
-        s.idleTimer = setTimeout(() => this.close(s), this.idleMs);
-        s.idleTimer.unref?.();
-      }
+      this.park(s);
 
-      // A saved session can be gone (deleted transcripts, another machine): start over once.
-      const lostSession = outcome.status === 'failed' && s.resumed && attempt === 0 && (!s.started || /no conversation found|session.{0,40}not found|could not resume/i.test(`${outcome.error ?? ''} ${s.stderr}`));
+      // A saved session can be gone (deleted transcripts, another machine): start over once. Only
+      // when Claude Code says so: any other start-up failure keeps the session for the next try.
+      const lostSession = outcome.status === 'failed' && s.resumed && attempt === 0 && /no conversation found|session.{0,40}not found|could not resume/i.test(`${outcome.error ?? ''} ${s.stderr}`);
       if (lostSession && !ctx.signal.aborted) {
         this.close(s);
         ctx.setEngineState({ claudeSessionId: undefined, claudeFork: false, claudeResumeAt: undefined, claudeUsage: undefined });
@@ -752,13 +792,26 @@ export class ClaudeEngine implements Engine {
   }
 
   async fork(from: Thread, to: Thread, keepItems: Item[]): Promise<void> {
-    const st = (from.engineState ?? {}) as { claudeSessionId?: string; claudeProviderKey?: string; claudeTurnEnds?: Record<string, string>; claudeUsage?: UsageTotals };
+    const st = (from.engineState ?? {}) as { claudeSessionId?: string; claudeProviderKey?: string; claudeTurnEnds?: Record<string, string>; claudeUsage?: UsageTotals; claudeSeen?: string };
     if (!st.claudeSessionId) return;
-    // The copy resumes the source session as a fork, so the two conversations diverge from here;
-    // a fork from an earlier turn resumes Claude Code's transcript at the end of that turn.
-    const lastTurn = keepItems.length ? keepItems[keepItems.length - 1].turnId : undefined;
-    const at = lastTurn ? st.claudeTurnEnds?.[lastTurn] : undefined;
-    to.engineState = { claudeSessionId: st.claudeSessionId, claudeProviderKey: st.claudeProviderKey, claudeFork: true, claudeResumeAt: at, claudeTurnEnds: st.claudeTurnEnds, claudeUsage: at ? undefined : st.claudeUsage };
+    const ends = st.claudeTurnEnds ?? {};
+    const kept = [...new Set(keepItems.map((i) => i.turnId))];
+    // The copy resumes the source session as a fork, so the two conversations diverge from here.
+    // It resumes Claude Code's transcript at the end of the last kept turn Claude Code ran (never
+    // later), and has seen the conversation up to there: kept turns after it, run elsewhere or
+    // without a recorded end, reach it as a text record.
+    let lastTurn: string | undefined;
+    for (let i = kept.length - 1; i >= 0 && !lastTurn; i--) if (ends[kept[i]]) lastTurn = kept[i];
+    if (lastTurn) {
+      const keptEnds = Object.fromEntries(kept.filter((t) => ends[t]).map((t) => [t, ends[t]]));
+      to.engineState = { claudeSessionId: st.claudeSessionId, claudeProviderKey: st.claudeProviderKey, claudeFork: true, claudeResumeAt: ends[lastTurn], claudeTurnEnds: keptEnds, claudeSeen: lastTurn };
+      return;
+    }
+    // No recorded turn ends: only a copy that keeps everything the session saw can take all of it.
+    if (!Object.keys(ends).length && st.claudeSeen && kept.includes(st.claudeSeen)) {
+      to.engineState = { claudeSessionId: st.claudeSessionId, claudeProviderKey: st.claudeProviderKey, claudeFork: true, claudeSeen: st.claudeSeen, claudeUsage: st.claudeUsage };
+    }
+    // Otherwise the session holds turns after the fork point: the copy starts one of its own.
   }
 
   async dispose(threadId: ID): Promise<void> {

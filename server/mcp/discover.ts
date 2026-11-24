@@ -4,6 +4,7 @@ import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { McpCandidate, McpServerConfig } from '../../shared/mcp-types.ts';
 import { errMessage } from '../util.ts';
+import { maskArgs, maskUrl } from './manager.ts';
 
 // Finds the MCP servers the user already configured in other harnesses, so they can be
 // brought over with one click. Every reader is tolerant: a missing or malformed file simply
@@ -54,7 +55,28 @@ export function parseJsonc(text: string): unknown {
       i++;
     } else out += ch;
   }
-  return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'));
+  // Trailing commas, outside strings only (a value may well contain ", ]").
+  let res = '';
+  inStr = false;
+  esc = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (inStr) {
+      res += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    res += ch;
+  }
+  return JSON.parse(res);
 }
 
 function readJson(file: string): unknown {
@@ -184,7 +206,11 @@ export function discoverServers(opts: { home?: string; workspaces?: string[] } =
   };
 
   const claudeDir = process.env.CLAUDE_CONFIG_DIR;
-  std('claude-code', 'Claude Code', claudeDir ? path.join(claudeDir, '.claude.json') : path.join(home, '.claude.json'));
+  const claudeFile = claudeDir ? path.join(claudeDir, '.claude.json') : path.join(home, '.claude.json');
+  std('claude-code', 'Claude Code', claudeFile);
+  // `claude mcp add` keeps servers per project by default (the "local" scope).
+  const claudeDoc = readJson(claudeFile);
+  if (isObj(claudeDoc) && isObj(claudeDoc.projects)) for (const proj of Object.values(claudeDoc.projects)) if (isObj(proj)) found.push(...fromStandardMap('claude-code', 'Claude Code', proj.mcpServers));
   for (const ws of opts.workspaces ?? []) std('claude-code', 'Claude Code', path.join(ws, '.mcp.json'));
   std('claude-desktop', 'Claude Desktop', path.join(appData, 'Claude', 'claude_desktop_config.json'));
   if (process.platform === 'darwin') std('claude-desktop', 'Claude Desktop', path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'));
@@ -201,17 +227,26 @@ export function discoverServers(opts: { home?: string; workspaces?: string[] } =
 
   // The same server is often registered in several harnesses: keep the first of each identity.
   const seen = new Set<string>();
-  return found.filter((f) => {
+  const out = found.filter((f) => {
     const id = f.config.type === 'stdio' ? `${f.config.command} ${(f.config.args ?? []).join(' ')}` : String(f.config.url);
     const k = `${f.config.name}|${id}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
   });
+  // Different servers under one name in two files of the same harness (user and project
+  // configuration): each keeps a key of its own, so importing one does not bring the other.
+  const keys = new Map<string, number>();
+  for (const f of out) {
+    const n = (keys.get(f.key) ?? 0) + 1;
+    keys.set(f.key, n);
+    if (n > 1) f.key = `${f.key}#${n}`;
+  }
+  return out;
 }
 
 export function candidateOf(f: FoundServer, exists: (name: string) => boolean): McpCandidate {
   const c = f.config;
-  const summary = c.type === 'stdio' ? [c.command, ...(c.args ?? [])].join(' ') : String(c.url ?? '').replace(/([?&][^=]*(?:key|token|secret)[^=]*=)[^&]+/gi, '$1…');
+  const summary = c.type === 'stdio' ? [c.command, ...maskArgs(c.args ?? [])].join(' ') : maskUrl(String(c.url ?? ''));
   return { key: f.key, name: c.name, source: f.source, sourceLabel: f.sourceLabel, type: c.type, summary: summary.length > 200 ? `${summary.slice(0, 200)}…` : summary, exists: exists(c.name) };
 }

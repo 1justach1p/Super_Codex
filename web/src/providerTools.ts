@@ -9,7 +9,7 @@
 //   PATCH /api/providers/:id     → `Partial<Provider>`; header values shown as `••••••` may be sent back
 //                                  unchanged (they are kept as stored); `endpoints` is persisted.
 
-import type { ModelInfo, Provider, ProviderPreset, ProviderType } from '../../shared/types.ts';
+import type { ID, ModelInfo, Provider, ProviderPreset, ProviderType } from '../../shared/types.ts';
 import { http } from './api.ts';
 
 /** Shown instead of secret header / env values; sending it back means "unchanged". */
@@ -41,6 +41,11 @@ export type CreateProviderInput = Partial<Omit<Provider, 'id' | 'hasKey' | 'crea
    * back to the preset's `defaultValue`. A missing required value is a 400 naming the field.
    */
   templateValues?: Record<string, string>;
+  /**
+   * Copying a provider: the server takes the key, the secret header / env values and the proxy
+   * password from this one (the client only ever saw them masked).
+   */
+  copySecretsFrom?: ID;
 };
 
 // ───────────── speed test ─────────────
@@ -116,6 +121,10 @@ export interface DeepLinkPreview {
   notes?: string;
   website?: string;
   icon?: string;
+  /** Environment variables the import writes (only model aliases and limits are taken from links). */
+  env?: Record<string, string>;
+  /** Extra request headers it will send; credential-like values masked like the key. */
+  headers?: Record<string, string>;
   /** Things that were ignored or need attention (e.g. a remote `configUrl` that is never fetched). */
   warnings: string[];
 }

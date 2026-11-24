@@ -12,7 +12,7 @@ import { diffsFor, resultText } from '../../engines/claude/mapper.ts';
 import { oneLine } from '../../util.ts';
 import { ConvBuilder } from '../builder.ts';
 import { describeClaude, parseTodos } from '../describe.ts';
-import type { Candidate, ImportEnv, Importer, NImage, ParsedConversation, SessionMeta } from '../types.ts';
+import type { Candidate, ImportEnv, Importer, NImage, NUser, ParsedConversation, SessionMeta } from '../types.ts';
 import { envDir, headLines, isWrappedInTag, parseJson, readLines, str, stripReminders, tailLines, titleLine, toMs, walkFiles } from '../util.ts';
 
 const NO_CHAIN = new Set(['api-request-blob', 'api-request', 'api-request-shape', 'file-history-snapshot', 'file-history-delta', 'atis-latch', 'queue-operation', 'cost-state', 'tools-used', 'mode', 'agent-name', 'last-prompt', 'session-owner', 'permission-mode', 'fork-context-ref', 'summary']);
@@ -54,7 +54,8 @@ interface Rec {
 function activeSet(recs: Rec[]): Set<string> {
   const byId = new Map<string, Rec>();
   for (const r of recs) if (r.uuid) byId.set(r.uuid, r);
-  const last = [...recs].reverse().find((r) => r.uuid && (r.type === 'user' || r.type === 'assistant' || r.type === 'system'));
+  // Older transcripts interleave sub-agent (sidechain) records: the leaf is the last main-chain record.
+  const last = [...recs].reverse().find((r) => r.uuid && !r.isSidechain && (r.type === 'user' || r.type === 'assistant' || r.type === 'system'));
   const keep = new Set<string>();
   let cur = last;
   while (cur?.uuid && !keep.has(cur.uuid)) {
@@ -101,6 +102,8 @@ export async function parseClaudeLines(lines: AsyncIterable<string>): Promise<Pa
   let lastTs: number | undefined;
   let pendingFail: string | undefined;
   let bashRow: ReturnType<ConvBuilder['row']> | undefined;
+  /** The slash command that opened the running turn, waiting for its expanded prompt. */
+  let command: NUser | undefined;
   const usageSeen = new Set<string>();
 
   const newTurn = (): void => {
@@ -117,7 +120,17 @@ export async function parseClaudeLines(lines: AsyncIterable<string>): Promise<Pa
     if (t.startsWith('<command-name>') || t.startsWith('<command-message>')) {
       const name = (tag(t, 'command-name') ?? tag(t, 'command-message') ?? '').trim();
       const args = (tag(t, 'command-args') ?? '').trim();
-      if (name) b.notice('info', `${name.startsWith('/') ? name : `/${name}`}${args ? ` ${args}` : ''}`, ts, 'SLASH_COMMAND');
+      if (!name) return;
+      const shown = `${name.startsWith('/') ? name : `/${name}`}${args ? ` ${args}` : ''}`;
+      if (steer) {
+        b.notice('info', shown, ts, 'SLASH_COMMAND');
+        return;
+      }
+      // Typed by the user, so it starts a turn. A local command stays out of the model history; for a
+      // prompt command the expanded text (the following `isMeta` record) is what the model saw.
+      newTurn();
+      command = { ts, text: shown, local: true };
+      b.user(command);
       return;
     }
     const out = tag(t, 'local-command-stdout') ?? tag(t, 'local-command-stderr');
@@ -193,7 +206,17 @@ export async function parseClaudeLines(lines: AsyncIterable<string>): Promise<Pa
         b.compaction(stripReminders(summary), ts);
         continue;
       }
-      if (r.isMeta) continue;
+      if (r.isMeta) {
+        if (command && b.cur?.user === command && !b.cur.events.length) {
+          const mc = msg.content;
+          const text = claudeUserText(typeof mc === 'string' ? mc : Array.isArray(mc) ? mc.filter((x: any) => x?.type === 'text' && typeof x.text === 'string').map((x: any) => x.text).join('\n') : '');
+          if (text && !/^Caveat: /.test(text)) {
+            command.historyText = text;
+            command.local = false;
+          }
+        }
+        continue;
+      }
       const c = msg.content;
       if (typeof c === 'string') {
         handleText(c, ts, false);
@@ -207,8 +230,9 @@ export async function parseClaudeLines(lines: AsyncIterable<string>): Promise<Pa
         if (!blk || typeof blk !== 'object') continue;
         if (blk.type === 'tool_result' && blk.tool_use_id) {
           hadResult = true;
-          const tool = b.calls.get(blk.tool_use_id);
-          if (!tool) continue;
+          const callId = b.resolveId(blk.tool_use_id);
+          const tool = callId === undefined ? undefined : b.calls.get(callId);
+          if (!tool || callId === undefined) continue;
           const s = r.toolUseResult && typeof r.toolUseResult === 'object' ? r.toolUseResult : undefined;
           const failed = !!blk.is_error;
           const text = resultText(blk.content);
@@ -224,7 +248,7 @@ export async function parseClaudeLines(lines: AsyncIterable<string>): Promise<Pa
           const declined = failed && /doesn't want to proceed|was rejected|declined|denied|not permitted/i.test(text);
           const diffs = failed ? undefined : diffsFor(tool.name, tool.args, s);
           const todos = tool.name === 'TodoWrite' && !failed ? parseTodos(s?.newTodos ?? tool.args?.todos) : [];
-          b.result(blk.tool_use_id, Object.fromEntries(Object.entries({ output: text, display, isError: failed, status: failed ? (declined ? 'declined' : 'failed') : 'completed', exitCode, diffs: diffs?.length ? diffs : undefined, todos: todos.length ? todos : undefined, error: failed ? oneLine(text, 300) || 'The tool failed.' : undefined, background: s?.backgroundTaskId ? true : undefined }).filter(([, v]) => v !== undefined)), ts);
+          b.result(callId, Object.fromEntries(Object.entries({ output: text, display, isError: failed, status: failed ? (declined ? 'declined' : 'failed') : 'completed', exitCode, diffs: diffs?.length ? diffs : undefined, todos: todos.length ? todos : undefined, error: failed ? oneLine(text, 300) || 'The tool failed.' : undefined, background: s?.backgroundTaskId ? true : undefined }).filter(([, v]) => v !== undefined)), ts);
         } else if (blk.type === 'text' && typeof blk.text === 'string') texts.push(blk.text);
         else if (blk.type === 'image' && blk.source?.type === 'base64' && typeof blk.source.data === 'string') images.push({ mediaType: blk.source.media_type ?? 'image/png', data: blk.source.data });
       }
@@ -301,7 +325,8 @@ export async function claudeMeta(file: string, size?: number, mtimeMs?: number):
     }
     const o = parseJson<Rec>(line);
     if (!o) continue;
-    if (o.isSidechain) return null;
+    // Sub-agent records (interleaved in older transcripts); a file of nothing else is not listed.
+    if (o.isSidechain) continue;
     if (o.type !== 'user' && o.type !== 'assistant') continue;
     any = true;
     id ??= str(o.sessionId);

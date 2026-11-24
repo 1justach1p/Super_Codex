@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const { ensureServer, dataHome, readJson, IS_WIN, which } = require('./server-control.cjs');
@@ -43,8 +44,10 @@ export function findBrowser(state) {
 
 function openDefaultBrowser(url) {
   try {
-    if (IS_WIN) spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    else spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    const p = IS_WIN ? spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
+    // A missing opener (no xdg-open) is reported as an event, not thrown: it must not end the process.
+    p.on('error', (e) => console.error(`Could not open a browser (${e.message}); open ${url} yourself.`));
+    p.unref();
   } catch {
     /* the URL is printed below */
   }
@@ -69,6 +72,9 @@ export async function runBrowserApp() {
   };
   process.on('SIGINT', () => void stop(0));
   process.on('SIGTERM', () => void stop(0));
+  // The console window closed (Windows) or the terminal went away: without a handler this
+  // process ends at once and takes the server with it before it has saved its state.
+  process.on('SIGHUP', () => void stop(0));
 
   if (!browser) {
     console.log(`No Chromium-based browser found; opening ${url} in the default browser.`);
@@ -104,6 +110,9 @@ export async function runBrowserApp() {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, '$1'))) {
+// Run directly (`node desktop/browser-app.mjs`). fileURLToPath decodes the URL (spaces, non-ASCII
+// folder names); Windows paths compare without regard to case (the drive letter, for one).
+const same = (a, b) => (IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
+if (process.argv[1] && same(path.resolve(process.argv[1]), path.resolve(fileURLToPath(import.meta.url)))) {
   await runBrowserApp();
 }

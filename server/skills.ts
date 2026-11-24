@@ -207,8 +207,9 @@ export async function expandCommand(cwd: string, text: string): Promise<string |
   const [, name, args = ''] = m;
   const fill = (body: string) => {
     const parts = args.trim().split(/\s+/).filter(Boolean);
-    let out = body.replace(/\$ARGUMENTS/g, args.trim());
-    out = out.replace(/\$(\d)/g, (_x, d) => parts[Number(d) - 1] ?? '');
+    // One pass, with a function: what the user typed goes in as it is (`$$`, `$&` or `$1` in it
+    // are neither replacement patterns nor placeholders to fill again).
+    const out = body.replace(/\$ARGUMENTS|\$(\d)/g, (_x, d: string | undefined) => (d === undefined ? args.trim() : (parts[Number(d) - 1] ?? '')));
     return out.includes(args.trim()) || !args.trim() || /\$ARGUMENTS|\$\d/.test(body) ? out.trim() : `${out.trim()}\n\n${args.trim()}`;
   };
   const builtin = BUILTIN_COMMANDS.find((c) => c.name === name && c.prompt);

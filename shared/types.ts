@@ -65,7 +65,7 @@ export interface Session {
   /** Set when the session was created by a scheduled task. */
   scheduleId?: ID;
   /** Set when the conversation was imported from another harness (see `import-types.ts`). */
-  origin?: { source: string; id: string; label?: string; importedAt: number };
+  origin?: { source: string; id: string; label?: string; importedAt: number; /** The source harness's own id of the conversation (stable when its file moves). */ nativeId?: string };
   /**
    * The managed worktree of this conversation — also while it is handed off to the local
    * checkout, so that handing it back returns to the same worktree (as in Codex).
@@ -117,6 +117,11 @@ export interface QueuedMessage {
   text: string;
   attachments?: Attachment[];
   ts: number;
+  /**
+   * Typed in during a turn that ended before it got to it: the transcript shows it already (as
+   * a steered message), so sending it writes no second user row.
+   */
+  recorded?: boolean;
 }
 
 /**
@@ -332,7 +337,10 @@ export interface NoticeItem extends ItemBase {
 export interface CompactionItem extends ItemBase {
   type: 'compaction';
   auto?: boolean;
+  /** The model-written summary that stands in for everything before this point (handoff and history use it). */
   summary?: string;
+  /** Display-only status (token figures, failure reason). Never treated as a summary of the conversation. */
+  note?: string;
   streaming?: boolean;
 }
 
@@ -819,6 +827,8 @@ export interface RemoteInfo {
   qrSvg: string;
   devices: PairedDevice[];
   https: boolean;
+  /** Started with --port / --host: the switch and port above apply the next time it starts without them. */
+  pinned?: boolean;
 }
 
 // ───────────────────────────── Bootstrap + live events ─────────────────────────────
@@ -839,16 +849,22 @@ export interface Bootstrap {
   engines: EngineStatus[];
   usage: UsageSummary;
   schedules: Schedule[];
+  /** The host's IANA time zone (scheduled tasks run on its clock). */
+  timeZone?: string;
 }
 
+/**
+ * Events of one thread carry `seq`: numbered per thread, in the order they happened, for the
+ * run of the server that sent them (see `ThreadSnapshot.seq`).
+ */
 export type ServerEvent =
   | { t: 'hello'; clientId: string; serverId: string }
   | { t: 'workspace'; op: 'put' | 'del'; workspace: Workspace }
   | { t: 'session'; op: 'put' | 'del'; session: Session }
   | { t: 'thread'; op: 'put' | 'del'; thread: Thread }
-  | { t: 'item'; threadId: ID; item: Item }
-  | { t: 'item_del'; threadId: ID; itemId: ID }
-  | { t: 'delta'; threadId: ID; itemId: ID; field: 'text' | 'output'; text: string }
+  | { t: 'item'; threadId: ID; item: Item; seq?: number }
+  | { t: 'item_del'; threadId: ID; itemId: ID; seq?: number }
+  | { t: 'delta'; threadId: ID; itemId: ID; field: 'text' | 'output'; text: string; seq?: number }
   | { t: 'providers'; providers: Provider[] }
   | { t: 'engines'; engines: EngineStatus[] }
   | { t: 'settings'; settings: Settings }
@@ -862,6 +878,10 @@ export type ServerEvent =
 export interface ThreadSnapshot {
   thread: Thread;
   items: Item[];
+  /** The `seq` of the thread's last event the items include: later events apply on top, earlier ones are in them. */
+  seq?: number;
+  /** The run of the server that numbered them (the `serverId` of its `hello`); numbers restart with it. */
+  server?: string;
 }
 
 export interface SearchHit {

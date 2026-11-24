@@ -15,6 +15,23 @@ import { Pane, TypeBadge, errText, upsertProvider } from '../shared.tsx';
 import { pushModal } from '../stack.ts';
 import { ProviderIconBox } from './ProviderIcon.tsx';
 
+/** `NAME=value` / `Name: value` lines of what a link will write. */
+function Pairs({ map, sep }: { map: Record<string, string>; sep: string }) {
+  return (
+    <>
+      {Object.entries(map).map(([k, v]) => (
+        <div key={k} className="pv-dl-ep">
+          <span className="mono ellipsis" title={`${k}${sep}${v}`}>
+            {k}
+            {sep}
+            {v}
+          </span>
+        </div>
+      ))}
+    </>
+  );
+}
+
 const APP_LABEL: Record<string, string> = { claude: 'Claude Code', 'claude-desktop': 'Claude Desktop', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode', openclaw: 'OpenClaw', hermes: 'Hermes', kimi: 'Kimi CLI', pi: 'Pi', grokbuild: 'Grok Build', copilot: 'GitHub Copilot' };
 
 export function DeepLinkImport({ onBack, onDone }: { onBack: () => void; onDone: () => void }) {
@@ -153,6 +170,23 @@ export function DeepLinkImport({ onBack, onDone }: { onBack: () => void; onDone:
                 <>
                   <dt>{t('pv.dl.notes')}</dt>
                   <dd>{preview.notes}</dd>
+                </>
+              ) : null}
+              {/* Everything the import writes besides the fields above (secret header values arrive masked). */}
+              {preview.env && Object.keys(preview.env).length ? (
+                <>
+                  <dt>{t('pv.dl.env')}</dt>
+                  <dd>
+                    <Pairs map={preview.env} sep="=" />
+                  </dd>
+                </>
+              ) : null}
+              {preview.headers && Object.keys(preview.headers).length ? (
+                <>
+                  <dt>{t('pv.dl.headers')}</dt>
+                  <dd>
+                    <Pairs map={preview.headers} sep=": " />
+                  </dd>
                 </>
               ) : null}
             </dl>

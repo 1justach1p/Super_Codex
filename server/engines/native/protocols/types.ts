@@ -117,20 +117,65 @@ export function quirksFor(provider: Provider, model?: string): Quirks {
   return q;
 }
 
+/** Parts of a request body that hold the conversation or tool schemas, not request fields. */
+const NOT_FIELDS = new Set(['messages', 'input', 'contents', 'system', 'systemInstruction', 'system_instruction', 'instructions', 'parameters', 'input_schema', 'parametersJsonSchema', 'properties', 'format']);
+
+/**
+ * Whether `field` was sent: a dotted path from the root, or a key / tool `type` (`web_search_20260209`)
+ * anywhere in the request's settings — never inside the conversation or a tool's schema.
+ */
+export function fieldSent(body: unknown, field: string): boolean {
+  if (!body || typeof body !== 'object') return false;
+  if (field.includes('.')) {
+    let v: any = body;
+    for (const k of field.split('.')) v = v && typeof v === 'object' ? v[k] : undefined;
+    return v !== undefined;
+  }
+  const walk = (v: unknown, depth: number): boolean => {
+    if (depth > 5 || !v || typeof v !== 'object') return false;
+    if (Array.isArray(v)) return v.some((x) => walk(x, depth + 1));
+    for (const [k, x] of Object.entries(v)) {
+      if (x === undefined) continue;
+      if (k === field) return true;
+      if (k === 'type' && typeof x === 'string' && (x === field || x.startsWith(`${field}_`))) return true;
+      if (!NOT_FIELDS.has(k) && walk(x, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(body, 0);
+}
+
+/**
+ * Whether an error names `field` itself: the whole path or its last segment as a token of its own
+ * (`thinking` is not named by `enable_thinking`; `web_search` is by `web_search_20260209`), and not as
+ * the name of a function.
+ */
+function namesField(lower: string, field: string): boolean {
+  const tokens = new Set([field.toLowerCase(), field.split('.').pop()!.toLowerCase()]);
+  for (const token of tokens) {
+    const re = new RegExp(`(?<![a-z0-9_])${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9]|_(?!\\d|tool))`, 'g');
+    for (const m of lower.matchAll(re)) {
+      if (!/function\s*['"`]?$/.test(lower.slice(Math.max(0, m.index - 12), m.index))) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * If a 400 names a request field the endpoint does not understand, remember to omit it.
- * Returns the field that was newly dropped (so the caller can retry), or undefined.
+ * Only a field that `body` (the rejected request) actually carries and that the error names
+ * on its own is learnt; an error about a place in the conversation (`messages.1…`, `input[3]…`)
+ * is about the history, not a field. Returns the field that was newly dropped (so the caller
+ * can retry), or undefined.
  */
-export function learnFromBadRequest(q: Quirks, message: string, candidates: string[]): string | undefined {
+export function learnFromBadRequest(q: Quirks, message: string, candidates: string[], body: unknown): string | undefined {
   const lower = message.toLowerCase();
   if (!/unknown|unsupported|not supported|unrecognized|unexpected|invalid|not allowed|extra|does not support|no such|不支持|未知/.test(lower)) return undefined;
+  if (/(?<![a-z0-9_])(messages|input|contents)(\.\d+|\[\d+\])/.test(lower)) return undefined;
   for (const field of candidates) {
-    if (q.drop.has(field)) continue;
-    const name = field.split('.').pop()!.toLowerCase();
-    if (lower.includes(name)) {
-      q.drop.add(field);
-      return field;
-    }
+    if (q.drop.has(field) || !fieldSent(body, field) || !namesField(lower, field)) continue;
+    q.drop.add(field);
+    return field;
   }
   return undefined;
 }

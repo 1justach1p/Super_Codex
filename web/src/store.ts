@@ -18,15 +18,20 @@ import type {
   SessionKind,
   Settings,
   Thread,
+  ThreadSnapshot,
   UsageSummary,
   Workspace,
 } from '../../shared/types.ts';
 import type { McpServerState } from '../../shared/mcp-types.ts';
 import { parseGoalCommand } from '../../shared/goal.ts';
 import { ApiError, api, connectEvents } from './api.ts';
+import type { SendMode } from './api.ts';
 import { currentCss } from './fonts.ts';
 import { detectLocale, setLocale, t } from './i18n/index.ts';
+import { splitQuoted } from './quotes.ts';
+import type { Quote, QuoteDraft } from './quotes.ts';
 import { refusalText } from './servertext.ts';
+import { hasUnsaved } from './unsaved.ts';
 import { load, providerHints, save, uid } from './util.ts';
 
 export type View = 'chat' | 'history' | 'search' | 'plans';
@@ -109,22 +114,22 @@ export interface AppState {
   locale: Locale;
   isMobile: boolean;
   drafts: Record<ID, string>;
+  /** Passages quoted into each conversation's composer (Reply on a selection), until sent. */
+  quotes: Record<ID, Quote[]>;
+  /** The reply box asked this conversation's composer to send now; the composer takes it (and clears it). */
+  sendNow: { threadId: ID; n: number } | null;
   /** Per device: show every tool call instead of folding finished steps into one summary row. */
   expandTools: boolean;
   /** A call to bring into view in the conversation (opened, with a brief highlight); `n` counts requests. */
   reveal: { id: ID; n: number } | null;
+  /** The host's IANA time zone (scheduled tasks run on its clock); unset until it says. */
+  hostTimeZone?: string;
 }
 
 const MOBILE_QUERY = '(max-width: 760px)';
-const clientId = (() => {
-  // One id per tab: two tabs on the same device are separate event subscribers.
-  let id = sessionStorage.getItem('sc.clientId');
-  if (!id) {
-    id = uid('cl');
-    sessionStorage.setItem('sc.clientId', id);
-  }
-  return id;
-})();
+// One id per page load: two tabs on the same device are separate event subscribers — a duplicated
+// tab too, which copies sessionStorage (a shared id made the two streams replace each other endlessly).
+const clientId = uid('cl');
 
 export const useStore = create<AppState>(() => ({
   phase: 'loading',
@@ -165,6 +170,8 @@ export const useStore = create<AppState>(() => ({
   locale: load<Locale | null>('sc.locale', null) ?? detectLocale(),
   isMobile: window.matchMedia(MOBILE_QUERY).matches,
   drafts: load<Record<ID, string>>('sc.drafts', {}),
+  quotes: load<Record<ID, Quote[]>>('sc.quotes', {}),
+  sendNow: null,
   expandTools: load('sc.tools.expand', false),
   reveal: null,
 }));
@@ -274,6 +281,8 @@ export const useActiveWorkspace = () =>
 const DRAFT = 'draft:';
 /** The start page's composer stands on a draft tab with this id prefix; it never reaches the server. */
 export const isDraftId = (id: ID) => id.startsWith(DRAFT);
+/** The id of a project's start-page draft (its unsent text is kept under it, as a tab's is). */
+export const draftIdOf = (workspaceId: ID): ID => DRAFT + workspaceId;
 
 /** Keep the draft's effort, fast mode and context size right for its model, as the server does for a tab. */
 function fitDraft(th: Thread, providers: Provider[], preferred?: ModelRef | null): Thread {
@@ -290,7 +299,7 @@ function fitDraft(th: Thread, providers: Provider[], preferred?: ModelRef | null
 function makeDraft(s: AppState, workspaceId: ID, from?: Thread): Thread {
   const st = s.settings;
   const blank: Thread = {
-    id: DRAFT + workspaceId,
+    id: draftIdOf(workspaceId),
     sessionId: '',
     workspaceId,
     title: '',
@@ -360,7 +369,9 @@ export function reportError(e: unknown): void {
       set({ phase: 'pairing' });
       return;
     }
-    toast(e.message === 'NETWORK' ? t('err.network') : refusalText(e.code, e.message, t), 'error', 6000);
+    // Called off on purpose (`RequestOptions.signal`): nothing to report.
+    if (e.status === 0 && e.message === 'ABORTED') return;
+    toast(e.message === 'NETWORK' ? t('err.network') : e.status === 0 && e.message === 'TIMEOUT' ? t('err.timeout') : refusalText(e.code, e.message, t), 'error', 6000);
   } else toast(e instanceof Error ? e.message : String(e), 'error', 6000);
 }
 
@@ -378,6 +389,15 @@ export async function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
 
 let serverId: string | null = null;
 let disconnect: (() => void) | null = null;
+
+/**
+ * Threads whose transcript here may have missed events: the server streams only the thread on
+ * screen, and nothing while the stream is down. They are loaded again when shown.
+ */
+const stale = new Set<ID>();
+const markStale = () => {
+  for (const id of Object.keys(get().loaded)) stale.add(id);
+};
 
 function applyBootstrap(b: Bootstrap): void {
   const sessions: Record<ID, Session> = {};
@@ -415,6 +435,7 @@ function applyBootstrap(b: Bootstrap): void {
     engines: b.engines,
     usage: b.usage,
     schedules: b.schedules,
+    hostTimeZone: b.timeZone,
     activeSessionId: active,
     startWorkspaceId: active ? null : start,
   });
@@ -458,44 +479,42 @@ function upsertItem(list: Item[], item: Item): Item[] {
   return [...list, item];
 }
 
-function applyEvent(ev: ServerEvent): void {
-  switch (ev.t) {
-    case 'hello':
-      // A different server id means the host restarted: everything we hold may be stale.
-      if (serverId && serverId !== ev.serverId) void actions.resync();
-      serverId = ev.serverId;
-      // The stream is (re)established: the server knows nothing about this connection's threads yet.
-      void syncSubscriptions(true);
-      break;
-    case 'workspace':
-      set((s) => ({ workspaces: ev.op === 'del' ? s.workspaces.filter((w) => w.id !== ev.workspace.id) : [...s.workspaces.filter((w) => w.id !== ev.workspace.id), ev.workspace].sort((a, b) => a.order - b.order) }));
-      if (ev.op === 'del' && get().startWorkspaceId === ev.workspace.id) actions.showStart(topWorkspaces(get().workspaces)[0]?.id ?? null);
-      break;
-    case 'session': {
-      // The conversation in view was deleted: its workspace's start page shows, not some other conversation.
-      const shown = ev.op === 'del' && get().activeSessionId === ev.session.id;
-      set((s) => {
-        const sessions = { ...s.sessions };
-        if (ev.op === 'del') delete sessions[ev.session.id];
-        else sessions[ev.session.id] = ev.session;
-        return { sessions };
-      });
-      if (shown) actions.showStart(ev.session.workspaceId, ev.session.kind);
-      break;
+type ThreadEvent = Extract<ServerEvent, { t: 'item' | 'item_del' | 'delta' }>;
+
+/**
+ * Live events of a thread whose snapshot is on its way, with the server run that numbered
+ * them: once it lands, those it does not include yet are applied on top of it.
+ */
+const buffered = new Map<ID, { server: string | null; ev: ThreadEvent }[]>();
+/** Per thread: the `seq` of the last event its transcript here includes, and the server run that numbered it. */
+const applied = new Map<ID, { seq: number; server: string | null }>();
+
+function applyThreadEvent(ev: ThreadEvent, server: string | null = serverId): void {
+  const waiting = buffered.get(ev.threadId);
+  if (waiting) {
+    waiting.push({ server, ev });
+    return;
+  }
+  if (ev.seq !== undefined) {
+    const at = applied.get(ev.threadId);
+    // Already in what is shown (a snapshot taken after it), or sent twice.
+    if (at && at.server === server && ev.seq <= at.seq) return;
+    // Numbered by another run of the server than what is shown: no comparing them, and what is
+    // shown is out of date (a restart reloads the thread on screen).
+    if (at && at.server !== server) stale.add(ev.threadId);
+    // Some were never streamed here (the connection dropped them): reload rather than show a
+    // transcript with a hole in it.
+    else if (at && ev.seq > at.seq + 1) {
+      stale.add(ev.threadId);
+      if (wanted === ev.threadId) void actions.loadThread(ev.threadId);
     }
-    case 'thread':
-      set((s) => {
-        const threads = { ...s.threads };
-        if (ev.op === 'del') {
-          delete threads[ev.thread.id];
-          const items = { ...s.items };
-          delete items[ev.thread.id];
-          return { threads, items };
-        }
-        threads[ev.thread.id] = ev.thread;
-        return { threads };
-      });
-      break;
+    applied.set(ev.threadId, { seq: ev.seq, server });
+  }
+  reduceThreadEvent(ev);
+}
+
+function reduceThreadEvent(ev: ThreadEvent): void {
+  switch (ev.t) {
     case 'item':
       set((s) => (s.loaded[ev.threadId] ? { items: { ...s.items, [ev.threadId]: upsertItem(s.items[ev.threadId] ?? [], ev.item) } } : s));
       break;
@@ -516,6 +535,72 @@ function applyEvent(ev: ServerEvent): void {
         }
         return s;
       });
+      break;
+  }
+}
+
+/** The latest load of a thread is over: show its snapshot (if any), then what came meanwhile that it does not include. */
+function settleLoad(threadId: ID, snap: ThreadSnapshot | undefined): void {
+  const waiting = buffered.get(threadId) ?? [];
+  buffered.delete(threadId);
+  if (snap) {
+    // Up to date only while the server streams it here; otherwise it is loaded again when shown.
+    if (wanted === threadId) stale.delete(threadId);
+    else stale.add(threadId);
+    set((s) => ({ items: { ...s.items, [threadId]: snap.items }, loaded: { ...s.loaded, [threadId]: true }, threads: { ...s.threads, [threadId]: snap.thread } }));
+    if (snap.seq !== undefined) applied.set(threadId, { seq: snap.seq, server: snap.server ?? null });
+    else applied.delete(threadId);
+  } else if (get().loaded[threadId]) stale.add(threadId);
+  for (const x of waiting) applyThreadEvent(x.ev, x.server);
+}
+
+function applyEvent(ev: ServerEvent): void {
+  switch (ev.t) {
+    case 'hello':
+      // A different server id means the host restarted: everything we hold may be stale.
+      if (serverId && serverId !== ev.serverId) void actions.resync();
+      serverId = ev.serverId;
+      // The stream is (re)established: the server knows nothing about this connection's threads yet.
+      void syncSubscriptions(true);
+      break;
+    case 'workspace':
+      set((s) => ({ workspaces: ev.op === 'del' ? s.workspaces.filter((w) => w.id !== ev.workspace.id) : [...s.workspaces.filter((w) => w.id !== ev.workspace.id), ev.workspace].sort((a, b) => a.order - b.order) }));
+      // (The project is gone: there is nothing to stay on, unsaved edits or not.)
+      if (ev.op === 'del' && get().startWorkspaceId === ev.workspace.id) unguarded(() => actions.showStart(topWorkspaces(get().workspaces)[0]?.id ?? null));
+      break;
+    case 'session': {
+      // The conversation in view was deleted: its workspace's start page shows, not some other conversation.
+      const shown = ev.op === 'del' && get().activeSessionId === ev.session.id;
+      set((s) => {
+        const sessions = { ...s.sessions };
+        if (ev.op === 'del') delete sessions[ev.session.id];
+        else sessions[ev.session.id] = ev.session;
+        return { sessions };
+      });
+      if (shown) unguarded(() => actions.showStart(ev.session.workspaceId, ev.session.kind));
+      break;
+    }
+    case 'thread':
+      if (ev.op === 'del') {
+        buffered.delete(ev.thread.id);
+        applied.delete(ev.thread.id);
+      }
+      set((s) => {
+        const threads = { ...s.threads };
+        if (ev.op === 'del') {
+          delete threads[ev.thread.id];
+          const items = { ...s.items };
+          delete items[ev.thread.id];
+          return { threads, items };
+        }
+        threads[ev.thread.id] = ev.thread;
+        return { threads };
+      });
+      break;
+    case 'item':
+    case 'item_del':
+    case 'delta':
+      applyThreadEvent(ev);
       break;
     case 'providers':
       set({ providers: ev.providers });
@@ -548,16 +633,70 @@ function applyEvent(ev: ServerEvent): void {
   }
 }
 
-let subscribed = '';
-async function syncSubscriptions(force = false): Promise<void> {
-  const s = get();
-  const th = activeThreadOf(s);
-  const ids = th ? [th.id] : [];
-  const key = ids.join(',');
-  if (!force && key === subscribed) return;
-  subscribed = key;
-  await api.subscribe(clientId, ids).catch(() => {});
+/** The thread the server should stream to this tab ('' = none), and what it was last told successfully. */
+let wanted = '';
+let told: string | null = null;
+let telling: Promise<void> = Promise.resolve();
+function syncSubscriptions(force = false): Promise<void> {
+  const th = activeThreadOf(get());
+  const key = th ? th.id : '';
+  // A thread leaving the subscription stops receiving its events: what is held of it goes stale.
+  if (wanted && wanted !== key) stale.add(wanted);
+  wanted = key;
+  if (!force && key === told) return telling;
+  // One request at a time, the latest wish last: an earlier one that is slow to arrive cannot
+  // overwrite a later one on the server.
+  telling = telling.then(async () => {
+    if (!force && told === wanted) return;
+    const now = wanted;
+    try {
+      await api.subscribe(clientId, now ? [now] : []);
+      told = now;
+    } catch (e) {
+      told = null;
+      // Not told: try again while the stream is up (a new stream subscribes again by itself).
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500) && get().connected) window.setTimeout(() => void syncSubscriptions(), 2000);
+    }
+  });
+  return telling;
 }
+
+// ───────────────────────────── unsaved edits ─────────────────────────────
+
+/** Set while a navigation runs that the user already agreed to, or that has to happen anyway. */
+let leaving = false;
+
+/** Ask whether to discard the unsaved changes of an editor (the file viewer) that leaving would unmount. */
+function confirmLeave(): Promise<boolean> {
+  return new Promise((resolve) =>
+    actions.confirm({ title: t('files.discardTitle'), confirmLabel: t('files.discard'), danger: true, onConfirm: () => resolve(true), onCancel: () => resolve(false) }),
+  );
+}
+
+/** Whether a navigation may go ahead now. With unsaved edits the user is asked, and `retry` runs once they agree. */
+function mayLeave(retry: () => void): boolean {
+  if (leaving || !hasUnsaved()) return true;
+  void confirmLeave().then((ok) => ok && unguarded(retry));
+  return false;
+}
+
+/** Run a navigation without asking about unsaved edits. */
+function unguarded<T>(fn: () => T): T {
+  const was = leaving;
+  leaving = true;
+  try {
+    return fn();
+  } finally {
+    leaving = was;
+  }
+}
+
+/** Snapshot requests per thread: only the latest one's answer is kept (they can come back out of order). */
+const loadSeq = new Map<ID, number>();
+const loading = new Map<ID, Promise<void>>();
+
+/** The conversation a start page is creating, so that a second message sent meanwhile goes into it. */
+let starting: { workspaceId: ID; thread: Promise<ID | undefined> } | null = null;
 
 // ───────────────────────────── actions ─────────────────────────────
 
@@ -578,6 +717,8 @@ export const actions = {
   },
 
   async resync(): Promise<void> {
+    // (Called at start and when the host restarted: nothing held of the transcripts can be trusted.)
+    markStale();
     try {
       applyBootstrap(await api.bootstrap());
     } catch (e) {
@@ -599,6 +740,12 @@ export const actions = {
           if (!was && serverId) void actions.refreshVisible();
         },
         onDown: () => set({ connected: false }),
+        onUnauthorized: () => {
+          // The device was unpaired: stop the stream and ask to pair again (pairing starts a new one).
+          disconnect?.();
+          disconnect = null;
+          set({ phase: 'pairing', connected: false });
+        },
       });
     }
     const th = activeThreadOf(get());
@@ -608,12 +755,14 @@ export const actions = {
   },
 
   async refreshVisible(): Promise<void> {
+    // Events were missed while the stream was down: every transcript held here is out of date.
+    markStale();
     try {
       applyBootstrap(await api.bootstrap());
     } catch {
       return;
     }
-    subscribed = '';
+    told = null;
     const th = activeThreadOf(get());
     if (th) await actions.loadThread(th.id, true);
   },
@@ -637,6 +786,8 @@ export const actions = {
   },
 
   setView(view: View): void {
+    // Another view takes the place of the conversation and its panel.
+    if (view !== 'chat' && get().view === 'chat' && !mayLeave(() => actions.setView(view))) return;
     set({ view, ...(get().isMobile ? { sidebarOpen: false } : {}) });
   },
 
@@ -648,6 +799,7 @@ export const actions = {
 
   togglePanel(open?: boolean, tab?: PanelTab): void {
     const next = open ?? !get().panelOpen;
+    if (((!next && get().panelOpen) || (tab && tab !== get().panelTab)) && !mayLeave(() => actions.togglePanel(open, tab))) return;
     if (tab) set({ panelTab: tab, panelTabs: withPanelTab(tab) });
     else if (!get().panelTabs.includes(get().panelTab)) set({ panelTab: get().panelTabs[0] });
     set({ panelOpen: next });
@@ -656,6 +808,7 @@ export const actions = {
   },
 
   setPanelTab(tab: PanelTab): void {
+    if (!mayLeave(() => actions.setPanelTab(tab))) return;
     set({ panelTab: tab, panelTabs: withPanelTab(tab), panelFile: null, panelDiff: null });
     save('sc.panel.tab', tab);
   },
@@ -666,10 +819,12 @@ export const actions = {
     const at = tabs.indexOf(tab);
     if (at < 0) return;
     const rest = tabs.filter((x) => x !== tab);
+    // Closing the files tab, or the panel, takes the file viewer away.
+    if ((tab === 'files' || !rest.length) && !mayLeave(() => actions.closePanelTab(tab))) return;
     if (!rest.length) {
       set({ panelTabs: [...PANEL_TABS] });
       save('sc.panel.tabs', PANEL_TABS);
-      actions.togglePanel(false);
+      unguarded(() => actions.togglePanel(false));
       return;
     }
     const was = get().panelTab;
@@ -680,10 +835,12 @@ export const actions = {
   },
 
   openFile(path: string | null): void {
+    if (path !== get().panelFile && !mayLeave(() => actions.openFile(path))) return;
     set({ panelOpen: true, panelTab: 'files', panelTabs: withPanelTab('files'), panelFile: path, panelDiff: null });
   },
 
   openDiff(path: string | null): void {
+    if (!mayLeave(() => actions.openDiff(path))) return;
     set({ panelOpen: true, panelTab: 'changes', panelTabs: withPanelTab('changes'), panelDiff: path, panelFile: null });
   },
 
@@ -692,18 +849,41 @@ export const actions = {
   },
 
   async loadThread(threadId: ID, force = false): Promise<void> {
-    if (!force && get().loaded[threadId]) {
+    if (!force && get().loaded[threadId] && !stale.has(threadId)) {
       void syncSubscriptions();
       return;
     }
-    // Subscribe first so nothing streamed during the fetch is lost; the snapshot then wins.
-    await syncSubscriptions(true);
-    const snap = await run(() => api.thread(threadId));
-    if (!snap) return;
-    set((s) => ({ items: { ...s.items, [threadId]: snap.items }, loaded: { ...s.loaded, [threadId]: true }, threads: { ...s.threads, [threadId]: snap.thread } }));
+    // Already on its way (opening a conversation asks twice: openSession and the subscription listener).
+    const pending = loading.get(threadId);
+    if (pending && !force) return pending;
+    const seq = (loadSeq.get(threadId) ?? 0) + 1;
+    loadSeq.set(threadId, seq);
+    // What streams in from now on waits for the snapshot, and is applied on top of it where newer.
+    if (!buffered.has(threadId)) buffered.set(threadId, []);
+    const job = (async () => {
+      let snap: ThreadSnapshot | undefined;
+      try {
+        // Subscribe first so nothing streamed during the fetch is lost.
+        await syncSubscriptions(true);
+        snap = await run(() => api.thread(threadId));
+      } finally {
+        // A later request for this thread was made meanwhile: its answer is the one to keep.
+        // (Settled even on a failure, so the events held back for it are not held forever.)
+        if (loadSeq.get(threadId) === seq) settleLoad(threadId, snap);
+      }
+    })();
+    loading.set(threadId, job);
+    try {
+      await job;
+    } finally {
+      if (loading.get(threadId) === job) loading.delete(threadId);
+    }
   },
 
   async openSession(sessionId: ID, threadId?: ID): Promise<void> {
+    if (!get().sessions[sessionId]) return;
+    // Another conversation (or tab) closes the file the panel shows: unsaved edits are asked about first.
+    if (!leaving && hasUnsaved() && !(await confirmLeave())) return;
     const se = get().sessions[sessionId];
     if (!se) return;
     const threads = get().threads;
@@ -729,6 +909,7 @@ export const actions = {
    * first message is sent from it. `null` (no workspace left) shows the empty window.
    */
   showStart(workspaceId: ID | null, kind: SessionKind = 'coding', from: Thread | undefined = activeThreadOf(get()), worktree?: { base: string } | null): void {
+    if (!mayLeave(() => actions.showStart(workspaceId, kind, from, worktree))) return;
     const s = get();
     // A worktree has no start page of its own: a new conversation starts from its project.
     const ws = projectOf(s.workspaces, workspaceId);
@@ -745,8 +926,19 @@ export const actions = {
     const draft = s.startDraft;
     const wsId = s.startWorkspaceId;
     if (!draft || !wsId) return false;
+    // Sent again while the first message is still making the conversation (a worktree takes a
+    // moment): it goes into that conversation, after the first one, instead of making another.
+    if (starting?.workspaceId === wsId) {
+      const id = await starting.thread;
+      return id ? actions.send(id, text, attachments) : false;
+    }
+    // The conversation that opens closes the file the panel shows: unsaved edits are asked about first.
+    if (!leaving && hasUnsaved() && !(await confirmLeave())) return false;
     let created: { session: Session; thread: Thread } | undefined;
     const worktree = s.startKind === 'chat' ? null : s.startWorktree;
+    let settle: (id: ID | undefined) => void = () => {};
+    const mine = { workspaceId: wsId, thread: new Promise<ID | undefined>((resolve) => (settle = resolve)) };
+    starting = mine;
     try {
       // Making a worktree takes a moment (a checkout of the repository): say so meanwhile.
       if (worktree) set({ startBusy: true });
@@ -756,14 +948,18 @@ export const actions = {
       const { session } = created;
       set((st) => ({ sessions: { ...st.sessions, [session.id]: session }, threads: { ...st.threads, [thread.id]: thread } }));
       // Open (and subscribe to) the conversation first, so the message and the answer stream into it.
-      await actions.openSession(session.id, thread.id);
+      await unguarded(() => actions.openSession(session.id, thread.id));
       await api.send(thread.id, text, attachments);
+      settle(thread.id);
       return true;
     } catch (e) {
+      settle(undefined);
       reportError(e);
       // Nothing was said in it: do not leave an empty conversation behind.
       if (created) await api.deleteSession(created.session.id).catch(() => {});
       return false;
+    } finally {
+      if (starting === mine) starting = null;
     }
   },
 
@@ -786,11 +982,14 @@ export const actions = {
   async newThread(draft?: string): Promise<void> {
     const sid = get().activeSessionId;
     if (!sid) return;
+    // Asked before the tab exists (the new tab closes the file the panel shows).
+    if (!leaving && hasUnsaved() && !(await confirmLeave())) return;
     const th = await run(() => api.createThread(sid));
     if (!th) return;
+    stale.delete(th.id);
     set((s) => ({ threads: { ...s.threads, [th.id]: th }, items: { ...s.items, [th.id]: [] }, loaded: { ...s.loaded, [th.id]: true } }));
-    if (draft) actions.setDraft(th.id, draft);
-    await actions.openSession(sid, th.id);
+    if (draft) actions.restoreDraft(th.id, draft);
+    await unguarded(() => actions.openSession(sid, th.id));
   },
 
   /**
@@ -799,18 +998,23 @@ export const actions = {
    * tab shows the workspace's start page.
    */
   async closeTab(threadId: ID): Promise<void> {
+    const shown = (st: AppState) => !!st.threads[threadId] && st.activeSessionId === st.threads[threadId].sessionId && activeThreadOf(st)?.id === threadId;
+    // Closing the tab on screen leaves it: unsaved edits are asked about first (keeping them keeps the tab).
+    if (shown(get()) && !leaving && hasUnsaved() && !(await confirmLeave())) return;
     const s = get();
     const th = s.threads[threadId];
     if (!th) return;
     const se = s.sessions[th.sessionId];
     const items = s.items[threadId];
     const untouched = th.stats.turns === 0 && th.status === 'idle' && !th.queued.length && !items?.length;
-    if (s.activeSessionId === th.sessionId && activeThreadOf(s)?.id === threadId) {
+    if (shown(s)) {
       const open = se ? openThreadIds(s, se) : [];
       const at = open.indexOf(threadId);
       const next = open[at + 1] ?? open[at - 1];
-      if (se && next) void actions.openSession(se.id, next);
-      else actions.showStart(th.workspaceId, se?.kind ?? 'coding', th);
+      unguarded(() => {
+        if (se && next) void actions.openSession(se.id, next);
+        else actions.showStart(th.workspaceId, se?.kind ?? 'coding', th);
+      });
     }
     if (untouched) {
       await run(() => api.deleteThread(threadId));
@@ -858,7 +1062,54 @@ export const actions = {
     save('sc.drafts', drafts);
   },
 
-  async send(threadId: ID, text: string, attachments: Attachment[] = []): Promise<boolean> {
+  setQuotes(threadId: ID, list: Quote[], sendNow = false): void {
+    const quotes = { ...get().quotes };
+    if (list.length) quotes[threadId] = list;
+    else delete quotes[threadId];
+    // One update: the composer sees the new quote and the request to send together.
+    set({ quotes, ...(sendNow ? { sendNow: { threadId, n: (get().sendNow?.n ?? 0) + 1 } } : {}) });
+    save('sc.quotes', quotes);
+  },
+
+  /** Quote a passage into the conversation's composer (Reply); `sendNow`: and send the message at once. */
+  addQuote(threadId: ID, q: QuoteDraft, sendNow = false): void {
+    const reply = q.reply?.trim();
+    actions.setQuotes(threadId, [...(get().quotes[threadId] ?? []), { id: uid('q'), text: q.text, ...(reply ? { reply } : {}) }], sendNow);
+  },
+
+  /** Change what a quote card says in reply; `sendNow`: and send the message at once. */
+  updateQuote(threadId: ID, id: string, reply: string, sendNow = false): void {
+    const r = reply.trim();
+    actions.setQuotes(
+      threadId,
+      (get().quotes[threadId] ?? []).map((q) => (q.id === id ? { id: q.id, text: q.text, ...(r ? { reply: r } : {}) } : q)),
+      sendNow,
+    );
+  },
+
+  removeQuote(threadId: ID, id: string): void {
+    actions.setQuotes(
+      threadId,
+      (get().quotes[threadId] ?? []).filter((q) => q.id !== id),
+    );
+  },
+
+  /** The composer takes a send request made for its conversation (once). */
+  takeSendNow(threadId: ID): boolean {
+    if (get().sendNow?.threadId !== threadId) return false;
+    set({ sendNow: null });
+    return true;
+  },
+
+  /** Put a sent message back into a composer: its leading quotes as quote cards again, the rest as text. */
+  restoreDraft(threadId: ID, body: string): void {
+    const { quotes, text } = splitQuoted(body);
+    if (quotes.length) actions.setQuotes(threadId, [...(get().quotes[threadId] ?? []), ...quotes.map((q) => ({ id: uid('q'), ...q }))]);
+    actions.setDraft(threadId, text);
+  },
+
+  /** `mode`: for a message typed while the agent works, into its turn (`steer`) or after it (`queue`). */
+  async send(threadId: ID, text: string, attachments: Attachment[] = [], mode?: SendMode): Promise<boolean> {
     if (isDraftId(threadId)) return actions.sendFromStart(text, attachments);
     const goalCmd = parseGoalCommand(text);
     const goal = get().threads[threadId]?.goal;
@@ -881,7 +1132,7 @@ export const actions = {
       if (!replace) return false;
     }
     try {
-      await api.send(threadId, text, attachments);
+      await api.send(threadId, text, attachments, mode);
       return true;
     } catch (e) {
       reportError(e);
@@ -937,8 +1188,8 @@ export const actions = {
 
   async updateSettings(p: Partial<Settings>): Promise<void> {
     const prev = get().settings;
-    if (prev) {
-      const next = { ...prev, ...p } as Settings;
+    const next = prev ? ({ ...prev, ...p } as Settings) : null;
+    if (next) {
       set({ settings: next });
       applyAppearance(next);
     }
@@ -946,6 +1197,22 @@ export const actions = {
     if (s) {
       set({ settings: s });
       applyAppearance(s);
+    } else if (prev && next) {
+      // Refused: put back what it was — only where nothing else (a later change, the server's
+      // own word) has replaced the value shown meanwhile.
+      const cur = get().settings;
+      if (!cur) return;
+      const back = { ...cur } as Record<string, unknown>;
+      let undo = false;
+      for (const k of Object.keys(p) as (keyof Settings)[]) {
+        if (cur[k] !== next[k]) continue;
+        back[k] = prev[k];
+        undo = true;
+      }
+      if (undo) {
+        set({ settings: back as unknown as Settings });
+        applyAppearance(back as unknown as Settings);
+      }
     }
   },
 
@@ -963,7 +1230,8 @@ useStore.subscribe((s, prev) => {
   const a = activeThreadOf(s)?.id;
   const b = activeThreadOf(prev)?.id;
   if (a !== b) {
-    if (a && !s.loaded[a]) void actions.loadThread(a);
+    // A thread seen before may have missed events while it was not on screen: it is loaded again.
+    if (a && (!s.loaded[a] || stale.has(a))) void actions.loadThread(a);
     else void syncSubscriptions();
   }
 });

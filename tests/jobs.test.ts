@@ -137,7 +137,9 @@ const turnEnds = (items: Item[]) => items.filter((i) => i.type === 'turn_end');
 test('a background command that ends while the thread is idle wakes the agent with the news', async () => {
   const threadId = newThread();
   script = [
-    () => ({ calls: [{ tool: /^(bash|shell)/i, args: background(node("setTimeout(()=>console.log('build finished fine'),500)")) }] }),
+    // Long enough to outlast the turn on a loaded machine: one that ends while the turn wraps up
+    // wakes the agent straight after it, and the thread is never seen idle in between.
+    () => ({ calls: [{ tool: /^(bash|shell)/i, args: background(node("setTimeout(()=>console.log('build finished fine'),1500)")) }] }),
     () => ({ text: 'Started the build in the background.' }),
     // The wake turn: react to the news.
     () => ({ text: 'The build passed.' }),
@@ -172,9 +174,10 @@ test('a background command that ends while the thread is idle wakes the agent wi
 test('a command that ends during the turn is reported in that turn, without a second one', async () => {
   const threadId = newThread();
   script = [
-    () => ({ calls: [{ tool: /^(bash|shell)/i, args: background(node("console.log('quick job done')")) }] }),
+    // It outlives the first moments a background start waits for (an end within those is in the call's own result).
+    () => ({ calls: [{ tool: /^(bash|shell)/i, args: background(node("setTimeout(()=>console.log('quick job done'),700)")) }] }),
     // While the model "works" on something else, the background command ends.
-    () => ({ calls: [{ tool: /^(bash|shell)/i, args: (props) => ({ command: node('setTimeout(()=>{},700)'), ...(props.includes('description') ? { description: 'wait' } : {}) }) }] }),
+    () => ({ calls: [{ tool: /^(bash|shell)/i, args: (props) => ({ command: node('setTimeout(()=>{},1500)'), ...(props.includes('description') ? { description: 'wait' } : {}) }) }] }),
     (r) => ({ text: texts(r.messages, 'user').some((t) => t.includes('[Background command finished]') && t.includes('quick job done')) ? 'Saw the news in this turn.' : 'No news.' }),
   ];
   await runtime.sendMessage(threadId, { text: 'start a job and keep working' });

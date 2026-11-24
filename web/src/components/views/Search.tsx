@@ -60,11 +60,14 @@ export function SearchView() {
   const list = useRef<HTMLDivElement>(null);
   const seq = useRef(0);
   const flush = useRef<(() => void) | null>(null);
+  /** Enter was pressed before the results of this query arrived: open the first one when they do. */
+  const openOnArrival = useRef<string | null>(null);
   const q = query.trim();
 
   // Debounced search; a response that arrives after a newer query was typed is dropped.
   useEffect(() => {
     keptQuery = query;
+    if (openOnArrival.current !== q) openOnArrival.current = null;
     const id = ++seq.current;
     if (!q) {
       setPending(false);
@@ -93,6 +96,7 @@ export function SearchView() {
         setExpanded(new Set());
       } catch (e) {
         if (id !== seq.current) return;
+        openOnArrival.current = null;
         setError(e instanceof ApiError && e.message === 'NETWORK' ? tr('err.network') : e instanceof Error ? e.message : String(e));
       } finally {
         if (id === seq.current) setPending(false);
@@ -157,6 +161,13 @@ export function SearchView() {
 
   useEffect(() => setActive(groups.length && !isMobile ? 0 : -1), [result?.v, groups.length, isMobile]);
   useEffect(() => {
+    if (!result || openOnArrival.current !== result.q) return;
+    openOnArrival.current = null;
+    nav[0]?.open();
+    // `nav` is derived from `result` in this same render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result]);
+  useEffect(() => {
     if (active < 0) return;
     list.current?.querySelector<HTMLElement>(`[data-nav="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [active]);
@@ -171,8 +182,11 @@ export function SearchView() {
       if (!fromInput) list.current?.querySelector<HTMLElement>(`[data-nav="${next}"]`)?.focus();
     } else if (e.key === 'Enter' && fromInput && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (pending && flush.current) flush.current();
-      else nav[Math.max(0, active)]?.open();
+      // The list on screen may still be the previous query's: never open one of those.
+      if (pending && (!result || result.q !== q)) {
+        openOnArrival.current = q;
+        flush.current?.();
+      } else nav[Math.max(0, active)]?.open();
     } else if (e.key === 'Escape' && fromInput && query) {
       e.stopPropagation();
       setQuery('');

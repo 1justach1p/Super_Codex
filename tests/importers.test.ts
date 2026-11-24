@@ -666,7 +666,10 @@ test('file import: rollouts, transcripts, exports and message arrays', async () 
   assert.deepEqual(se.origin && { s: se.origin.source, id: se.origin.id }, { s: 'chatgpt', id: 'file:cg-conv-1' });
   const again = await svc.importFile('conversations.json', fs.readFileSync(path.join(FIX, 'chatgpt-conversations.json')));
   assert.equal(again.skipped.length, 2);
-  const zr = await svc.importFile('rollout.jsonl.zst', zlib.zstdCompressSync(codexBuf));
+  // The same Codex thread was imported from the local listing above: recognised by its native id.
+  const seen = await svc.importFile('rollout.jsonl.zst', zlib.zstdCompressSync(codexBuf));
+  assert.equal(seen.skipped[0]?.reason, 'already_imported');
+  const zr = await svc.importFile('rollout.jsonl.zst', zlib.zstdCompressSync(codexBuf), { duplicate: true });
   assert.equal(zr.imported.length, 1);
   assert.equal((store.threads.get(zr.imported[0].threadId)!.engineState as any).imported.nativeId, CODEX_ID);
   await assert.rejects(svc.importFile('x.txt', Buffer.from('nope')), (e: unknown) => e instanceof HttpError && e.status === 400);

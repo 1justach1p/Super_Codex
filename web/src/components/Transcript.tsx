@@ -40,11 +40,12 @@ import '../i18n/mcp.ts';
 import '../styles/mcp.css';
 import { api } from '../api.ts';
 import { getLocale, intlLocale, t as translate, useT } from '../i18n/index.ts';
+import { messageSegments } from '../quotes.ts';
 import { type Activity, segment } from '../segments.ts';
-import { approvalReason, errorText, noticeText, toolErrorText } from '../servertext.ts';
+import { approvalReason, errorText, noticeText, refusalText, toolErrorText } from '../servertext.ts';
 import { actions, reportError, run, toast, useStore } from '../store.ts';
-import { Button, Collapse, Popover, Spinner, ThinkIcon, useNow } from '../ui.tsx';
-import { clockTime, compact, copyText, cx, duration } from '../util.ts';
+import { Button, Collapse, Popover, Spinner, ThinkIcon, useCopy, useNow } from '../ui.tsx';
+import { clockTime, compact, cx, duration } from '../util.ts';
 import { DiffView } from './DiffView.tsx';
 import { Markdown } from './Markdown.tsx';
 import { ImageViewer } from './Media.tsx';
@@ -106,28 +107,42 @@ function groupTurns(items: Item[]): Turn[] {
   return turns;
 }
 
+/**
+ * The turns, each keeping its identity while it holds the same items: a delta changes one item,
+ * and only the turn that has it renders again (the views of the others are memoised).
+ */
+function useTurns(items: Item[]): Turn[] {
+  const last = useRef(new Map<ID, Turn>());
+  return useMemo(() => {
+    const kept = new Map<ID, Turn>();
+    const turns = groupTurns(items).map((t) => {
+      const old = last.current.get(t.id);
+      const turn = old && old.end === t.end && old.final === t.final && old.items.length === t.items.length && old.items.every((x, i) => x === t.items[i]) ? old : t;
+      kept.set(t.id, turn);
+      return turn;
+    });
+    last.current = kept;
+    return turns;
+  }, [items]);
+}
+
 // ───────────────────────────── item views ─────────────────────────────
 
-/** Copy button whose icon swaps to a check for a moment once the text is on the clipboard. */
+/**
+ * Copy button: once the text is on the clipboard its icon springs to a green check, the button
+ * tints green and a "Copied" label pops up over it for a moment — a click that obviously landed.
+ */
 function CopyButton({ text, label, size = 14 }: { text: string; label: string; size?: number }) {
-  const [copied, setCopied] = useState(false);
+  const t = useT();
+  const [copied, copy] = useCopy();
   return (
-    <button
-      type="button"
-      className="icon-btn sm"
-      title={label}
-      aria-label={label}
-      onClick={() =>
-        void copyText(text).then((ok) => {
-          if (!ok) return;
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1400);
-        })
-      }
-    >
+    <button type="button" className={cx('icon-btn sm copy-btn', copied && 'copied')} title={copied ? undefined : label} aria-label={label} onClick={() => copy(text)}>
       <span className={cx('swap', copied && 'on')}>
         <Copy size={size} strokeWidth={1.7} />
         <Check size={size} strokeWidth={2.2} />
+      </span>
+      <span className="copy-tip" aria-hidden>
+        {t('common.copied')}
       </span>
     </button>
   );
@@ -156,7 +171,8 @@ async function rewindTo(thread: Thread, item: UserItem): Promise<void> {
   const th = await run(() => api.fork(thread.id, end.id));
   if (!th) return;
   useStore.setState((s) => ({ threads: { ...s.threads, [th.id]: th } }));
-  actions.setDraft(th.id, item.text);
+  // Quotes in the message come back as quote cards.
+  actions.restoreDraft(th.id, item.text);
   await actions.openSession(th.sessionId, th.id);
 }
 
@@ -235,7 +251,8 @@ function RewindButton({ thread, item }: { thread: Thread; item: UserItem }) {
               <Spinner size={13} />
             </div>
           ) : !cp.available ? (
-            <div className="rw-muted">{t('rewind.restore.unavailable')}</div>
+            // Why, as the host says it (no snapshot, handed off to another folder…), in the reader's language where known.
+            <div className="rw-muted">{cp.reason ? refusalText(undefined, cp.reason, t) : t('rewind.restore.unavailable')}</div>
           ) : !files.length ? (
             <div className="rw-muted">{t('rewind.restore.none')}</div>
           ) : (
@@ -301,6 +318,42 @@ function WithChatRefs({ text }: { text: string }) {
   return <>{parts}</>;
 }
 
+/** A passage the message replies to (Reply on a selection): a quiet quote, a few lines; a click shows it all. */
+function SentQuote({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div
+      className={cx('bubble-quote', open && 'open')}
+      title={open ? undefined : text}
+      onClick={() => {
+        // Selecting some of it is not a click on it.
+        if (window.getSelection()?.isCollapsed !== false) setOpen((o) => !o);
+      }}
+    >
+      {text}
+    </div>
+  );
+}
+
+/** A sent message: its quotes as quote blocks, the text around them as written. */
+function MessageBody({ text }: { text: string }) {
+  const segs = useMemo(() => messageSegments(text), [text]);
+  if (segs.length === 1 && segs[0].kind === 'text') return <WithChatRefs text={text} />;
+  return (
+    <>
+      {segs.map((s, i) =>
+        s.kind === 'quote' ? (
+          <SentQuote key={i} text={s.text} />
+        ) : (
+          <div key={i} className="bubble-text">
+            <WithChatRefs text={s.text} />
+          </div>
+        ),
+      )}
+    </>
+  );
+}
+
 const UserBubble = memo(function UserBubble({ item, thread }: { item: UserItem; thread: Thread }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -328,7 +381,7 @@ const UserBubble = memo(function UserBubble({ item, thread }: { item: UserItem; 
         {viewing ? <ImageViewer src={viewing.url} name={viewing.name} onClose={() => setViewing(null)} /> : null}
         {item.text ? (
           <div className={cx('bubble', long && !open && 'clamped')}>
-            <WithChatRefs text={item.text} />
+            <MessageBody text={item.text} />
             {long ? (
               <button type="button" className="bubble-more" onClick={() => setOpen((o) => !o)}>
                 {open ? '−' : '…'}
@@ -683,18 +736,20 @@ const NoticeRow = memo(function NoticeRow({ item }: { item: NoticeItem }) {
 const CompactionRow = memo(function CompactionRow({ item }: { item: CompactionItem }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  // `summary` is the model-written summary; `note` is a status line (token figures, failure reason).
+  const body = [item.summary, item.note].filter((s) => s?.trim()).join('\n\n');
   return (
     <div className="compaction" data-item={item.id}>
-      <button type="button" className="compaction-line" onClick={() => item.summary && setOpen((o) => !o)}>
+      <button type="button" className="compaction-line" onClick={() => body && setOpen((o) => !o)}>
         <span className="rule" />
         <Layers size={13} strokeWidth={1.7} />
         <span className={cx(item.streaming && 'shimmer')}>{item.streaming ? t('notice.compacting') : item.auto ? t('notice.compactedAuto') : t('notice.compacted')}</span>
-        {item.summary && !item.streaming ? <ChevronRight className={cx('tool-chevron', open && 'open')} size={13} strokeWidth={2} /> : null}
+        {body && !item.streaming ? <ChevronRight className={cx('tool-chevron', open && 'open')} size={13} strokeWidth={2} /> : null}
         <span className="rule" />
       </button>
-      <Collapse open={open && !!item.summary}>
+      <Collapse open={open && !!body}>
         <div className="tool-body reasoning">
-          <Markdown text={item.summary ?? ''} />
+          <Markdown text={body} />
         </div>
       </Collapse>
     </div>
@@ -943,7 +998,15 @@ function RunningRow({ thread, items }: { thread: Thread; items: Item[] }) {
 // ───────────────────────────── message rail ─────────────────────────────
 
 function Rail({ items, scroller }: { items: Item[]; scroller: React.RefObject<HTMLDivElement | null> }) {
-  const users = useMemo(() => items.filter((i): i is UserItem => i.type === 'user' && !!i.text).slice(-24), [items]);
+  // The same list while only other items change (a streamed answer), so the scroll listener and
+  // its measuring are not redone on every delta.
+  const lastUsers = useRef<UserItem[]>([]);
+  const users = useMemo(() => {
+    const next = items.filter((i): i is UserItem => i.type === 'user' && !!i.text).slice(-24);
+    const prev = lastUsers.current;
+    if (next.length === prev.length && next.every((u, i) => u === prev[i])) return prev;
+    return (lastUsers.current = next);
+  }, [items]);
   const [current, setCurrent] = useState<ID | null>(null);
   useEffect(() => {
     const el = scroller.current;
@@ -986,7 +1049,7 @@ export function Transcript({ thread, items, empty }: { thread: Thread; items: It
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const [away, setAway] = useState(false);
-  const turns = useMemo(() => groupTurns(items), [items]);
+  const turns = useTurns(items);
 
   const toBottom = useCallback((smooth = false) => {
     const el = scroller.current;

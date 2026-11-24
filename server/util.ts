@@ -63,7 +63,18 @@ export function isAbort(e: unknown): boolean {
 export async function writeFileAtomic(file: string, data: string | Uint8Array, mode?: number): Promise<void> {
   await fsp.mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fsp.writeFile(tmp, data, { flag: 'wx', mode });
+  const fh = await fsp.open(tmp, 'wx', mode);
+  try {
+    await fh.writeFile(data);
+    // On disk before it takes the old file's place: after a crash the file is the old one or
+    // the new one, never an empty one.
+    await fh.sync();
+  } catch (e) {
+    await fh.close().catch(() => {});
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+  await fh.close();
   for (let attempt = 0; ; attempt++) {
     try {
       await fsp.rename(tmp, file);
@@ -83,7 +94,13 @@ export async function writeFileAtomic(file: string, data: string | Uint8Array, m
 export function writeFileAtomicSync(file: string, data: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data);
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   try {
     fs.renameSync(tmp, file);
   } catch {
@@ -97,15 +114,31 @@ export async function readJson<T>(file: string, fallback: T): Promise<T> {
   try {
     const txt = await fsp.readFile(file, 'utf8');
     return JSON.parse(txt.replace(/^﻿/, '')) as T;
-  } catch {
+  } catch (e) {
+    if (e instanceof SyntaxError) setAside(file, e);
     return fallback;
+  }
+}
+
+/**
+ * A JSON file that does not parse is moved aside (`<file>.corrupt-<time>`) before the fallback
+ * is used: the next save would otherwise overwrite what may still be recovered from it.
+ */
+function setAside(file: string, e: unknown): void {
+  const to = `${file}.corrupt-${Date.now()}`;
+  try {
+    fs.renameSync(file, to);
+    console.warn(`[data] ${file} is not valid JSON (${errMessage(e)}); kept as ${to}`);
+  } catch (err) {
+    console.warn(`[data] ${file} is not valid JSON (${errMessage(e)}) and could not be moved aside: ${errMessage(err)}`);
   }
 }
 
 export function readJsonSync<T>(file: string, fallback: T): T {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')) as T;
-  } catch {
+  } catch (e) {
+    if (e instanceof SyntaxError) setAside(file, e);
     return fallback;
   }
 }
@@ -211,10 +244,16 @@ export function firstExisting(candidates: (string | undefined | null)[]): string
 }
 
 /** Locate an executable on PATH (handles PATHEXT on Windows). */
-export function which(cmd: string, extraDirs: string[] = []): string | undefined {
+/** `skipDirs`: folders on PATH not to look in (e.g. Super Codex's own node_modules/.bin, which `npm start` puts there). */
+export function which(cmd: string, extraDirs: string[] = [], skipDirs: string[] = []): string | undefined {
   if (path.isAbsolute(cmd) && fs.existsSync(cmd)) return cmd;
   const exts = isWindows ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean) : [''];
-  const dirs = [...extraDirs, ...(process.env.PATH || '').split(path.delimiter)].filter(Boolean);
+  const key = (d: string) => {
+    const p = path.resolve(d).replace(/[\\/]+$/, '');
+    return isWindows ? p.toLowerCase() : p;
+  };
+  const skip = new Set(skipDirs.map(key));
+  const dirs = [...extraDirs, ...(process.env.PATH || '').split(path.delimiter)].filter((d) => d && !(skip.size && skip.has(key(d))));
   for (const dir of dirs) {
     for (const ext of isWindows ? ['', ...exts] : exts) {
       const full = path.join(dir, cmd + ext);

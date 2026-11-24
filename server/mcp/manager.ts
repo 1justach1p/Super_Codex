@@ -7,6 +7,7 @@ import type { McpServerConfig, McpServerState, McpTool } from '../../shared/mcp-
 import type { ToolSpec } from '../engines/native/protocols/types.ts';
 import type { ToolEnv, ToolResult } from '../engines/native/tools/core.ts';
 import type { ToolBinding } from '../engines/native/tools/profiles.ts';
+import { childEnv } from '../engines/proc.ts';
 import { dispatcherFor, fetchWith } from '../net.ts';
 import { appVersion, dataDir } from '../paths.ts';
 import type { Store } from '../store.ts';
@@ -47,6 +48,13 @@ const DEFAULT_CALL_TIMEOUT_S = 120;
 const MAX_OUTPUT = 60_000;
 const NAME_RE = /^[A-Za-z0-9_-]{1,48}$/;
 const SECRET_KEY_RE = /key|token|secret|passw|auth|cookie|credential/i;
+/** A server that failed to connect is tried again after this long (doubling, up to 10 minutes). */
+const RETRY_BASE_MS = 30_000;
+/** Errors of a call that never reached a live session (see `call`). */
+const SESSION_LOST_RE = /\b404\b|session not found|unknown session|not connected/i;
+const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
+/** File extensions for the image types a tool may return; anything else is stored as `.png`. */
+const IMAGE_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp', 'image/svg+xml': 'svg' };
 
 interface RawTool {
   name: string;
@@ -69,6 +77,9 @@ interface Conn {
   stderr: string;
   /** Bumped on every reconfiguration so late results of an old connection are ignored. */
   generation: number;
+  /** Failed connection attempts in a row, and when the last one failed. */
+  failures?: number;
+  failedAt?: number;
 }
 
 /** A tool binding that belongs to an MCP server (the engine applies MCP permission rules to it). */
@@ -97,7 +108,7 @@ function maskSecrets(map: Record<string, string> | undefined): Record<string, st
 
 /** Masked values coming back from a client mean "keep what is stored". */
 function unmask(next: Record<string, string> | undefined, prev: Record<string, string> | undefined): Record<string, string> | undefined {
-  if (!next) return undefined;
+  if (!next || typeof next !== 'object' || Array.isArray(next)) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(next)) {
     if (typeof v !== 'string') continue;
@@ -108,9 +119,73 @@ function unmask(next: Record<string, string> | undefined, prev: Record<string, s
   return Object.keys(out).length ? out : undefined;
 }
 
-/** `${VAR}` / `$VAR` / `%VAR%` in configured values are taken from this process's environment. */
-function expandVars(value: string): string {
-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, a, b, c) => process.env[a ?? b ?? c] ?? m);
+const SECRET_PARAM_RE = /([?&])([^=&#]*)=([^&#]*)/g;
+const SECRET_FLAG_RE = /^--?[\w.-]*(?:key|token|secret|passw|auth|credential)[\w.-]*$/i;
+/** Values that are recognisably credentials on their own (OpenAI, GitHub, Slack, Google keys). */
+const TOKEN_RE = /^(?:sk-|ghp_|gho_|ghs_|github_pat_|xox[abp]-|AIza)\S{8,}$/;
+
+/** A URL with its credentials (password, secret-looking query values) masked. */
+export function maskUrl(url: string): string {
+  return url
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/[^/@:?#]*):([^@/?#]+)@/i, `$1:${MCP_MASK}@`)
+    .replace(SECRET_PARAM_RE, (m, sep: string, k: string, v: string) => (v && SECRET_KEY_RE.test(k) ? `${sep}${k}=${MCP_MASK}` : m));
+}
+
+/** Command arguments with credentials masked: `--api-key=…`, the value after `--token`, `KEY=…`, `Authorization: …`, bare tokens, URLs. */
+export function maskArgs(args: string[]): string[] {
+  return args.map((a, i) => {
+    if (i > 0 && SECRET_FLAG_RE.test(args[i - 1]) && a && !a.startsWith('-')) return MCP_MASK;
+    if (TOKEN_RE.test(a)) return MCP_MASK;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(a)) return maskUrl(a);
+    const kv = /^([^=\s:]*(?:key|token|secret|passw|auth|credential|cookie)[^=\s:]*(?:=|:\s*))(.+)$/i.exec(a);
+    return kv ? `${kv[1]}${MCP_MASK}` : a;
+  });
+}
+
+/** Put back the stored URL's credentials where a client sent the masked form. */
+function unmaskUrl(next: string, prev: string | undefined): string {
+  if (!next.includes(MCP_MASK)) return next;
+  if (prev && maskUrl(prev) === next) return prev;
+  const params = new Map<string, string>();
+  let password: string | undefined;
+  if (prev) {
+    for (const m of prev.matchAll(SECRET_PARAM_RE)) if (!params.has(m[2])) params.set(m[2], m[3]);
+    password = /^[a-z][a-z0-9+.-]*:\/\/[^/@:?#]*:([^@/?#]+)@/i.exec(prev)?.[1];
+  }
+  const out = next
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/[^/@:?#]*):([^@/?#]+)@/i, (m, head: string, pw: string) => (pw === MCP_MASK && password !== undefined ? `${head}:${password}@` : m))
+    .replace(SECRET_PARAM_RE, (m, sep: string, k: string, v: string) => (v === MCP_MASK && params.has(k) ? `${sep}${k}=${params.get(k)}` : m));
+  if (out.includes(MCP_MASK)) throw new HttpError(400, 'A hidden value in the server URL could not be restored; enter it again.');
+  return out;
+}
+
+/** Put back the stored arguments a client sent masked (at the same position, else the one stored argument that looks the same). */
+function unmaskArgs(next: string[], prev: string[] | undefined): string[] {
+  const before = prev ?? [];
+  const masked = maskArgs(before);
+  return next.map((a, i) => {
+    if (!a.includes(MCP_MASK)) return a;
+    if (masked[i] === a) return before[i];
+    const at = masked.flatMap((m, j) => (m === a ? [j] : []));
+    if (at.length === 1) return before[at[0]];
+    throw new HttpError(400, 'A hidden value in the server arguments could not be restored; enter it again.');
+  });
+}
+
+const VAR_NAME = '[A-Za-z_][A-Za-z0-9_]*';
+const VAR_RE = new RegExp(`\\$\\{env:(${VAR_NAME})\\}|\\$\\{(${VAR_NAME})(?::-([^}]*))?\\}|\\{env:(${VAR_NAME})\\}|\\$(${VAR_NAME})|%(${VAR_NAME})%`, 'g');
+
+/**
+ * Environment references in configured values, in the spellings the harnesses use: `${VAR}`,
+ * `${VAR:-default}` (Claude Code), `${env:VAR}` (VS Code, Cursor), `{env:VAR}` (opencode),
+ * `$VAR` and `%VAR%`. They are taken from this process's environment; unknown ones stay as written.
+ */
+export function expandVars(value: string): string {
+  return value.replace(VAR_RE, (m, a, b, def, c, d, e) => {
+    const v = process.env[a ?? b ?? c ?? d ?? e];
+    if (v !== undefined && (v !== '' || def === undefined)) return v;
+    return def ?? m;
+  });
 }
 
 function expandMap(map: Record<string, string> | undefined): Record<string, string> {
@@ -129,18 +204,19 @@ export function normalizeConfig(input: Partial<McpServerConfig>, name: string, p
   if (!NAME_RE.test(name)) throw new HttpError(400, 'The server name may only contain letters, digits, “_” and “-” (at most 48 characters).');
   const type = input.type === 'http' || input.type === 'sse' ? input.type : input.type === 'stdio' || input.command ? 'stdio' : input.url ? 'http' : undefined;
   if (!type) throw new HttpError(400, 'Give either a command (local server) or a URL (remote server).');
-  const cfg: McpServerConfig = { name, type, enabled: input.enabled ?? prev?.enabled ?? true };
+  const cfg: McpServerConfig = { name, type, enabled: typeof input.enabled === 'boolean' ? input.enabled : (prev?.enabled ?? true) };
   if (type === 'stdio') {
     const command = String(input.command ?? '').trim();
     if (!command) throw new HttpError(400, 'A command is required for a local server.');
     cfg.command = command;
-    cfg.args = Array.isArray(input.args) ? input.args.map(String) : [];
+    cfg.args = unmaskArgs(Array.isArray(input.args) ? input.args.map(String) : [], prev?.args);
     cfg.env = unmask(input.env, prev?.env);
-    if (input.cwd?.trim()) cfg.cwd = input.cwd.trim();
+    if (typeof input.cwd === 'string' && input.cwd.trim()) cfg.cwd = input.cwd.trim();
   } else {
-    const url = String(input.url ?? '').trim();
+    const url = unmaskUrl(String(input.url ?? '').trim(), prev?.url);
     try {
-      const u = new URL(url);
+      // Checked as it will be used: a URL may name its host through an environment variable.
+      const u = new URL(expandVars(url));
       if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('scheme');
     } catch {
       throw new HttpError(400, 'The server URL must start with http:// or https://.');
@@ -187,7 +263,8 @@ export class McpManager {
   private publicState(c: Conn): McpServerState {
     const off = new Set(c.cfg.disabledTools ?? []);
     const tools: McpTool[] = c.tools.map((t) => ({ name: t.name, title: t.title, description: t.description, readOnly: t.readOnly || undefined, enabled: !off.has(t.name) }));
-    return { ...c.cfg, env: maskSecrets(c.cfg.env), headers: maskSecrets(c.cfg.headers), state: c.state, error: c.error, serverName: c.serverName, serverVersion: c.serverVersion, tools };
+    const hidden = { env: maskSecrets(c.cfg.env), headers: maskSecrets(c.cfg.headers), url: c.cfg.url && maskUrl(c.cfg.url), args: c.cfg.args && maskArgs(c.cfg.args) };
+    return { ...c.cfg, ...hidden, state: c.state, error: c.error, serverName: c.serverName, serverVersion: c.serverVersion, tools };
   }
 
   list(): McpServerState[] {
@@ -271,10 +348,13 @@ export class McpManager {
       .then(() => {
         if (c.generation !== gen) return;
         c.state = 'ready';
+        c.failures = 0;
       })
       .catch((e) => {
         if (c.generation !== gen) return;
         c.state = 'error';
+        c.failures = (c.failures ?? 0) + 1;
+        c.failedAt = Date.now();
         const tail = oneLine(c.stderr.trim().split('\n').slice(-3).join(' '), 300);
         c.error = `${oneLine(errMessage(e), 300)}${tail ? ` (${tail})` : ''}`;
         c.client = undefined;
@@ -293,10 +373,13 @@ export class McpManager {
     const { Client, StdioClientTransport, getDefaultEnvironment, SSEClientTransport, StreamableHTTPClientTransport } = await mcpSdk();
     const client = new Client({ name: 'super-codex', version: appVersion() }, { capabilities: {} });
     if (kind === 'stdio') {
+      // The SDK passes on only a few variables; the proxy the app is set to use goes along too.
+      const proxied = childEnv(this.store.settings);
+      const proxy = Object.fromEntries(PROXY_VARS.filter((k) => proxied[k]).map((k) => [k, proxied[k]!]));
       const transport = new StdioClientTransport({
         command: expandHome(expandVars(cfg.command!)),
         args: (cfg.args ?? []).map(expandVars),
-        env: { ...getDefaultEnvironment(), ...expandMap(cfg.env) },
+        env: { ...getDefaultEnvironment(), ...proxy, ...expandMap(cfg.env) },
         cwd: cfg.cwd ? expandHome(cfg.cwd) : os.homedir(),
         stderr: 'pipe',
       });
@@ -308,7 +391,7 @@ export class McpManager {
     }
     const fetchImpl = fetchWith(dispatcherFor(this.store.settings));
     const init = { headers: expandMap(cfg.headers) };
-    const url = new URL(cfg.url!);
+    const url = new URL(expandVars(cfg.url!));
     const transport = kind === 'sse' ? new SSEClientTransport(url, { requestInit: init, fetch: fetchImpl }) : new StreamableHTTPClientTransport(url, { requestInit: init, fetch: fetchImpl });
     await client.connect(transport, { timeout: CONNECT_TIMEOUT_MS });
     return client;
@@ -342,16 +425,28 @@ export class McpManager {
     client.onerror = (e) => {
       c.stderr = (c.stderr + `\n${errMessage(e)}`).slice(-4000);
     };
-    const { ToolListChangedNotificationSchema } = await mcpSdk();
-    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
-      void this.readTools(c, client)
-        .then(() => this.changed(false))
-        .catch(() => {});
-    });
-    await this.readTools(c, client);
+    try {
+      const { ToolListChangedNotificationSchema } = await mcpSdk();
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        void this.readTools(c, client)
+          .then(() => this.changed(false))
+          .catch(() => {});
+      });
+      await this.readTools(c, client);
+    } catch (e) {
+      // Not kept: close it, or a local server's process would be left running.
+      if (c.client === client) c.client = undefined;
+      await client.close().catch(() => {});
+      throw e;
+    }
   }
 
   private async readTools(c: Conn, client: Client): Promise<void> {
+    // A server that offers only prompts or resources has no tools to list.
+    if (!client.getServerCapabilities()?.tools) {
+      if (c.client === client) c.tools = [];
+      return;
+    }
     const tools: RawTool[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
@@ -367,7 +462,9 @@ export class McpManager {
 
   /** Start connecting every enabled server and wait (briefly) for them, so a turn sees their tools. */
   async ready(timeoutMs = 8000): Promise<void> {
-    const pending = [...this.conns.values()].filter((c) => c.cfg.enabled && c.state !== 'ready' && c.state !== 'error').map((c) => this.ensure(c));
+    // A server that failed is tried again after a while (it may have been a slow first download or the network).
+    const due = (c: Conn) => c.state !== 'error' || Date.now() - (c.failedAt ?? 0) >= Math.min(10 * 60_000, RETRY_BASE_MS * 2 ** Math.max(0, (c.failures ?? 1) - 1));
+    const pending = [...this.conns.values()].filter((c) => c.cfg.enabled && c.state !== 'ready' && due(c)).map((c) => this.ensure(c));
     if (!pending.length) return;
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([Promise.allSettled(pending), new Promise((r) => (timer = setTimeout(r, timeoutMs)))]);
@@ -382,7 +479,7 @@ export class McpManager {
   exportConfigs(except?: string): McpServerConfig[] {
     return [...this.conns.values()]
       .filter((c) => c.cfg.enabled && (!except || c.cfg.source !== except))
-      .map((c) => ({ ...c.cfg, command: c.cfg.command ? expandHome(expandVars(c.cfg.command)) : undefined, args: c.cfg.args?.map(expandVars), env: c.cfg.env ? expandMap(c.cfg.env) : undefined, headers: c.cfg.headers ? expandMap(c.cfg.headers) : undefined }));
+      .map((c) => ({ ...c.cfg, command: c.cfg.command ? expandHome(expandVars(c.cfg.command)) : undefined, args: c.cfg.args?.map(expandVars), env: c.cfg.env ? expandMap(c.cfg.env) : undefined, url: c.cfg.url ? expandVars(c.cfg.url) : undefined, headers: c.cfg.headers ? expandMap(c.cfg.headers) : undefined }));
   }
 
   /** Guidance each connected server gave about how to use it. */
@@ -428,9 +525,23 @@ export class McpManager {
     if (c.state !== 'ready') await this.ensure(c);
     const client = c.client;
     if (!client) return { output: `The MCP server "${server}" is not connected${c.error ? `: ${c.error}` : '.'}`, isError: true };
+    const attempt = (cl: Client) => cl.callTool({ name: tool, arguments: args }, undefined, { signal, timeout: (c.cfg.timeoutSecs ?? DEFAULT_CALL_TIMEOUT_S) * 1000, resetTimeoutOnProgress: true });
     let res: Awaited<ReturnType<Client['callTool']>>;
     try {
-      res = await client.callTool({ name: tool, arguments: args }, undefined, { signal, timeout: (c.cfg.timeoutSecs ?? DEFAULT_CALL_TIMEOUT_S) * 1000, resetTimeoutOnProgress: true });
+      try {
+        res = await attempt(client);
+      } catch (e) {
+        // The server no longer knows the session (it restarted) or the connection is gone: the call
+        // never ran, so it is made again over a new connection.
+        if (signal?.aborted || !SESSION_LOST_RE.test(errMessage(e))) throw e;
+        if (c.client === client || !c.client) {
+          await this.disconnect(c);
+          c.state = 'idle';
+          await this.ensure(c);
+        }
+        if (!c.client) throw e;
+        res = await attempt(c.client);
+      }
     } catch (e) {
       if (signal?.aborted) throw e;
       return { output: `The MCP tool call failed: ${errMessage(e)}`, isError: true };
@@ -445,7 +556,8 @@ export class McpManager {
         try {
           const dir = dataDir('tmp', 'mcp');
           fs.mkdirSync(dir, { recursive: true });
-          const file = path.join(dir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${mediaType.split('/')[1]?.replace('jpeg', 'jpg') || 'png'}`);
+          // The extension comes from a fixed list: the server's text never reaches the file name.
+          const file = path.join(dir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${IMAGE_EXT[mediaType.toLowerCase()] ?? 'png'}`);
           fs.writeFileSync(file, Buffer.from(block.data, 'base64'));
           images.push({ mediaType, path: file });
         } catch {

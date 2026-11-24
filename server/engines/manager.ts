@@ -175,7 +175,20 @@ export class EngineManager implements EngineControl {
     this.changed();
   }
 
-  async refresh(opts?: { probe?: boolean }): Promise<EngineStatus[]> {
+  /**
+   * Look at every client that is on again. Queued behind `sync` like another sync: a look that
+   * overlapped switching a client off could otherwise start its process after it was stopped.
+   */
+  refresh(opts?: { probe?: boolean }): Promise<EngineStatus[]> {
+    const next = this.syncing.then(() => this.refreshNow(opts));
+    this.syncing = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  private async refreshNow(opts?: { probe?: boolean }): Promise<EngineStatus[]> {
     const on = this.enabledIds();
     await Promise.all(
       [...this.controllers.values()]

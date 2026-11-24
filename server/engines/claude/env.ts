@@ -32,9 +32,10 @@ const OFFICIAL_LOGIN_VARS: RegExp[] = [/^CLAUDE_CODE_OAUTH_TOKEN$/];
 /**
  * When Super Codex itself was started from inside a Claude Code session (its shell exports
  * CLAUDECODE=1), that session's private plumbing — messaging sockets, host session ids, minimal
- * mode switches — must not leak into the Claude Code processes we start.
+ * mode switches — must not leak into the Claude Code processes we start. The user's own Git Bash
+ * location stays: on Windows Claude Code cannot start without it.
  */
-const HOST_SESSION_VARS: RegExp[] = [/^CLAUDECODE$/, /^CLAUDE_CODE_/, /^CLAUDE_AGENT_SDK_/, /^CLAUDE_PID$/, /^CLAUDE_EFFORT$/, /^CLAUDE_PREVIEW_/];
+const HOST_SESSION_VARS: RegExp[] = [/^CLAUDECODE$/, /^CLAUDE_CODE_(?!GIT_BASH_PATH$)/, /^CLAUDE_AGENT_SDK_/, /^CLAUDE_PID$/, /^CLAUDE_EFFORT$/, /^CLAUDE_PREVIEW_/];
 
 export function isOfficial(provider: Pick<Provider, 'type'>): boolean {
   return provider.type === 'claude-code';
@@ -44,8 +45,9 @@ export function isOfficial(provider: Pick<Provider, 'type'>): boolean {
 export function stripList(provider?: Pick<Provider, 'type' | 'options'>): RegExp[] {
   const nested = !!process.env.CLAUDECODE;
   const host = nested ? HOST_SESSION_VARS : [];
-  if (provider?.options?.inheritEnv === 'on') return host;
   const thirdParty = !!provider && !isOfficial(provider);
+  // Even when the user's overrides are kept, the official login never goes to a third-party gateway.
+  if (provider?.options?.inheritEnv === 'on') return thirdParty ? [...OFFICIAL_LOGIN_VARS, ...host] : host;
   return [...GATEWAY_VARS, ...(thirdParty ? OFFICIAL_LOGIN_VARS : []), ...host];
 }
 
@@ -64,9 +66,11 @@ export function claudeEnv(settings: Settings, provider?: Provider, modelId?: str
   if (provider && !isOfficial(provider)) {
     extra.ANTHROPIC_BASE_URL = provider.baseUrl?.trim() || undefined;
     // Gateways differ in the header they read the key from (Bearer by default, like CC Switch).
+    // Only the provider's own key is sent: a key of the other kind inherited from the user's
+    // environment (`inheritEnv`) is dropped rather than handed to the gateway as well.
     const auth = provider.options?.anthropicAuth ?? 'bearer';
-    if (auth !== 'x-api-key') extra.ANTHROPIC_AUTH_TOKEN = provider.apiKey || undefined;
-    if (auth === 'x-api-key' || auth === 'both') extra.ANTHROPIC_API_KEY = provider.apiKey || undefined;
+    extra.ANTHROPIC_AUTH_TOKEN = auth !== 'x-api-key' ? provider.apiKey || undefined : undefined;
+    extra.ANTHROPIC_API_KEY = auth === 'x-api-key' || auth === 'both' ? provider.apiKey || undefined : undefined;
     // Telemetry, update checks and the like would otherwise go to Anthropic with a gateway token.
     extra.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
     for (const [k, v] of Object.entries(provider.env ?? {})) {

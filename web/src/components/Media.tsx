@@ -22,7 +22,18 @@ export type MediaKind = 'audio' | 'video' | 'image';
 
 /** A path on the host (absolute, `file://`, `~/…` or workspace-relative), not a web address. */
 export function isHostPath(href: string): boolean {
-  return !!href && !/^(?:https?:|mailto:|data:|blob:|#|\/\/)/i.test(href);
+  return !!href && !/^(?:https?:|mailto:|data:|blob:|#|\/\/)/i.test(href) && !otherMachine(href);
+}
+
+/**
+ * A path that names another machine or a device namespace: `\\host\share`, `//host`, `\\?\…`,
+ * `file://host/…`, `file:////host/…`. Never fetched by itself: opening it, Windows would sign
+ * in to that host with the user's credentials.
+ */
+function otherMachine(href: string): boolean {
+  const p = decodePath(href).trim().replace(/^file:/i, '');
+  // Two separators lead a UNC path; `file:///C:/…` and `file:///home/…` are this machine.
+  return /^[\\/]{2}/.test(p) && !/^\/\/\/(?![\\/])/.test(p);
 }
 
 function extOf(href: string): string {

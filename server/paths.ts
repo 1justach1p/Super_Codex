@@ -20,8 +20,9 @@ export function dataDir(...parts: string[]): string {
 }
 
 export function ensureDataDirs(): void {
+  // Owner-only on POSIX: the folder holds API keys and conversation history (ignored on Windows).
   for (const d of ['', 'threads', 'attachments', 'logs', 'runtime']) {
-    fs.mkdirSync(dataDir(d), { recursive: true });
+    fs.mkdirSync(dataDir(d), { recursive: true, mode: 0o700 });
   }
 }
 

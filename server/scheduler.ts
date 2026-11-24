@@ -28,7 +28,10 @@ export function nextRun(s: Pick<Schedule, 'trigger' | 'lastRunAt'>, from = now()
     case 'weekly': {
       if (!t.days.length) return undefined;
       for (let i = 0; i < 8; i++) {
-        const d = atTime(new Date(from + i * 86_400_000), t.time);
+        // By calendar day, not by 24 hours: a day of 23 hours (summer time) would skip one.
+        const day = new Date(from);
+        day.setDate(day.getDate() + i);
+        const d = atTime(day, t.time);
         if (t.days.includes(d.getDay()) && d.getTime() > from) return d.getTime();
       }
       return undefined;
@@ -57,6 +60,20 @@ export class Scheduler implements SchedulerControl {
       s.nextRunAt = s.enabled ? nextRun(s) : undefined;
     }
     this.runtime.store.bus.on((ev) => {
+      // A run's conversation deleted while it ran never reports back: without this the task
+      // would stay "running", and a running task is never started again.
+      const gone = ev.t === 'thread' && ev.op === 'del' ? { ids: [ev.thread.id], session: ev.thread.sessionId } : ev.t === 'session' && ev.op === 'del' ? { ids: ev.session.threadIds, session: ev.session.id } : undefined;
+      for (const id of gone?.ids ?? []) {
+        const sid = this.watching.get(id);
+        if (!sid) continue;
+        this.watching.delete(id);
+        const s = this.schedules.find((x) => x.id === sid);
+        // (Only the latest run says how the task is doing.)
+        if (s?.lastStatus === 'running' && s.lastSessionId === gone!.session) {
+          s.lastStatus = 'failed';
+          this.changed();
+        }
+      }
       if (ev.t !== 'thread' || ev.op !== 'put') return;
       const sid = this.watching.get(ev.thread.id);
       if (!sid || ev.thread.status === 'running' || ev.thread.status === 'waiting') return;

@@ -9,7 +9,7 @@ import type { CSSProperties } from 'react';
 import type { Provider } from '../../../../../shared/types.ts';
 import { api } from '../../../api.ts';
 import { useT } from '../../../i18n/index.ts';
-import { MASKED_VALUE } from '../../../providerTools.ts';
+import { MASKED_VALUE, providerTools } from '../../../providerTools.ts';
 import { run, toast, useStore } from '../../../store.ts';
 import { Dropdown, IconButton, Spinner, Switch, useNow } from '../../../ui.tsx';
 import type { MenuEntry } from '../../../ui.tsx';
@@ -58,13 +58,25 @@ export function ProviderCard({ p, i }: { p: Provider; i: number }) {
     }
   };
   const duplicate = async () => {
-    const { id: _id, hasKey, createdAt: _c, order: _o, modelsFetchedAt: _m, apiKey: _k, source: _s, sourceRef: _r, env, headers, ...rest } = p;
+    const { id: _id, hasKey, createdAt: _c, order: _o, modelsFetchedAt: _m, apiKey: _k, source: _s, sourceRef: _r, dormant: _d, env, headers, acp, ...rest } = p;
+    // Masked values are never sent as values: the server copies the secrets (key, secret headers and
+    // environment, the proxy password behind the mask) from the original.
     setBusy(true);
-    const r = await run(() => api.createProvider({ ...rest, env: unmasked(env), headers: unmasked(headers), name: t('provider.copyName', { name: p.name }), source: 'user' }));
+    const r = await run(() =>
+      providerTools.createProvider({
+        ...rest,
+        env: unmasked(env),
+        headers: unmasked(headers),
+        ...(acp ? { acp: { ...acp, env: unmasked(acp.env) } } : {}),
+        name: t('provider.copyName', { name: p.name }),
+        source: 'user',
+        copySecretsFrom: p.id,
+      }),
+    );
     setBusy(false);
     if (!r) return;
     upsertProvider(r);
-    if (hasKey) toast(t('provider.dupNoKey'), 'info');
+    if (hasKey && !r.hasKey) toast(t('provider.dupNoKey'), 'info');
     pushModal({ type: 'provider', providerId: r.id });
   };
   const remove = () =>

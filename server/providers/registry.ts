@@ -5,7 +5,7 @@ import { HttpError, debounce, newId, now, readJsonSync, writeFileAtomic } from '
 import { ACCOUNT_PROVIDERS } from './accounts/catalog.ts';
 import { accountCredentials } from './accounts/credentials.ts';
 import type { AccountCredentials } from './accounts/credentials.ts';
-import { addEndpoint, applyTemplateValues, cleanOptionalUrl, isSecretEnv, isSecretHeader, maskRecord, mergeEnv, mergeHeaders, removeEndpoint, resolveTemplateValues, sanitizeEndpoints, stampEndpoint } from './fields.ts';
+import { MASK, addEndpoint, addMissingSecrets, applyTemplateValues, cleanOptionalUrl, isSecretEnv, isSecretHeader, maskRecord, mergeEnv, mergeHeaders, removeEndpoint, resolveTemplateValues, sanitizeEndpoints, stampEndpoint } from './fields.ts';
 import { enrichModel, isChatModel } from './models.ts';
 import { PRESETS } from './presets.ts';
 import { listProviderModels } from './tools/modelFetch.ts';
@@ -65,7 +65,8 @@ export class ProviderRegistry {
   private readonly store: Store;
   readonly accounts: AccountCredentials;
   private lister?: ModelLister;
-  private save = debounce(() => writeFileAtomic(dataDir('providers.json'), JSON.stringify({ providers: this.providers }, null, 1)), 150);
+  // Keys, secret headers and proxy passwords are stored here: owner-only, like provider-accounts.json.
+  private save = debounce(() => writeFileAtomic(dataDir('providers.json'), JSON.stringify({ providers: this.providers }, null, 1), 0o600), 150);
 
   constructor(store: Store, accounts: AccountCredentials = accountCredentials) {
     this.store = store;
@@ -134,19 +135,25 @@ export class ProviderRegistry {
   /**
    * `presetId` starts from a preset; `templateValues` fill its `${KEY}` placeholders (base URL,
    * model ids, headers…), a missing required value being a 400 that names the field.
+   * A field sent as `null` was cleared by the user: it stays empty instead of taking the preset's.
+   * `copySecretsFrom` (copying a provider) takes the key, secret headers / env values and the
+   * proxy password the client only saw masked from that provider.
    */
-  create(input: Partial<Provider> & { presetId?: string; templateValues?: Record<string, string> }): Provider {
+  create(input: Partial<Provider> & { presetId?: string; templateValues?: Record<string, string>; copySecretsFrom?: ID }): Provider {
     const preset = input.presetId ? PRESETS.find((p) => p.id === input.presetId) : undefined;
+    const source = input.copySecretsFrom == null ? undefined : this.get(String(input.copySecretsFrom));
+    if (input.copySecretsFrom != null && !source) throw new HttpError(404, 'The provider to copy from was not found');
+    const cleared = (k: keyof Provider) => (input as Record<string, unknown>)[k] === null;
     const type = input.type ?? preset?.type;
     if (!type) throw new HttpError(400, 'Provider type is required');
     // Everything that may carry a placeholder, from the input or else the preset.
     const draft = {
       baseUrl: input.baseUrl ?? preset?.baseUrl,
       models: input.models ?? preset?.models ?? [],
-      defaultModel: input.defaultModel ?? preset?.defaultModel,
-      headers: input.headers ?? preset?.headers,
-      env: input.env ?? preset?.env,
-      modelsUrl: input.modelsUrl ?? preset?.modelsUrl,
+      defaultModel: given(input.defaultModel, preset?.defaultModel),
+      headers: given(input.headers, preset?.headers),
+      env: given(input.env, preset?.env),
+      modelsUrl: given(input.modelsUrl, preset?.modelsUrl),
       candidates: input.endpoints === undefined ? (preset?.endpointCandidates ?? []) : [],
     };
     const filled = applyTemplateValues(draft, resolveTemplateValues(preset?.templateValues, input.templateValues, draft));
@@ -156,6 +163,12 @@ export class ProviderRegistry {
       .map((u) => u.trim().replace(/\/+$/, ''))
       .filter((u) => u && !u.includes('${') && u !== baseUrl?.replace(/\/+$/, '') && /^https?:\/\//i.test(u))
       .map((url) => ({ url, addedAt: now() }));
+    // A masked value with nothing to restore it from is dropped, never stored as the value.
+    let headers = cleared('headers') ? undefined : mergeHeaders(filled.headers, source?.headers);
+    let env = cleared('env') ? undefined : mergeEnv(filled.env, source?.env);
+    if (source && !cleared('headers')) headers = addMissingSecrets(headers, source.headers, isSecretHeader);
+    if (source && !cleared('env')) env = addMissingSecrets(env, source.env, isSecretEnv);
+    const ownKey = typeof input.apiKey === 'string' && input.apiKey.trim() !== MASK ? input.apiKey.trim() : '';
     const p: Provider = {
       id: newId('pv'),
       name: (input.name ?? preset?.name ?? 'Provider').trim() || 'Provider',
@@ -163,19 +176,19 @@ export class ProviderRegistry {
       enabled: input.enabled ?? true,
       runner: input.runner ?? (isNativeType(type) ? 'builtin' : undefined),
       baseUrl,
-      apiKey: input.apiKey?.trim() || undefined,
-      headers: mergeHeaders(filled.headers, undefined),
-      proxy: input.proxy ?? 'auto',
+      apiKey: ownKey || (input.apiKey !== null ? source?.apiKey : undefined) || undefined,
+      headers,
+      proxy: (source && input.proxy === undefined ? source.proxy : unmaskProxy(input.proxy, source?.proxy)) ?? 'auto',
       models: withDefault(type, filled.models.map(enrichModel)),
       defaultModel: filled.defaultModel,
       official: input.official ?? preset?.official,
-      acp: input.acp ?? preset?.acp,
-      env: mergeEnv(filled.env, undefined),
-      options: preset?.options || input.options ? { ...(preset?.options ?? {}), ...(input.options ?? {}) } : undefined,
-      icon: input.icon ?? preset?.icon,
-      color: input.color ?? preset?.iconColor,
+      acp: mergeAcp(input.acp === undefined ? preset?.acp : input.acp, source?.acp, source?.acp),
+      env,
+      options: mergeOptions(preset?.options, input.options),
+      icon: given(input.icon, preset?.icon) || undefined,
+      color: given(input.color, preset?.iconColor) || undefined,
       notes: input.notes,
-      website: input.website ?? preset?.website,
+      website: given(input.website, preset?.website) || undefined,
       source: input.source ?? (preset ? 'preset' : 'user'),
       sourceRef: input.sourceRef ?? preset?.id,
       order: Math.max(-1, ...this.providers.map((x) => x.order)) + 1,
@@ -184,7 +197,7 @@ export class ProviderRegistry {
       modelsUrl: cleanOptionalUrl(filled.modelsUrl, 'modelsUrl'),
       keyUrl: cleanOptionalUrl(input.keyUrl ?? preset?.keyUrl, 'keyUrl'),
     };
-    for (const k of ['endpoints', 'modelsUrl', 'keyUrl', 'defaultModel', 'options', 'headers', 'env', 'color'] as const) if (p[k] === undefined) delete p[k];
+    for (const k of ['endpoints', 'modelsUrl', 'keyUrl', 'defaultModel', 'options', 'headers', 'env', 'color', 'icon', 'website', 'acp'] as const) if (p[k] === undefined) delete p[k];
     this.providers.push(p);
     this.changed();
     return p;
@@ -205,10 +218,11 @@ export class ProviderRegistry {
     const endpoints = 'endpoints' in patch ? sanitizeEndpoints(patch.endpoints, p.endpoints) : p.endpoints;
     const modelsUrl = 'modelsUrl' in patch ? cleanOptionalUrl(patch.modelsUrl, 'modelsUrl') : p.modelsUrl;
     const keyUrl = 'keyUrl' in patch ? cleanOptionalUrl(patch.keyUrl, 'keyUrl') : p.keyUrl;
+    const acp = 'acp' in patch ? mergeAcp(patch.acp, p.acp) : p.acp;
     const storedProxy = p.proxy;
     for (const k of allowed) {
       if (!(k in patch)) continue;
-      (p as unknown as Record<string, unknown>)[k] = k === 'models' ? (patch.models ?? []).map(enrichModel) : k === 'proxy' ? unmaskProxy(patch.proxy, storedProxy) : patch[k];
+      (p as unknown as Record<string, unknown>)[k] = k === 'models' ? (patch.models ?? []).map(enrichModel) : k === 'proxy' ? unmaskProxy(patch.proxy, storedProxy) : k === 'acp' ? acp : patch[k];
     }
     const rec = p as unknown as Record<string, unknown>;
     for (const [k, v] of Object.entries({ headers, env, endpoints, modelsUrl, keyUrl })) {
@@ -371,10 +385,44 @@ function pickUserFields(m: ModelInfo): Partial<ModelInfo> {
   return out;
 }
 
+/** The client's value; `undefined` falls back to `fallback`, `null` (cleared by the user) stays empty. */
+function given<T>(value: T | null | undefined, fallback: T | undefined): T | undefined {
+  return value === undefined ? fallback : (value ?? undefined);
+}
+
+/** Preset options under the client's: a key the client sends as `null` is removed, `options: null` drops them all. */
+function mergeOptions(preset: Record<string, string> | undefined, next: unknown): Record<string, string> | undefined {
+  if (next === null) return undefined;
+  const out: Record<string, unknown> = { ...(preset ?? {}), ...(next && typeof next === 'object' && !Array.isArray(next) ? next : {}) };
+  for (const [k, v] of Object.entries(out)) if (v === null || v === undefined) delete out[k];
+  return Object.keys(out).length ? (out as Record<string, string>) : undefined;
+}
+
+/**
+ * `acp.env` follows the rules of `env`: a masked value keeps the one stored in `stored`, and a
+ * copy (`copyFrom`) brings the secrets the client left out. Without `env` the agent has none.
+ */
+function mergeAcp(next: Provider['acp'] | null | undefined, stored: Provider['acp'] | undefined, copyFrom?: Provider['acp']): Provider['acp'] | undefined {
+  if (!next) return undefined;
+  if (typeof next !== 'object' || Array.isArray(next)) throw new HttpError(400, 'acp must be an object');
+  const { env: raw, ...rest } = next as Provider['acp'] & { env?: unknown };
+  let env = raw === undefined ? undefined : mergeEnv(raw, stored?.env);
+  if (copyFrom && raw !== null) env = addMissingSecrets(env, copyFrom.env, isSecretEnv);
+  return env ? { ...rest, env } : rest;
+}
+
 /** Client-safe copy: no key (only `hasKey`), and credential-like header / env values masked. */
 export function publicProvider(p: Provider): Provider {
   const { apiKey, ...rest } = p;
-  return { ...rest, hasKey: !!apiKey, proxy: maskProxy(p.proxy), env: maskRecord(p.env, isSecretEnv), headers: maskRecord(p.headers, isSecretHeader) };
+  return {
+    ...rest,
+    hasKey: !!apiKey,
+    proxy: maskProxy(p.proxy),
+    env: maskRecord(p.env, isSecretEnv),
+    headers: maskRecord(p.headers, isSecretHeader),
+    // The ACP agent's environment is where custom agents get their keys.
+    ...(p.acp?.env ? { acp: { ...p.acp, env: maskRecord(p.acp.env, isSecretEnv) } } : {}),
+  };
 }
 
 const PROXY_MASK = '••••••';
@@ -392,12 +440,19 @@ export function maskProxy(proxy: Provider['proxy']): Provider['proxy'] {
   }
 }
 
-/** A masked password coming back from a client means "keep the stored one". */
+/**
+ * A masked password coming back from a client means "keep the stored one" — for the same proxy
+ * (scheme, host and user) only, so a stored password is never handed to another address.
+ */
 export function unmaskProxy(next: Provider['proxy'], stored: Provider['proxy']): Provider['proxy'] {
   if (!next || !next.includes(PROXY_MASK) || !stored) return next;
   try {
-    const password = new URL(stored).password;
-    return password ? next.replace(PROXY_MASK, password) : next;
+    const s = new URL(stored);
+    if (!s.password) return next;
+    const n = new URL(next.replace(PROXY_MASK, 'x'));
+    if (n.protocol !== s.protocol || n.host !== s.host || n.username !== s.username) return next;
+    // A function: a string replacement would expand `$$`, `$&`… in the password.
+    return next.replace(PROXY_MASK, () => s.password);
   } catch {
     return next;
   }

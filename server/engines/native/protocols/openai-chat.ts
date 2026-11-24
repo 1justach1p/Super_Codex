@@ -2,7 +2,7 @@ import type { ModelFamily, ModelInfo, Provider, Settings } from '../../../../sha
 import { ProviderError, dispatcherFor, getJson, sseEvents } from '../../../net.ts';
 import { detectFamily } from '../../../providers/models.ts';
 import { safeJsonParse } from '../../../util.ts';
-import { effectiveEffort, imageDataUrl, parseArgs, postJson, providerHeaders, providerUrls, requireKey } from './common.ts';
+import { argsText, effectiveEffort, imageDataUrl, missingImageText, parseArgs, postJson, providerHeaders, providerUrls, requireKey } from './common.ts';
 import type { ChatContext, ResolvedChatDialect } from './dialects.ts';
 import { bareId, chatDialect, mapEffort, sameFamily, sanitizeSchema } from './dialects.ts';
 import type { AssistantPart, ModelRequest, ProtocolAdapter, Quirks, StopReason, StreamEvent } from './types.ts';
@@ -63,6 +63,11 @@ export function mistralToolId(id: string): string {
   return out;
 }
 
+async function imagePart(path: string, mediaType: string): Promise<unknown> {
+  const url = await imageDataUrl(path, mediaType);
+  return url === undefined ? { type: 'text', text: missingImageText(path) } : { type: 'image_url', image_url: { url } };
+}
+
 async function buildMessages(req: ModelRequest, family: ModelFamily, d: ResolvedChatDialect): Promise<unknown[]> {
   const out: unknown[] = [];
   if (req.system) out.push({ role: 'system', content: req.system });
@@ -76,7 +81,7 @@ async function buildMessages(req: ModelRequest, family: ModelFamily, d: Resolved
         const content: unknown[] = [];
         for (const p of msg.parts) {
           if (p.t === 'text') content.push({ type: 'text', text: p.text });
-          else if (req.model.vision !== false) content.push({ type: 'image_url', image_url: { url: await imageDataUrl(p.path, p.mediaType) } });
+          else if (req.model.vision !== false) content.push(await imagePart(p.path, p.mediaType));
           else content.push({ type: 'text', text: '[image omitted: this model does not accept images]' });
         }
         out.push({ role: 'user', content });
@@ -111,7 +116,7 @@ async function buildMessages(req: ModelRequest, family: ModelFamily, d: Resolved
       out.push({ role: 'tool', tool_call_id: callId(msg.callId), content: msg.output || '(no output)' });
       if (msg.images?.length && req.model.vision !== false) {
         const content: unknown[] = [{ type: 'text', text: 'Attached image(s) from tool result:' }];
-        for (const im of msg.images) content.push({ type: 'image_url', image_url: { url: await imageDataUrl(im.path, im.mediaType) } });
+        for (const im of msg.images) content.push(await imagePart(im.path, im.mediaType));
         out.push({ role: 'user', content });
       }
     }
@@ -203,36 +208,56 @@ export async function buildChatBody(req: ModelRequest, q: Quirks, family: ModelF
   return body;
 }
 
-/** Splits inline `<think>…</think>` blocks (open-weight models, MiniMax without reasoning_split) out of the content stream. */
+/**
+ * Splits inline `<think>…</think>` blocks (open-weight models, MiniMax without reasoning_split) out of
+ * the content stream. They open the answer: a `<think>` after the first words of it is just text
+ * (an answer about these tags).
+ */
 class ThinkSplitter {
   private inThink = false;
+  /** Words of the answer were seen outside a think block: no block opens any more. */
+  private sawText = false;
   private buf = '';
   push(chunk: string): { text: string; reasoning: string } {
     this.buf += chunk;
     let text = '';
     let reasoning = '';
     for (;;) {
-      const tag = this.inThink ? '</think>' : '<think>';
-      const i = this.buf.indexOf(tag);
+      if (!this.inThink) {
+        if (this.sawText) {
+          text += this.buf;
+          this.buf = '';
+          return { text, reasoning };
+        }
+        const lead = this.buf.length - this.buf.trimStart().length;
+        const rest = this.buf.slice(lead);
+        if (rest.startsWith('<think>')) {
+          text += this.buf.slice(0, lead);
+          this.buf = rest.slice('<think>'.length);
+          this.inThink = true;
+          continue;
+        }
+        // Only blanks so far, or the beginning of an opening tag: wait for more.
+        if (!rest || '<think>'.startsWith(rest)) return { text, reasoning };
+        this.sawText = true;
+        continue;
+      }
+      const i = this.buf.indexOf('</think>');
       if (i >= 0) {
-        const before = this.buf.slice(0, i);
-        if (this.inThink) reasoning += before;
-        else text += before;
-        this.buf = this.buf.slice(i + tag.length);
-        this.inThink = !this.inThink;
+        reasoning += this.buf.slice(0, i);
+        this.buf = this.buf.slice(i + '</think>'.length);
+        this.inThink = false;
         continue;
       }
       // Hold back a possible partial tag at the end of the buffer.
       let keep = 0;
-      for (let k = Math.min(tag.length - 1, this.buf.length); k > 0; k--) {
-        if (tag.startsWith(this.buf.slice(this.buf.length - k))) {
+      for (let k = Math.min('</think>'.length - 1, this.buf.length); k > 0; k--) {
+        if ('</think>'.startsWith(this.buf.slice(this.buf.length - k))) {
           keep = k;
           break;
         }
       }
-      const emit = this.buf.slice(0, this.buf.length - keep);
-      if (this.inThink) reasoning += emit;
-      else text += emit;
+      reasoning += this.buf.slice(0, this.buf.length - keep);
       this.buf = this.buf.slice(this.buf.length - keep);
       return { text, reasoning };
     }
@@ -299,6 +324,16 @@ function searchEvent(urls: string[], n: number): StreamEvent {
   return { type: 'server_tool', id: `web_search_${n}`, kind: 'web_search', title: `web search · ${hosts.slice(0, 4).join(', ')}`, status: 'completed' };
 }
 
+/** An error object sent inside the stream: classified by its code first, then by unambiguous wording. */
+function streamError(error: any): ProviderError {
+  const m = typeof error === 'string' ? error : (error?.message ?? JSON.stringify(error));
+  const code = typeof error === 'object' && error ? `${error.code ?? ''} ${error.type ?? ''}`.toLowerCase() : '';
+  const text = `${code} ${String(m).toLowerCase()}`;
+  if (/rate.?limit|too many requests|\b429\b/.test(text)) return new ProviderError('RATE_LIMIT', m);
+  if (/context_length|context.{0,20}(length|window)|maximum context|prompt is too long|too many tokens/.test(text)) return new ProviderError('CONTEXT_WINDOW', m);
+  return new ProviderError('SERVER', m);
+}
+
 async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEvent> {
   let text = '';
   let reasoning = '';
@@ -336,9 +371,10 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
     text = a.text + b.text;
     if (text) yield { type: 'text', text };
     for (const tc of m.tool_calls ?? []) {
-      calls.push({ id: tc.id, name: tc.function?.name ?? '', args: tc.function?.arguments ?? '', started: true });
+      const args = argsText(tc.function?.arguments);
+      calls.push({ id: tc.id, name: tc.function?.name ?? '', args, started: true });
       yield { type: 'tool_start', id: tc.id, name: tc.function?.name ?? '' };
-      yield { type: 'tool_args', id: tc.id, delta: tc.function?.arguments ?? '' };
+      yield { type: 'tool_args', id: tc.id, delta: args };
     }
     finish = j.choices?.[0]?.finish_reason;
     if (j.usage) usageEvent = usageFrom(j.usage);
@@ -352,10 +388,7 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
       }
       const ev = safeJsonParse<any>(msg.data);
       if (!ev) continue;
-      if (ev.error) {
-        const m = typeof ev.error === 'string' ? ev.error : (ev.error.message ?? JSON.stringify(ev.error));
-        throw new ProviderError(/rate/i.test(m) ? 'RATE_LIMIT' : /context|too long|maximum/i.test(m) ? 'CONTEXT_WINDOW' : 'SERVER', m);
-      }
+      if (ev.error) throw streamError(ev.error);
       sawChunk = true;
       if (ev.usage) usageEvent = usageFrom(ev.usage);
       const choice = ev.choices?.[0];
@@ -422,7 +455,13 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
   }
 
   if (!sawDone && !sawChunk) throw new ProviderError('STREAM', 'The response stream ended before the model produced anything.');
+  // Neither `[DONE]` nor a finish reason: the connection was closed in the middle of the answer.
+  if (!sawDone && !finish) throw new ProviderError('STREAM', 'The response stream ended before the model finished its answer.');
   const live = calls.filter(Boolean);
+  // Zhipu ends a response its moderation blocked with `sensitive`, and one that outgrew the
+  // context window with `model_context_window_exceeded`.
+  if (finish === 'sensitive') finish = 'content_filter';
+  if (finish === 'model_context_window_exceeded') throw new ProviderError('CONTEXT_WINDOW', 'The conversation no longer fits in the model context window.');
   // A complete response with nothing in it is not an error of the connection: it is passed on as
   // it is, and the engine asks once more and then says so (the same for every protocol), instead
   // of being retried here six times with a growing wait.
@@ -485,7 +524,7 @@ async function* stream(req: ModelRequest): AsyncGenerator<StreamEvent> {
     try {
       res = await postJson(req, q, candidates, { authorization: `Bearer ${key}` }, body);
     } catch (e) {
-      if (e instanceof ProviderError && e.code === 'INVALID_REQUEST' && attempt < 5 && learnFromBadRequest(q, e.message, DROPPABLE)) continue;
+      if (e instanceof ProviderError && e.code === 'INVALID_REQUEST' && attempt < 5 && learnFromBadRequest(q, e.message, DROPPABLE, body)) continue;
       throw e;
     }
     yield* parse(res, req);

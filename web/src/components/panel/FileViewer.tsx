@@ -9,11 +9,15 @@ import { escapeHtml, highlightLines } from '../../highlight.ts';
 import { intlLocale, useT } from '../../i18n/index.ts';
 import { actions, reportError, toast, useStore } from '../../store.ts';
 import { Button, EmptyState, IconButton, Spinner } from '../../ui.tsx';
+import { registerUnsaved } from '../../unsaved.ts';
 import { copyText, cx, extOf, langOf } from '../../util.ts';
 import { Markdown } from '../Markdown.tsx';
 import { FileGlyph, formatSize, modKey, splitName } from './common.tsx';
 
 const lf = (s: string) => s.replace(/\r\n?/g, '\n');
+
+/** The server read the file as text but it is not valid UTF-8 (`lossy`). */
+const isLossy = (f: FileContent | null) => f?.kind === 'text' && !!f.lossy;
 
 /** Display width of a line in `ch`: tabs count 4, East-Asian wide characters 2. */
 function widthOf(line: string): number {
@@ -142,11 +146,19 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
 
   const text = file?.kind === 'text' ? lf(file.content ?? '') : '';
+  // Not valid UTF-8: the text carries replacement characters, so saving it would destroy the file.
+  const lossy = isLossy(file);
   const dirty = draft !== null && draft !== text;
   const fileRef = useRef(file);
   fileRef.current = file;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+
+  // Navigation that would unmount the viewer asks first while there are unsaved edits.
+  useEffect(() => {
+    if (!dirty) return;
+    return registerUnsaved(() => dirtyRef.current);
+  }, [dirty]);
 
   const fetchFile = useCallback(
     async (quiet: boolean) => {
@@ -186,24 +198,26 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   const save = useCallback(
     async (force = false) => {
       const f = fileRef.current;
-      if (!f || draft === null || saving) return;
+      if (!f || draft === null || saving || isLossy(f)) return;
       setSaving(true);
       const crlf = (f.content ?? '').includes('\r\n');
       const content = crlf ? draft.replace(/\n/g, '\r\n') : draft;
       try {
         const r = await api.saveFile(ws.id, path, content, force ? undefined : f.mtime);
         setFile({ ...f, content, mtime: r.mtime, size: new Blob([content]).size });
-        setDraft(null);
+        // Keep what was typed while the request was out: only the saved text stops being a draft.
+        setDraft((d) => (d === draft ? null : d));
         setConflict(false);
         setSavedAt(Date.now());
       } catch (e) {
-        if (e instanceof ApiError && e.status === 409) setConflict(true);
+        if (e instanceof ApiError && e.code === 'NOT_UTF8') toast(t('files.notUtf8'), 'error', 6000);
+        else if (e instanceof ApiError && e.status === 409) setConflict(true);
         else reportError(e);
       } finally {
         setSaving(false);
       }
     },
-    [draft, saving, ws.id, path],
+    [draft, saving, ws.id, path, t],
   );
 
   const reload = async () => {
@@ -237,7 +251,13 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
 
   const guard = (fn: () => void) => {
     if (!dirtyRef.current) return fn();
-    actions.confirm({ title: t('files.discardTitle'), message: t('files.discardText', { name }), confirmLabel: t('files.discard'), danger: true, onConfirm: fn });
+    const discard = () => {
+      // Discarded here: the navigation that follows must not ask a second time.
+      dirtyRef.current = false;
+      setDraft(null);
+      fn();
+    };
+    actions.confirm({ title: t('files.discardTitle'), message: t('files.discardText', { name }), confirmLabel: t('files.discard'), danger: true, onConfirm: discard });
   };
 
   const onEditorKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -266,7 +286,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   };
 
   const kind = file?.kind;
-  const canEdit = kind === 'text';
+  const canEdit = kind === 'text' && !lossy;
   const lang = langOf(path);
   const shownText = draft ?? text;
   const lineCount = shownText ? shownText.split('\n').length - (shownText.endsWith('\n') ? 1 : 0) : 0;
@@ -302,7 +322,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
         </a>
       </EmptyState>
     );
-  else if (editing)
+  else if (editing && canEdit)
     body = (
       <textarea
         ref={taRef}
@@ -366,7 +386,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
               if (await copyText(path)) toast(t('files.pathCopied'), 'success', 1800);
             }}
           />
-          {(isMd || isSvg) && canEdit && !editing ? <IconButton size="sm" icon={preview ? Code : BookOpen} label={t(preview ? 'files.source' : 'files.preview')} onClick={() => setPreview(!preview)} /> : null}
+          {(isMd || isSvg) && kind === 'text' && !(editing && canEdit) ? <IconButton size="sm" icon={preview ? Code : BookOpen} label={t(preview ? 'files.source' : 'files.preview')} onClick={() => setPreview(!preview)} /> : null}
           {canEdit ? <IconButton size="sm" icon={Pencil} active={editing} label={t(editing ? 'files.stopEdit' : 'files.edit')} onClick={() => setEditing(!editing)} /> : null}
           {dirty ? <IconButton size="sm" icon={Save} className="fv-save" label={t('files.save', { key: `${modKey}+S` })} disabled={saving} onClick={() => void save()} /> : null}
           <IconButton size="sm" icon={RotateCw} className={cx(reloading && 'spinning')} label={t('files.reload')} onClick={() => guard(() => void reload())} />
@@ -384,6 +404,12 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
           </Button>
         </div>
       ) : null}
+      {lossy ? (
+        <div className="fv-conflict" role="note">
+          <TriangleAlert size={14} strokeWidth={1.9} />
+          <span className="grow">{t('files.notUtf8')}</span>
+        </div>
+      ) : null}
       <div className={cx('fv-body', file && 'ready')} key={`${editing}-${preview}-${!!file}`}>
         {body}
       </div>
@@ -392,7 +418,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
           {kind === 'text' ? <span>{lineCount === 1 ? t('files.line') : t('files.lines', { n: lineCount.toLocaleString(intlLocale()) })}</span> : null}
           {kind === 'image' && dims ? <span>{t('files.imageInfo', { w: dims.w, h: dims.h, size: formatSize(file.size) })}</span> : <span>{formatSize(file.size)}</span>}
           {kind === 'text' && lang ? <span className="fv-lang">{lang}</span> : null}
-          {editing ? <span className="fv-indent">{indent === '\t' ? 'Tab' : `${indent.length} sp`}</span> : null}
+          {editing && canEdit ? <span className="fv-indent">{indent === '\t' ? 'Tab' : `${indent.length} sp`}</span> : null}
         </div>
       ) : null}
     </div>

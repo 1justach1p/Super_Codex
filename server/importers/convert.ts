@@ -219,11 +219,15 @@ export function toHistory(conv: ParsedConversation, o: HistoryOptions): HistoryM
 
   for (const turn of conv.turns) {
     model = turn.model ?? conv.model ?? model;
-    if (turn.user) user(turn.user.text, turn.user.images);
+    if (turn.user) {
+      const u = turn.user;
+      const answered = turn.events.some((e) => e.t === 'assistant' || (e.t === 'tool' && !e.tool.visibleOnly));
+      user(u.local && !answered ? '' : (u.historyText ?? u.text), u.images);
+    }
     for (const e of turn.events) {
       switch (e.t) {
         case 'user':
-          user(e.user.text, e.user.images);
+          user(e.user.historyText ?? e.user.text, e.user.images);
           break;
         case 'assistant':
           if (!e.text.trim()) break;

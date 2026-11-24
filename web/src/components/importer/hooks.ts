@@ -3,8 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ExternalSession, ExternalTranscript, ImportSessionsResult, ImportSource } from '../../../../shared/import-types.ts';
 import type { ID } from '../../../../shared/types.ts';
 import { t } from '../../i18n/index.ts';
-import { actions, useStore } from '../../store.ts';
-import { errorText, importApi, isFatal } from './api.ts';
+import { actions, toast, useStore } from '../../store.ts';
+import { errorText, importApi, isAborted, isFatal, isTimeout } from './api.ts';
 import { keyOf, titleOf } from './shared.tsx';
 
 // ───────────────────────────── sources ─────────────────────────────
@@ -162,6 +162,9 @@ export function useTranscript(s: ExternalSession | null): TranscriptState & { re
 
 /** Conversations per request: small enough for steady progress and a prompt stop. */
 export const CHUNK = 5;
+/** How long one chunk, or one uploaded file, may take before the wait is given up. */
+const CHUNK_TIMEOUT = 5 * 60_000;
+const FILE_TIMEOUT = 30 * 60_000;
 
 export interface RunResult {
   imported: ImportSessionsResult['imported'];
@@ -169,6 +172,8 @@ export interface RunResult {
   failed: ImportSessionsResult['failed'];
   /** Left out because the run was stopped (or the server became unreachable). */
   notStarted: { source: string; id: string }[];
+  /** In flight when the run was stopped or timed out: the host may still import them. */
+  interrupted: { source: string; id: string }[];
   /** Display titles by `keyOf`. */
   titles: Map<string, string>;
   stopped: boolean;
@@ -192,12 +197,15 @@ export interface RunOptions {
 
 /**
  * Sends the selection in chunks of {@link CHUNK}, one request after the other, so progress is
- * real and a stop takes effect between chunks. `onSettled` reports conversations that now have
+ * real. A stop cancels the request in flight; that chunk is reported as interrupted, since the
+ * host may finish it anyway. `onSettled` reports conversations that now have
  * a Super Codex copy (imported, or found to be imported already) so rows update in place.
  */
 export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[]) => void) {
   const [phase, setPhase] = useState<Phase>({ kind: 'browse' });
   const stopRef = useRef(false);
+  /** Cancels the request in flight (Stop, Cancel, or the dialog closing). */
+  const ctl = useRef<AbortController | null>(null);
   const alive = useRef(true);
   const settled = useRef(onSettled);
   settled.current = onSettled;
@@ -205,13 +213,16 @@ export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[])
     alive.current = true;
     return () => {
       alive.current = false;
+      ctl.current?.abort();
     };
   }, []);
 
   const start = useCallback(async (items: ExternalSession[], opts: RunOptions) => {
     if (!items.length) return;
     stopRef.current = false;
-    const result: RunResult = { imported: [], skipped: [], failed: [], notStarted: [], titles: new Map(items.map((s) => [keyOf(s), titleOf(s)])), stopped: false };
+    const ac = new AbortController();
+    ctl.current = ac;
+    const result: RunResult = { imported: [], skipped: [], failed: [], notStarted: [], interrupted: [], titles: new Map(items.map((s) => [keyOf(s), titleOf(s)])), stopped: false };
     const chunks: ExternalSession[][] = [];
     for (let i = 0; i < items.length; i += CHUNK) chunks.push(items.slice(i, i + CHUNK));
     const pick = (s: { source: string; id: string }) => ({ source: s.source, id: s.id });
@@ -226,7 +237,10 @@ export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[])
       }
       setPhase({ kind: 'running', done, total: items.length, current: chunk, stopping: false });
       try {
-        const res = await importApi.importSessions({ sessions: chunk.map(pick), target: opts.target, workspaceId: opts.workspaceId, duplicate: opts.duplicate || undefined });
+        const res = await importApi.importSessions(
+          { sessions: chunk.map(pick), target: opts.target, workspaceId: opts.workspaceId, duplicate: opts.duplicate || undefined },
+          { signal: ac.signal, timeoutMs: CHUNK_TIMEOUT },
+        );
         const answered = new Set<string>();
         const ok: { key: string; sessionId: ID }[] = [];
         for (const x of res.imported ?? []) {
@@ -246,6 +260,14 @@ export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[])
         for (const s of chunk) if (!answered.has(keyOf(s))) result.failed.push({ ...pick(s), error: t('imp.err.noAnswer') });
         if (ok.length && alive.current) settled.current(ok);
       } catch (e) {
+        if (isAborted(e) || isTimeout(e)) {
+          // The host goes on with a chunk it has received: its conversations may arrive all the same.
+          result.interrupted.push(...chunk.map(pick));
+          result.notStarted.push(...chunks.slice(i + 1).flat().map(pick));
+          if (isTimeout(e)) result.error = errorText(e);
+          else result.stopped = true;
+          break;
+        }
         const error = errorText(e);
         for (const s of chunk) result.failed.push({ ...pick(s), error });
         if (isFatal(e)) {
@@ -265,9 +287,11 @@ export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[])
 
   const startFile = useCallback(async (file: File, opts: { workspaceId?: ID; duplicate?: boolean } = {}) => {
     setPhase({ kind: 'file', name: file.name, size: file.size });
-    const result: RunResult = { imported: [], skipped: [], failed: [], notStarted: [], titles: new Map(), stopped: false, file: file.name };
+    const ac = new AbortController();
+    ctl.current = ac;
+    const result: RunResult = { imported: [], skipped: [], failed: [], notStarted: [], interrupted: [], titles: new Map(), stopped: false, file: file.name };
     try {
-      const res = await importApi.importFile(file, opts);
+      const res = await importApi.importFile(file, opts, { signal: ac.signal, timeoutMs: FILE_TIMEOUT });
       result.imported = res.imported ?? [];
       result.skipped = res.skipped ?? [];
       result.failed = res.failed ?? [];
@@ -275,14 +299,24 @@ export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[])
       const ok = [...result.imported.map((x) => ({ key: keyOf(x), sessionId: x.sessionId })), ...result.skipped.flatMap((x) => (x.sessionId ? [{ key: keyOf(x), sessionId: x.sessionId }] : []))];
       if (ok.length && alive.current) settled.current(ok);
     } catch (e) {
+      if (isAborted(e)) {
+        // Cancelled: back to the list; a file already uploaded may still be imported by the host.
+        if (alive.current) {
+          setPhase({ kind: 'browse' });
+          toast(t('imp.file.cancelled'), 'info', 6000);
+        }
+        return;
+      }
       result.failed = [{ source: '', id: file.name, error: errorText(e) }];
       result.titles.set(keyOf({ source: '', id: file.name }), file.name);
     }
     if (alive.current) setPhase({ kind: 'result', result });
   }, []);
 
+  /** Stop a run (the chunk in flight is cancelled) or cancel a file import. */
   const stop = useCallback(() => {
     stopRef.current = true;
+    ctl.current?.abort();
     setPhase((p) => (p.kind === 'running' ? { ...p, stopping: true } : p));
   }, []);
   const reset = useCallback(() => setPhase({ kind: 'browse' }), []);
@@ -294,24 +328,32 @@ export function useImportRun(onSettled: (done: { key: string; sessionId: ID }[])
 /**
  * Open a Super Codex session that the server has just created. It reaches the store through the
  * event stream, possibly a moment after the import request returned, so wait for it briefly.
+ * An aborted `signal` (the dialog closed meanwhile) stops the wait and resolves false.
  */
-export function openWhenReady(sessionId: ID, timeoutMs = 4000): Promise<boolean> {
+export function openWhenReady(sessionId: ID, timeoutMs = 4000, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
     const go = () => {
       actions.modal(null);
       void actions.openSession(sessionId);
       resolve(true);
     };
     if (useStore.getState().sessions[sessionId]) return go();
-    const timer = window.setTimeout(() => {
-      unsub();
-      resolve(false);
-    }, timeoutMs);
-    const unsub = useStore.subscribe((s) => {
-      if (!s.sessions[sessionId]) return;
+    const stop = () => {
       window.clearTimeout(timer);
       unsub();
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      stop();
+      resolve(false);
+    };
+    const timer = window.setTimeout(onAbort, timeoutMs);
+    const unsub = useStore.subscribe((s) => {
+      if (!s.sessions[sessionId]) return;
+      stop();
       go();
     });
+    signal?.addEventListener('abort', onAbort);
   });
 }

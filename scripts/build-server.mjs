@@ -62,16 +62,23 @@ const bundle = await rolldown({
 // Written beside the old build and swapped in at the end, so a server that is starting from
 // the old one right now never finds half a build.
 const staging = `${outdir}.tmp-${process.pid}`;
+removeLeftovers();
 fs.rmSync(staging, { recursive: true, force: true });
-const { output } = await bundle.write({
-  dir: staging,
-  format: 'esm',
-  entryFileNames: '[name].mjs',
-  chunkFileNames: '[name]-[hash].mjs',
-  // Readable stack traces matter more here than a few kilobytes.
-  minify: false,
-  sourcemap: false,
-});
+let output;
+try {
+  ({ output } = await bundle.write({
+    dir: staging,
+    format: 'esm',
+    entryFileNames: '[name].mjs',
+    chunkFileNames: '[name]-[hash].mjs',
+    // Readable stack traces matter more here than a few kilobytes.
+    minify: false,
+    sourcemap: false,
+  }));
+} catch (e) {
+  fs.rmSync(staging, { recursive: true, force: true });
+  throw e;
+}
 await bundle.close();
 
 // What the build was made from, so a launcher can tell a stale build without reading it.
@@ -83,16 +90,30 @@ fs.writeFileSync(path.join(staging, 'build.json'), `${JSON.stringify(stamp)}\n`)
 const old = `${outdir}.old-${process.pid}`;
 let hadOld = false;
 try {
-  fs.renameSync(outdir, old);
+  renameRetrying(outdir, old);
   hadOld = true;
 } catch (e) {
-  if (e.code !== 'ENOENT') {
-    // In use and locked (Windows): replace the files in place instead.
-    fs.cpSync(staging, outdir, { recursive: true, force: true });
-    fs.rmSync(staging, { recursive: true, force: true });
+  // In use and locked (Windows): replace the files in place instead.
+  if (e.code !== 'ENOENT') copyInPlace();
+}
+if (fs.existsSync(staging)) {
+  try {
+    renameRetrying(staging, outdir);
+  } catch (e) {
+    // Never leave no build at all behind: a server running from the previous one still loads
+    // parts of it later. Put it back, then replace its files in place.
+    if (hadOld && !fs.existsSync(outdir)) {
+      try {
+        renameRetrying(old, outdir);
+        hadOld = false;
+      } catch {
+        /* it stays aside; the error below is reported */
+      }
+    }
+    if (!fs.existsSync(outdir)) throw e;
+    copyInPlace();
   }
 }
-if (fs.existsSync(staging)) fs.renameSync(staging, outdir);
 if (hadOld) {
   // A server that is still running the previous build loads some of its parts later (when a
   // client is switched on, for instance): those files stay, for one generation.
@@ -108,6 +129,65 @@ if (hadOld) {
     if (f !== 'main.mjs' && fs.existsSync(from) && !fs.existsSync(to)) fs.copyFileSync(from, to);
   }
   fs.rmSync(old, { recursive: true, force: true });
+}
+
+/**
+ * Windows refuses a rename for a moment while something (a virus scanner, the indexer) looks
+ * at files that were just written: try again for a little while, as npm does.
+ */
+function renameRetrying(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (attempt >= 30 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+
+/**
+ * The staged build copied over the current one. The stamp goes first and comes back last: a
+ * launcher looking in the meantime (or after a copy that failed half-way) finds a stale build,
+ * never new stamp beside old files.
+ */
+function copyInPlace() {
+  fs.rmSync(path.join(outdir, 'build.json'), { force: true });
+  fs.cpSync(staging, outdir, { recursive: true, force: true, filter: (src) => path.resolve(src) !== path.resolve(staging, 'build.json') });
+  fs.copyFileSync(path.join(staging, 'build.json'), path.join(outdir, 'build.json'));
+  fs.rmSync(staging, { recursive: true, force: true });
+}
+
+/** Staging and set-aside folders of earlier builds that were stopped or failed half-way. */
+function removeLeftovers() {
+  const parent = path.dirname(outdir);
+  const base = path.basename(outdir).replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
+  const re = new RegExp(`^${base}\\.(?:tmp|old)-(\\d+)$`);
+  let names = [];
+  try {
+    names = fs.readdirSync(parent);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const pid = Number(re.exec(name)?.[1]);
+    if (!pid || pid === process.pid || alive(pid)) continue;
+    try {
+      fs.rmSync(path.join(parent, name), { recursive: true, force: true });
+    } catch {
+      /* still locked: the next build tries again */
+    }
+  }
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
 }
 
 if (!quiet) {

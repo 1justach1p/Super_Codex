@@ -111,9 +111,18 @@ export class ConsoleDecoder {
     if (!this.legacy) return this.lenient.decode(chunk, { stream: true });
     let b: Uint8Array = this.held.length ? Buffer.concat([this.held, chunk]) : chunk;
     const keep = unfinished(b);
-    this.held = keep ? Buffer.from(b.subarray(b.length - keep)) : EMPTY;
+    const tail = keep ? b.subarray(b.length - keep) : EMPTY;
     if (keep) b = b.subarray(0, b.length - keep);
-    return this.text(b, true);
+    const out = this.text(b, true);
+    // What looked like the start of a UTF-8 character ends a chunk read in the code page: it is
+    // (part of) a double-byte character of that page, so that decoder gets it now. Held over, it
+    // could pass for UTF-8 with the next chunk's first byte (GBK `CB`|`B5` "说" read as "˵").
+    if (keep && this.legacyLast) {
+      this.held = EMPTY;
+      return out + this.legacy(tail, true);
+    }
+    this.held = keep ? Buffer.from(tail) : EMPTY;
+    return out;
   }
 
   /** What is left once the stream has ended. */

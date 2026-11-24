@@ -23,8 +23,13 @@ const ro = (c: string) => analyzeCommand(c).readOnly;
 // ───────────── analyzeCommand ─────────────
 
 test('analyzeCommand: plain read-only commands and pipelines', () => {
-  for (const c of ['ls', 'ls -la src', 'cat a.txt', 'pwd', 'echo hello', 'head -n 5 f', 'wc -l f', 'grep -rn foo .', 'rg foo', 'cat a | grep b | wc -l', 'ls && pwd', 'cd src && ls', 'FOO=1 ls', 'C:\\tools\\ls.exe', '"C:\\Program Files\\Git\\usr\\bin\\cat.exe" f']) {
+  for (const c of ['ls', 'ls -la src', 'cat a.txt', 'pwd', 'echo hello', 'head -n 5 f', 'wc -l f', 'grep -rn foo .', 'rg foo', 'cat a | grep b | wc -l', 'ls && pwd', 'cd src && ls', 'LC_ALL=C ls', 'ls.exe', 'grep "a|b" f']) {
     assert.equal(ro(c), true, c);
+  }
+  // A path names a program of its own (`.\test.cmd` is not `test`), and an assignment can change
+  // what runs (GIT_EXTERNAL_DIFF, LD_PRELOAD…): neither is taken for the read-only command it resembles.
+  for (const c of ['FOO=1 ls', 'C:\\tools\\ls.exe', '"C:\\Program Files\\Git\\usr\\bin\\cat.exe" f', './cat f', '.\\test.cmd', 'test.cmd', 'GIT_EXTERNAL_DIFF=./x.sh git diff', 'LD_PRELOAD=./x.so ls']) {
+    assert.equal(ro(c), false, c);
   }
 });
 
@@ -138,6 +143,21 @@ test('commandPrefix: git global options do not become the sub-command', () => {
   assert.equal(commandPrefix('git -C some/dir commit -m x'), 'git commit');
   assert.equal(commandPrefix('git --no-pager log'), 'git log');
   assert.notEqual(commandPrefix('git -C dir commit'), commandPrefix('git -C dir push'));
+});
+
+test('a remembered prefix does not cover a git setting that runs a program, nor a program in the project', () => {
+  assert.equal(commandPrefix('git -c core.fsmonitor=./x status'), '');
+  assert.equal(commandPrefix('git --config-env=core.pager=P log'), '');
+  assert.equal(commandPrefix('git -c color.ui=always commit -m x'), 'git commit');
+  assert.equal(commandPrefix('./cat notes'), './cat');
+  assert.equal(commandPrefix('.\\build.cmd release'), '.\\build.cmd');
+  // A line is covered whole or not at all.
+  assert.deepEqual(analyzeCommand('npm test && git -c core.fsmonitor=./x status').prefixes, []);
+  const grants = newGrants();
+  grants.commands.add('git status');
+  grants.commands.add('cat');
+  for (const command of ['git -c core.fsmonitor=./x status', './cat notes'])
+    assert.equal(decide({ mode: 'ask', planMode: false, access: 'shell', command, workspaceId: 'ws_prefix', workspaceRoot: os.tmpdir(), grants }).verdict, 'ask', command);
 });
 
 test('commandPrefix: plain commands, paths, extensions, assignments and quotes', () => {

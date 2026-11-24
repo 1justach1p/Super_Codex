@@ -125,5 +125,9 @@ export interface Engine {
   fork?(from: Thread, to: Thread, keepItems: Item[]): Promise<void>;
   /** Release anything held for a thread (child processes, caches). */
   dispose?(threadId: ID): Promise<void>;
+  /** Whether news (e.g. a finished background command) is waiting for the thread's next turn. */
+  hasPendingNotes?(threadId: ID): boolean;
+  /** Stop one running tool call (its row `itemId`) without ending the turn; false when it runs nothing for that row. */
+  stopTool?(threadId: ID, itemId: ID): boolean;
   shutdown?(): Promise<void>;
 }

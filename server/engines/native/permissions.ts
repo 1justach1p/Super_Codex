@@ -3,6 +3,7 @@ import type { ID, PermissionMode } from '../../../shared/types.ts';
 import { dataDir } from '../../paths.ts';
 import { debounce, isInside, readJsonSync, writeFileAtomic } from '../../util.ts';
 import type { Access } from './tools/profiles.ts';
+import type { ShellInfo } from './tools/shell.ts';
 
 export type Verdict = 'allow' | 'ask' | 'deny';
 
@@ -78,59 +79,194 @@ export function isCatastrophic(command: string): boolean {
   return CATASTROPHIC.some((re) => re.test(command));
 }
 
-function splitSegments(command: string): string[] | null {
-  // Anything that can hide a second command or write a file disqualifies the whole line.
-  if (/`|\$\(|<\(|>\(/.test(command)) return null;
-  const stripped = command.replace(/\s2>&1/g, ' ').replace(/\s[12]?>\s*(\/dev\/null|\$null|NUL)\b/gi, ' ');
-  if (/[<>]/.test(stripped.replace(/'[^']*'|"[^"]*"/g, ''))) return null;
-  if (/(^|[^&|])&($|[^&])/.test(stripped.replace(/'[^']*'|"[^"]*"/g, ''))) return null;
-  return stripped
-    .split(/\s*(?:&&|\|\||;|\||\r?\n)\s*/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+export type ShellKind = ShellInfo['kind'];
+
+/** A PowerShell script block that only looks at values (`{ $_.Length -gt 1 }`): nothing in it can run a command. */
+function plainScriptBlock(body: string): boolean {
+  const bare = body.replace(/'[^']*'|"[^"`$]*"/g, ' ');
+  return bare
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .every((w) => /^\$[\w:]+(\.\w+)*$/.test(w) || /^-[a-zA-Z]+$/.test(w) || /^\d+(\.\d+)?([kmgtp]b)?$/i.test(w) || w === '!');
+}
+
+/**
+ * The top-level segments of a command line, or null when it holds anything that can hide a
+ * second command or write a file. Quotes are read the way the shell that runs the line reads
+ * them: cmd.exe has no single quotes, only POSIX shells escape with a backslash, and a line
+ * whose quoting is unbalanced or ambiguous (shell unknown) is not split at all.
+ */
+function splitSegments(command: string, shell?: ShellKind): string[] | null {
+  if (/`|\$\(|<\(|>\(|\$'|\$"/.test(command)) return null;
+  const posix = shell === 'bash' || shell === 'sh';
+  const cmd = shell === 'cmd';
+  // PowerShell script blocks are checked unless the shell is known to be another one.
+  const ps = shell === 'powershell' || shell === undefined;
+  // Redirections that only silence output (a path must end there: `NUL\..\x` is a file).
+  const line = command.replace(/\s2>&1(?=$|[\s;&|])/g, ' ').replace(/\s[12]?>\s*(\/dev\/null|\$null|NUL)(?=$|[\s;&|])/gi, ' ');
+  const segments: string[] = [];
+  let cur = '';
+  let quote = '';
+  const cut = () => {
+    if (cur.trim()) segments.push(cur.trim());
+    cur = '';
+  };
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    const next = line[i + 1] ?? '';
+    if (quote) {
+      cur += c;
+      if (c === '\\' && quote === '"') {
+        if (posix) {
+          cur += next;
+          i++;
+          continue;
+        }
+        // A backslash before a quote escapes it in POSIX shells only.
+        if (!shell && next === '"') return null;
+      }
+      if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || (c === "'" && !cmd)) {
+      quote = c;
+      cur += c;
+    } else if (c === '\\' && posix) {
+      cur += c + next;
+      i++;
+    } else if (c === '\\' && !shell && (next === '"' || next === "'")) {
+      return null;
+    } else if (c === '^' && cmd) {
+      return null;
+    } else if (c === '(' || c === ')' || c === '<' || c === '>') {
+      return null;
+    } else if (c === '{' && ps) {
+      // A script block runs whatever it contains: only one that compares values passes.
+      let end = i + 1;
+      let q = '';
+      for (; end < line.length; end++) {
+        const d = line[end];
+        if (q) {
+          if (d === q) q = '';
+        } else if (d === '"' || d === "'") q = d;
+        else if (d === '{') return null;
+        else if (d === '}') break;
+      }
+      if (end >= line.length || !plainScriptBlock(line.slice(i + 1, end))) return null;
+      cur += line.slice(i, end + 1);
+      i = end;
+    } else if (c === '}' && ps) {
+      return null;
+    } else if (c === '&') {
+      if (next !== '&') return null;
+      cut();
+      i++;
+    } else if (c === '|') {
+      if (next === '&') return null;
+      if (next === '|') i++;
+      cut();
+    } else if (c === ';' || c === '\n' || c === '\r') {
+      cut();
+    } else cur += c;
+  }
+  if (quote) return null;
+  cut();
+  return segments;
+}
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** Variables that change how a command formats its output, not which program runs or what it loads. */
+const HARMLESS_ENV = /^(LC_[A-Z]+|LANG|LANGUAGE|TZ|COLUMNS|LINES|NO_COLOR|FORCE_COLOR|CLICOLOR|CLICOLOR_FORCE)=/;
+
+function rawTokens(segment: string): string[] {
+  return Array.from(segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []);
 }
 
 function tokens(segment: string): string[] {
-  const out: string[] = Array.from(segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []);
+  const out = rawTokens(segment);
   // Drop leading VAR=value assignments.
-  while (out.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(out[0])) out.shift();
+  while (out.length && ASSIGNMENT.test(out[0])) out.shift();
   return out.map((t) => t.replace(/^["']|["']$/g, ''));
 }
+
+/** Leading assignments that can change what a command runs or loads (`GIT_EXTERNAL_DIFF=…`, `LD_PRELOAD=…`). */
+function riskyAssignments(segment: string): boolean {
+  for (const t of rawTokens(segment)) {
+    if (!ASSIGNMENT.test(t)) return false;
+    if (!HARMLESS_ENV.test(t)) return true;
+  }
+  return false;
+}
+
+/** `git -c` settings that only change how output looks (no program, hook or path in them). */
+const SAFE_GIT_CONFIG = /^(color\.[\w.-]+|core\.pager=cat|core\.quotepath|core\.abbrev|log\.\w+|status\.\w+|i18n\.\w+|diff\.(noprefix|mnemonicprefix|renames|algorithm|context|relative))(=|$)/i;
+/** Options that make a reading git command write a file or start a program. */
+const GIT_RISKY_OPTION = /^(--output|--open-files-in-pager|-O|--upload-pack|--receive-pack|--exec\b|--ext-diff|--textconv)/;
+/** A `sed -n` script that only prints: `5p`, `1,20p`, `/re/p`, `$=`, `s/a/b/gp`. */
+const SED_PRINT = /^((\d+|\$|\/(?:[^/\\]|\\.)*\/)(,(\d+|\$|\/(?:[^/\\]|\\.)*\/))?)?([p=]|s\/(?:[^/\\]|\\.)*\/(?:[^/\\]|\\.)*\/[gpiI\d]*)$/;
 
 function baseName(tok: string): string {
   return (tok.split(/[\\/]/).pop() ?? tok).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
 }
 
 function segmentIsReadOnly(seg: string): boolean {
+  if (riskyAssignments(seg)) return false;
   const t = tokens(seg);
   if (!t.length) return true;
+  // A path or a script is a program of its own, whatever it is called (`.\test.cmd`, `./cat`).
+  if (/[\\/]/.test(t[0]) || /\.(bat|cmd|ps1|sh|com|vbs|js|py)$/i.test(t[0])) return false;
   const cmd = baseName(t[0]);
   const args = t.slice(1);
+  /** Arguments that are not options. */
+  const operands = () => args.filter((a) => !a.startsWith('-'));
   if (cmd === 'git') {
-    // Skip global options such as `-C dir` or `--no-pager`.
+    // Skip global options such as `-C dir` or `--no-pager`; settings can name programs to run.
     let i = 0;
-    while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
+    while (i < args.length && args[i].startsWith('-')) {
+      if (args[i] === '-c' && !SAFE_GIT_CONFIG.test(args[i + 1] ?? '')) return false;
+      if (/^--(config-env|exec-path=)/.test(args[i])) return false;
+      i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
+    }
     const sub = args[i];
     if (!sub) return true;
-    if (GIT_READ_ONLY.has(sub)) return true;
     const rest = args.slice(i + 1);
+    if (rest.some((a) => GIT_RISKY_OPTION.test(a) || (sub === 'ls-remote' && /^-u/.test(a)))) return false;
+    if (GIT_READ_ONLY.has(sub)) return true;
     // `git branch <name>` creates a branch; a bare name is only a filter together with a listing flag.
     if (sub === 'branch' && !rest.some((a) => /^(-l|--list|--contains|--no-contains|--merged|--no-merged|--points-at)$/.test(a)) && rest.some((a) => !a.startsWith('-'))) return false;
     if (sub === 'branch' || sub === 'tag' || sub === 'remote') return rest.every((a) => ['-a', '-r', '-v', '-vv', '--list', '-l', '--show-current', '--all', 'show', 'get-url', '-n'].includes(a) || !a.startsWith('-')) && !rest.some((a) => /^(add|remove|rm|rename|set-url|prune|-d|-D|-m|-M|--delete)$/.test(a)) && (sub !== 'tag' || rest.length === 0 || rest[0].startsWith('-'));
-    if (sub === 'config') return rest.includes('--get') || rest.includes('--list') || rest.includes('-l');
+    if (sub === 'config') return (rest.includes('--get') || rest.includes('--list') || rest.includes('-l')) && !rest.some((a) => /^(--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section|-e|--edit)$/.test(a));
     if (sub === 'stash') return rest[0] === 'list' || rest[0] === 'show';
     return false;
   }
-  if (cmd === 'find') return !args.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)$/.test(a));
-  if (cmd === 'sed') return args.includes('-n') && !args.some((a) => /^-[a-zA-Z]*i/.test(a) || a === '--in-place');
-  if (cmd === 'sort') return !args.some((a) => a === '-o' || a.startsWith('--output'));
-  if (cmd === 'tree' || cmd === 'ls' || cmd === 'cat') return true;
+  if (cmd === 'find') return !args.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
+  if (cmd === 'sed') {
+    // Only `sed -n` with a script that prints: `e`, `w` and the like run programs or write files.
+    const opts = args.filter((a) => a.startsWith('-'));
+    if (!opts.some((a) => /^-[a-zA-Z]*n/.test(a)) || !opts.every((a) => /^-[nErsuz]+$/.test(a))) return false;
+    const script = operands()[0];
+    return !!script && SED_PRINT.test(script);
+  }
+  if (cmd === 'sort') return !args.some((a) => /^-[a-zA-Z]*o/.test(a) || a.startsWith('--output') || a.startsWith('--compress-program'));
+  if (cmd === 'tree') return !args.some((a) => /^-o/.test(a));
+  if (cmd === 'rg') return !args.some((a) => a === '--pre' || a.startsWith('--pre='));
+  if (cmd === 'ag') return !args.some((a) => a.startsWith('--pager'));
+  if (cmd === 'fd') return !args.some((a) => a.startsWith('--exec') || /^-[a-zA-Z]*[xX]/.test(a));
+  if (cmd === 'less') return !args.some((a) => a.startsWith('+') || /^-[a-zA-Z]*[oO]/.test(a) || /^--log-file|^--LOG-FILE/.test(a));
+  if (cmd === 'uniq') return operands().length <= 1;
+  if (cmd === 'xxd') return !args.some((a) => /^-r/.test(a)) && operands().length <= 1;
+  if (cmd === 'yq') return !args.some((a) => /^-[a-zA-Z]*i/.test(a) || /^--in-?place/.test(a));
+  if (cmd === 'file') return !args.some((a) => /^-[a-zA-Z]*C/.test(a) || a === '--compile');
+  if (cmd === 'date') return args.every((a) => /^[+/-]/.test(a) && !/^(-s|--set)/.test(a));
+  if (cmd === 'hostname') return args.every((a) => a.startsWith('-'));
+  if (cmd === 'ls' || cmd === 'cat') return true;
   if (['node', 'python', 'python3', 'py', 'npm', 'pnpm', 'yarn', 'cargo', 'go', 'java', 'ruby', 'php', 'rustc', 'deno', 'bun', 'dotnet', 'pip', 'pip3', 'uv'].includes(cmd)) {
     if (args.length === 1 && /^(--version|-v|-V|version)$/.test(args[0])) return true;
     if ((cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') && ['ls', 'list', 'view', 'outdated', 'why', 'root', 'prefix', 'bin'].includes(args[0])) return true;
     if ((cmd === 'pip' || cmd === 'pip3' || cmd === 'uv') && ['list', 'show', 'freeze'].includes(args[0])) return true;
     if (cmd === 'cargo' && ['tree', 'metadata', 'locate-project'].includes(args[0])) return true;
-    if (cmd === 'go' && ['env', 'list'].includes(args[0])) return true;
+    // `go env -w` writes the Go configuration.
+    if (cmd === 'go' && (args[0] === 'list' || (args[0] === 'env' && !args.some((a) => /^-[wu]$/.test(a))))) return true;
     return false;
   }
   return READ_ONLY.has(cmd);
@@ -140,6 +276,8 @@ function segmentIsReadOnly(seg: string): boolean {
 export function commandPrefix(segment: string): string {
   const t = tokens(segment);
   if (!t.length) return '';
+  // A program in the project (`./cat`, `.\build.cmd`) is not the one on the PATH it is named after.
+  if (/^\.{1,2}[\\/]/.test(t[0])) return t[0];
   const cmd = baseName(t[0]);
   if (MULTIPLEXERS.has(cmd)) {
     // `python -m pytest` is identified by the module.
@@ -148,7 +286,11 @@ export function commandPrefix(segment: string): string {
     if (cmd === 'git') {
       // Skip global options (and the values of `-C dir` / `-c key=value`) to reach the real sub-command.
       let i = 1;
-      while (i < t.length && t[i].startsWith('-')) i += t[i] === '-C' || t[i] === '-c' ? 2 : 1;
+      while (i < t.length && t[i].startsWith('-')) {
+        // A setting that can name a program to run: "git <sub>" allowed before does not cover it.
+        if ((t[i] === '-c' && !SAFE_GIT_CONFIG.test(t[i + 1] ?? '')) || /^--(config-env|exec-path)/.test(t[i])) return '';
+        i += t[i] === '-C' || t[i] === '-c' ? 2 : 1;
+      }
       sub = t[i];
     }
     if (sub && /^[\w:.@/-]+$/.test(sub)) {
@@ -169,11 +311,17 @@ export interface CommandAnalysis {
   catastrophic: boolean;
 }
 
-export function analyzeCommand(command: string): CommandAnalysis {
-  const segs = splitSegments(command);
+/** `shell`: the shell that will run the line, which decides how its quotes read (unknown: the strictest reading). */
+export function analyzeCommand(command: string, shell?: ShellKind): CommandAnalysis {
+  const segs = splitSegments(command, shell);
   const catastrophic = isCatastrophic(command);
   if (!segs) return { readOnly: false, prefixes: [], catastrophic };
-  return { readOnly: !catastrophic && segs.every(segmentIsReadOnly), prefixes: [...new Set(segs.filter((s) => !segmentIsReadOnly(s)).map(commandPrefix).filter(Boolean))], catastrophic };
+  const changing = segs.filter((s) => !segmentIsReadOnly(s));
+  // A remembered prefix never covers a command whose environment can change what it runs, and
+  // a line is covered whole or not at all (a part with no reusable prefix leaves it to the user).
+  const each = changing.some(riskyAssignments) ? [] : changing.map(commandPrefix);
+  const prefixes = each.includes('') ? [] : [...new Set(each)];
+  return { readOnly: !catastrophic && !changing.length, prefixes, catastrophic };
 }
 
 export interface Decision {
@@ -192,6 +340,8 @@ export interface DecideInput {
   workspaceId: ID;
   workspaceRoot: string;
   grants: ThreadGrants;
+  /** The shell that runs `command`. */
+  shell?: ShellKind;
 }
 
 export function decide(i: DecideInput): Decision {
@@ -213,7 +363,7 @@ export function decide(i: DecideInput): Decision {
       return { verdict: 'ask', reason: outside.length ? `outside the workspace: ${outside[0]}` : undefined };
     }
     case 'shell': {
-      const a = analyzeCommand(i.command ?? '');
+      const a = analyzeCommand(i.command ?? '', i.shell);
       if (a.catastrophic) return { verdict: 'ask', reason: 'This command could cause irreversible damage.' };
       if (i.mode === 'full' && !i.planMode) return { verdict: 'allow' };
       if (a.readOnly) return { verdict: 'allow' };

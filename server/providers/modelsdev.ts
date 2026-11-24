@@ -46,6 +46,9 @@ interface Index {
 
 let memory: { fetchedAt: number; data: MdData; index?: Index } | undefined;
 let inflight: Promise<MdData> | undefined;
+/** The last failed download: lookups do not wait for another one before `RETRY_AFTER_MS`. */
+let failure: { at: number; message: string } | undefined;
+const RETRY_AFTER_MS = 5 * 60_000;
 
 const file = () => dataDir('modelsdev.json');
 
@@ -120,14 +123,20 @@ async function download(settings: Settings): Promise<MdData> {
 export async function modelsDevData(settings: Settings): Promise<{ data: MdData; index: Index }> {
   const fresh = (t: number) => Date.now() - t < modelsDevSource.ttlMs;
   if (!memory) memory = readCache();
-  if (!memory || !fresh(memory.fetchedAt)) {
+  // Right after a failed download (blocked or offline), answer at once instead of waiting for
+  // the next attempt to time out: with the stale copy if there is one, else with that error.
+  const backingOff = !!failure && Date.now() - failure.at < RETRY_AFTER_MS;
+  if (!memory && backingOff) throw new HttpError(502, `Cannot load model metadata from models.dev (${failure!.message})`);
+  if (!memory || (!fresh(memory.fetchedAt) && !backingOff)) {
     try {
       inflight ??= download(settings).finally(() => (inflight = undefined));
       const data = await inflight;
       memory = { fetchedAt: Date.now(), data };
+      failure = undefined;
       await writeFileAtomic(file(), JSON.stringify({ fetchedAt: memory.fetchedAt, data })).catch(() => {});
     } catch (e) {
-      if (!memory) throw new HttpError(502, `Cannot load model metadata from models.dev (${errMessage(e)})`);
+      failure = { at: Date.now(), message: errMessage(e) };
+      if (!memory) throw new HttpError(502, `Cannot load model metadata from models.dev (${failure.message})`);
     }
   }
   memory.index ??= buildIndex(memory.data);
@@ -137,6 +146,7 @@ export async function modelsDevData(settings: Settings): Promise<{ data: MdData;
 /** Forget the in-memory copy (tests). */
 export function resetModelsDevCache(): void {
   memory = undefined;
+  failure = undefined;
 }
 
 function toMetadata(m: MdModel, withPrice: boolean): ModelMetadata {

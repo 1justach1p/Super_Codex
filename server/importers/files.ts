@@ -16,8 +16,9 @@ import { parseDshLines } from './sources/dsh.ts';
 import { geminiDocument, parseGeminiDocument, parseQwenRecords } from './sources/gemini.ts';
 import { parseKimiLines } from './sources/kimi.ts';
 import { parsePiLines } from './sources/pi.ts';
+import { HttpError } from '../util.ts';
 import type { ParsedConversation } from './types.ts';
-import { hashText, isZstd, parseArgs, parseJson, str, toMs, zstdDecompressAll } from './util.ts';
+import { DecompressedTooLargeError, MAX_DECOMPRESSED, hashText, isZstd, parseArgs, parseJson, str, toMs, zstdDecompressAll } from './util.ts';
 
 export interface UploadedConversation {
   /** Parser that recognised it (an importer id, or `chatgpt` / `claude-ai` / `messages`). */
@@ -194,7 +195,8 @@ function fromJsonl(lines: string[], raw: string, name: string): UploadedConversa
     const id = head.find((o) => o.type === 'session_meta')?.payload?.id ?? hashText(raw.slice(0, 100_000));
     return [one('codex', String(id), lazy(async () => parseCodexLines(arrayLines(lines))), 'Codex')];
   }
-  if (head.some((o) => (o.type === 'user' || o.type === 'assistant') && o.message && typeof o.sessionId === 'string')) {
+  // Qwen Code records look alike but carry Gemini `parts` instead of `content`.
+  if (head.some((o) => (o.type === 'user' || o.type === 'assistant') && o.message && typeof o.sessionId === 'string' && !Array.isArray(o.message.parts))) {
     const id = head.find((o) => typeof o.sessionId === 'string')?.sessionId ?? stem;
     return [one('claude-code', String(id), lazy(async () => parseClaudeLines(arrayLines(lines))), 'Claude Code')];
   }
@@ -223,17 +225,27 @@ function fromJsonl(lines: string[], raw: string, name: string): UploadedConversa
   return null;
 }
 
+/** UTF-8 text, or UTF-16 (BOM, or JSON starting with an ASCII character), as Windows tools often save it. */
+function decodeText(buf: Buffer): string {
+  const le = (buf[0] === 0xff && buf[1] === 0xfe) || (buf.length >= 2 && buf[1] === 0 && (buf[0] === 0x7b || buf[0] === 0x5b));
+  const be = (buf[0] === 0xfe && buf[1] === 0xff) || (buf.length >= 2 && buf[0] === 0 && (buf[1] === 0x7b || buf[1] === 0x5b));
+  if (le) return buf.subarray(0, buf.length & ~1).toString('utf16le');
+  if (be) return Buffer.from(buf.subarray(0, buf.length & ~1)).swap16().toString('utf16le');
+  return buf.toString('utf8');
+}
+
 /** Recognise an uploaded file; `null` when it is not a conversation log or export. */
-export async function parseUpload(name: string, input: Buffer): Promise<UploadedConversation[] | null> {
+export async function parseUpload(name: string, input: Buffer, maxDecompressed = MAX_DECOMPRESSED): Promise<UploadedConversation[] | null> {
   let buf = input;
   if (isZstd(buf)) {
     try {
-      buf = zstdDecompressAll(buf, 1024 * 1024 * 1024);
-    } catch {
+      buf = zstdDecompressAll(buf, maxDecompressed);
+    } catch (e) {
+      if (e instanceof DecompressedTooLargeError) throw new HttpError(413, e.message);
       return null;
     }
   }
-  let text = buf.toString('utf8');
+  let text = decodeText(buf);
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   const trimmed = text.trimStart();
   if (!trimmed) return null;

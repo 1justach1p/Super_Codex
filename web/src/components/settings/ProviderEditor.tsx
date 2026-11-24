@@ -17,7 +17,7 @@ import { ApiKeyField, apiKeyLink } from './provider/ApiKeyField.tsx';
 import { BasicFields } from './provider/BasicFields.tsx';
 import { CheckChip, runCheck } from './provider/CheckStatus.tsx';
 import type { Draft, Errors } from './provider/draft.ts';
-import { ACP_KEY_AGENTS, applyTemplate, canRunCli, endpointWarning, fromPreset, fromProvider, joinArgs, kindOf, MANAGED_OPTIONS, normUrl, reseed, seedEdited, substitute, toPayload, toToolDraft, validate } from './provider/draft.ts';
+import { ACP_KEY_AGENTS, applyTemplate, canRunCli, endpointWarning, fromPreset, fromProvider, joinArgs, kindOf, MANAGED_OPTIONS, normUrl, proxyOf, reseed, seedEdited, substitute, toPayload, toToolDraft, validate } from './provider/draft.ts';
 import { EndpointField } from './provider/EndpointField.tsx';
 import { EndpointSpeedTest } from './provider/EndpointSpeedTest.tsx';
 import { FetchedModelPicker } from './provider/FetchedModelPicker.tsx';
@@ -100,6 +100,9 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
   const [advanced, setAdvanced] = useState(false);
   const [jsonOpen, setJsonOpen] = useState(false);
   const [sub, setSub] = useState<Sub>(null);
+  // Bumped to drop the answer of a model listing / check that no longer describes the form.
+  const fetchSeq = useRef(0);
+  const testSeq = useRef(0);
 
   const isNew = !savedId;
   const snapshot = (d: Draft, o: Provider | undefined) => JSON.stringify([toPayload(d, o), d.templateValues, d.endpoints]);
@@ -137,6 +140,8 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
   const switchEdition = (next: ProviderPreset) => {
     if (!d) return;
     const go = () => {
+      fetchSeq.current++;
+      testSeq.current++;
       setDraft((x) => (x ? reseed(x, preset, next) : x));
       setEditionId(next.id);
       setErrors({});
@@ -166,7 +171,8 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
 
   /** Create or update the provider with what is on screen; returns the saved entry. Throws on failure. */
   const persist = async (x: Draft): Promise<Provider> => {
-    const body = toPayload(x, orig);
+    // A new provider: what the preset filled in, so the fields the user emptied are cleared rather than refilled.
+    const body = toPayload(x, orig, orig ? undefined : fromPreset(preset, x.templateValues));
     if (keyInput.trim()) body.apiKey = keyInput.trim();
     else if (clearKey) body.apiKey = '';
     let p: Provider;
@@ -254,10 +260,11 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
       setErrors({ ...errors, baseUrl: e.baseUrl });
       return;
     }
+    const seq = ++testSeq.current;
     setTest({ state: 'busy', at: Date.now() });
     // Remember the result on the list only when it describes the saved settings.
-    const r = await runCheck({ providerId: savedId, draft: toToolDraft(d, keyInput), model: d.defaultModel || d.models.find((m) => !m.hidden)?.id }, savedId && !dirty ? savedId : undefined);
-    setTest(r);
+    const r = await runCheck({ providerId: savedId, draft: toToolDraft(d, keyInput, orig), model: d.defaultModel || d.models.find((m) => !m.hidden)?.id }, savedId && !dirty ? savedId : undefined);
+    if (seq === testSeq.current) setTest(r);
   };
 
   const fetchModels = async () => {
@@ -267,15 +274,20 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
       document.getElementById('pv-base-url')?.focus();
       return;
     }
+    const seq = ++fetchSeq.current;
+    // From the picker (its refresh button) the answer only updates it; from the section it opens the picker.
+    const fromPicker = sub === 'models';
     setFetchSt({ state: 'busy' });
     try {
-      const list = await providerTools.listModels({ ...toToolDraft(d, keyInput), providerId: savedId, modelsUrl: d.modelsUrl.trim() || undefined });
+      const list = await providerTools.listModels({ ...toToolDraft(d, keyInput, orig), providerId: savedId, modelsUrl: d.modelsUrl.trim() || undefined });
+      if (seq !== fetchSeq.current) return;
       setFetched(list);
       if (!list.length) return setFetchSt({ state: 'fail', text: t('pv.m.empty') });
       setFetchSt({ state: 'ok', text: t('pv.m.found', { count: list.length }) });
-      setSub('models');
+      // Never replace another dialog (icon, speed test) or reopen a picker the user closed meanwhile.
+      if (!fromPicker) setSub((s) => s ?? 'models');
     } catch (err) {
-      setFetchSt({ state: 'fail', text: t('pv.m.failed', { error: errText(err) }) });
+      if (seq === fetchSeq.current) setFetchSt({ state: 'fail', text: t('pv.m.failed', { error: errText(err) }) });
     }
   };
 
@@ -434,6 +446,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
                 <ApiKeyField value={keyInput} onChange={setKeyInput} hasKey={!!orig?.hasKey} clearKey={clearKey} onClearKey={setClearKey} link="" local />
                 <Field label={t('provider.acp.baseUrl')} hint={errors.baseUrl ? <span className="st-err">{errors.baseUrl}</span> : t(`provider.acp.baseUrl.${d.agent}`)}>
                   <input
+                    id="pv-base-url"
                     className={cx('input mono', errors.baseUrl && 'invalid')}
                     value={d.baseUrl}
                     placeholder={d.agent === 'qwen' ? 'https://dashscope.aliyuncs.com/compatible-mode/v1' : 'https://generativelanguage.googleapis.com'}
@@ -621,7 +634,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
           provider={orig}
           draftEndpoints={d.endpoints}
           onDraftEndpoints={(endpoints) => up({ endpoints })}
-          proxy={d.proxyMode === 'custom' ? d.proxyUrl.trim() : d.proxyMode}
+          proxy={orig && proxyOf(d) === (orig.proxy ?? 'auto').trim() ? undefined : proxyOf(d)}
           onClose={() => setSub(null)}
         />
       ) : null}

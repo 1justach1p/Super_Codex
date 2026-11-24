@@ -17,6 +17,7 @@ const EXIT = /(?:exit(?:ed)?(?: with)? code|Exit code:?|exit status)\s*[:=]?\s*(
 
 /** Record a tool result (status from the error flag, exit code from the text of shell output). */
 export function genericResult(b: ConvBuilder, callId: string, text: string, isError: boolean, ts?: number, extra: Partial<NTool> = {}): void {
+  callId = b.resolveId(callId) ?? callId;
   const tool = b.calls.get(callId);
   let exitCode = extra.exitCode;
   if (exitCode === undefined && tool?.kind === 'shell') {

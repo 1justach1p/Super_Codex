@@ -276,8 +276,13 @@
           d && d.toggleMaximize();
         };
         var s = window.scShell;
+        // Only the state classes change: `darwin` (no drawn window buttons on macOS) stays.
+        var mode = function (m) {
+          document.body.classList.remove('busy', 'failed');
+          document.body.classList.add(m);
+        };
         $('retry').onclick = function () {
-          document.body.className = 'busy';
+          mode('busy');
           $('status').textContent = T.starting;
           s && s.retry();
         };
@@ -292,14 +297,14 @@
           s.onStatus(function (st) {
             if (!st) return;
             if (st.state === 'failed' || st.state === 'stopped') {
-              document.body.className = 'failed';
+              mode('failed');
               $('status').textContent = st.state === 'stopped' ? T.stopped : T.failed;
               $('message').textContent = st.message || '';
               $('log').textContent = st.log || '';
               var pre = $('log');
               pre.scrollTop = pre.scrollHeight;
             } else {
-              document.body.className = 'busy';
+              mode('busy');
               $('status').textContent = st.state === 'connecting' ? T.connecting : T.starting;
             }
           });

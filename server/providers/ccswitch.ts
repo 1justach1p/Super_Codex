@@ -5,6 +5,7 @@ import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { ModelInfo, ModelRef, Provider, ProviderType } from '../../shared/types.ts';
 import { errMessage } from '../util.ts';
+import { isSecretEnv, maskRecord } from './fields.ts';
 import { bareModelId, enrichModel, withEffort } from './models.ts';
 import type { ProviderRegistry } from './registry.ts';
 
@@ -75,6 +76,11 @@ const API_FORMAT: Record<string, ProviderType> = {
 };
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+/** A positive integer; CC Switch's forms store limits as strings (`"256000"`). */
+const num = (v: unknown): number | undefined => {
+  const n = typeof v === 'string' && v.trim() ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined;
+};
 
 /** A key written into a profile. `{env:NAME}` and `$NAME` name an environment variable instead. */
 function keyOf(v: unknown): string | undefined {
@@ -173,7 +179,7 @@ function fromCodex(row: Row, cfg: any, meta: any): Candidate | undefined {
   for (const m of (cfg?.modelCatalog?.models ?? []) as any[]) {
     const id = str(m?.model);
     if (!id) continue;
-    models.set(id, model(id, { name: str(m.displayName) !== id ? str(m.displayName) : undefined, contextWindow: m.contextWindow, efforts: Array.isArray(m.reasoningLevels) ? m.reasoningLevels : undefined, vision: Array.isArray(m.inputModalities) ? m.inputModalities.includes('image') : undefined }));
+    models.set(id, model(id, { name: str(m.displayName) !== id ? str(m.displayName) : undefined, contextWindow: num(m.contextWindow), efforts: Array.isArray(m.reasoningLevels) ? m.reasoningLevels : undefined, vision: Array.isArray(m.inputModalities) ? m.inputModalities.includes('image') : undefined }));
   }
   const def = str(toml.model);
   const stated: Candidate['stated'] = {};
@@ -207,7 +213,7 @@ function fromKimi(row: Row, cfg: any): Candidate | undefined {
   for (const v of Object.values((cfg?.models ?? {}) as Record<string, any>)) {
     const id = str(v?.model);
     if (!id) continue;
-    models.push(model(id, { contextWindow: v.max_context_size, efforts: Array.isArray(v.support_efforts) ? v.support_efforts : undefined, defaultEffort: str(v.default_effort), vision: Array.isArray(v.capabilities) ? v.capabilities.includes('image_in') : undefined }));
+    models.push(model(id, { contextWindow: num(v.max_context_size), efforts: Array.isArray(v.support_efforts) ? v.support_efforts : undefined, defaultEffort: str(v.default_effort), vision: Array.isArray(v.capabilities) ? v.capabilities.includes('image_in') : undefined }));
   }
   return cand(row, { type, baseUrl, apiKey, models, defaultModel: models[0]?.id, app: 'kimi' });
 }
@@ -218,7 +224,7 @@ function fromGenericModels(raw: Record<string, any> | undefined): ModelInfo[] {
     const id = str(v?.id) ?? key;
     const efforts = v?.reasoningEfforts ? Object.keys(v.reasoningEfforts) : v?.variants ? Object.keys(v.variants) : undefined;
     const input = (v?.modalities?.input ?? v?.input) as string[] | undefined;
-    out.push(model(id, { name: str(v?.name) !== id ? str(v?.name) : undefined, contextWindow: v?.contextWindow ?? v?.limit?.context, maxOutput: v?.maxTokens ?? v?.limit?.output, efforts: efforts?.length ? efforts : undefined, vision: Array.isArray(input) ? input.includes('image') : undefined }));
+    out.push(model(id, { name: str(v?.name) !== id ? str(v?.name) : undefined, contextWindow: num(v?.contextWindow ?? v?.limit?.context), maxOutput: num(v?.maxTokens ?? v?.limit?.output), efforts: efforts?.length ? efforts : undefined, vision: Array.isArray(input) ? input.includes('image') : undefined }));
   }
   return out;
 }
@@ -438,7 +444,8 @@ export function previewImport(registry: ProviderRegistry): { found: boolean; err
   return {
     found,
     error,
-    candidates: candidates.map(({ apiKey: _apiKey, names: _names, stated: _stated, ...rest }) => rest),
+    // Profile environments can carry credentials too (`AWS_SECRET_ACCESS_KEY`, `ANTHROPIC_CUSTOM_HEADERS`…).
+    candidates: candidates.map(({ apiKey: _apiKey, names: _names, stated: _stated, env, ...rest }) => (env ? { ...rest, env: maskRecord(env, isSecretEnv) } : rest)),
   };
 }
 

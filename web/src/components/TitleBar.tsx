@@ -175,9 +175,10 @@ const Tab = memo(function Tab({ thread, active, session }: { thread: Thread; act
       tabIndex={0}
       className={cx('tab', active && 'active', thread.status)}
       title={thread.title || t('tab.untitled')}
-      onClick={() => void actions.openSession(session.id, thread.id)}
-      onKeyDown={(e) => e.key === 'Enter' && void actions.openSession(session.id, thread.id)}
-      onAuxClick={(e) => e.button === 1 && void actions.closeTab(thread.id)}
+      // The tab's menu renders in a portal but its events still bubble here: only the tab's own count.
+      onClick={(e) => e.currentTarget.contains(e.target as Node) && void actions.openSession(session.id, thread.id)}
+      onKeyDown={(e) => e.target === e.currentTarget && e.key === 'Enter' && void actions.openSession(session.id, thread.id)}
+      onAuxClick={(e) => e.currentTarget.contains(e.target as Node) && e.button === 1 && void actions.closeTab(thread.id)}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenu(true);

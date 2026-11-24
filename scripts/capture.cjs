@@ -142,7 +142,8 @@ app.whenReady().then(async () => {
     await shot(out);
   } else {
     const ext = path.extname(out);
-    const stem = out.slice(0, -ext.length);
+    // (`slice(0, -0)` would be empty: an --out without extension keeps its whole name.)
+    const stem = ext ? out.slice(0, -ext.length) : out;
     for (let i = 0; i < frames; i++) {
       await shot(`${stem}-${i}${ext}`);
       await sleep(interval);

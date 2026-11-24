@@ -63,8 +63,9 @@ const SessionRow = memo(function SessionRow({ se, active, state, now, wt }: { se
       className={cx('side-session', active && 'active', menu && 'menu-open', se.archived && 'archived')}
       role="button"
       tabIndex={0}
-      onClick={() => void actions.openSession(se.id)}
-      onKeyDown={(e) => e.key === 'Enter' && void actions.openSession(se.id)}
+      // The row's menu renders in a portal but its events still bubble here: only the row's own count.
+      onClick={(e) => e.currentTarget.contains(e.target as Node) && void actions.openSession(se.id)}
+      onKeyDown={(e) => e.target === e.currentTarget && e.key === 'Enter' && void actions.openSession(se.id)}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenu(true);

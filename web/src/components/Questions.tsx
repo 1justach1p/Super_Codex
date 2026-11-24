@@ -78,7 +78,13 @@ export function QuestionCard({ questions, busy, decide }: { questions: Question[
       if (busy || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       const card = ref.current;
       if (!card || !card.isConnected || typingElsewhere(card)) return;
+      // A dialog is open over the conversation: its keys are not answers.
+      if (document.querySelector('.modal-backdrop')) return;
       const inOwn = document.activeElement?.tagName === 'INPUT' && card.contains(document.activeElement);
+      // Enter on a button presses that button (Skip, Back, a tab…) — except on a choice of this card,
+      // where it goes on as in Claude Code.
+      const el = document.activeElement;
+      const onButton = el instanceof HTMLButtonElement && !(card.contains(el) && el.classList.contains('qc-opt'));
       if (!inOwn && /^[1-9]$/.test(e.key)) {
         const o = q.options?.[Number(e.key) - 1];
         if (o) {
@@ -88,7 +94,7 @@ export function QuestionCard({ questions, busy, decide }: { questions: Question[
           e.preventDefault();
           card.querySelector<HTMLInputElement>('.qc-own input')?.focus();
         }
-      } else if (e.key === 'Enter' && answered(q)) {
+      } else if (e.key === 'Enter' && !onButton && answered(q)) {
         e.preventDefault();
         next();
       } else if (!inOwn && e.key === 'ArrowRight' && !last) setStep((s) => s + 1);

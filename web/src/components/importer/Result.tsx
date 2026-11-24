@@ -13,9 +13,9 @@ import { keyOf } from './shared.tsx';
 export function ResultView({ result, onOpen, onRetry, opening }: { result: RunResult; onOpen: (sessionId: string) => void; onRetry?: () => void; opening: string | null }) {
   const t = useT();
   const workspaces = useStore((s) => s.workspaces);
-  const { imported, skipped, failed, notStarted } = result;
+  const { imported, skipped, failed, notStarted, interrupted } = result;
   const title = (x: { source: string; id: string }) => result.titles.get(keyOf(x)) ?? x.id;
-  const tone = imported.length ? (failed.length || notStarted.length ? 'warn' : 'ok') : failed.length || result.error ? 'bad' : 'warn';
+  const tone = imported.length ? (failed.length || notStarted.length || interrupted.length ? 'warn' : 'ok') : failed.length || result.error ? 'bad' : 'warn';
   const I = tone === 'ok' ? CircleCheck : tone === 'bad' ? CircleX : TriangleAlert;
   const heading = result.stopped ? t('imp.result.stopped') : imported.length ? t('imp.result.done') : t('imp.result.nothing');
   const retryable = failed.filter((f) => f.source).length;
@@ -38,6 +38,7 @@ export function ResultView({ result, onOpen, onRetry, opening }: { result: RunRe
             {imported.length ? <span className="imp-stat ok">{plural('imp.result.imported', imported.length)}</span> : null}
             {skipped.length ? <span className="imp-stat">{plural('imp.result.skipped', skipped.length)}</span> : null}
             {failed.length ? <span className="imp-stat bad">{plural('imp.result.failed', failed.length)}</span> : null}
+            {interrupted.length ? <span className="imp-stat">{plural('imp.result.interrupted', interrupted.length)}</span> : null}
             {notStarted.length ? <span className="imp-stat">{plural('imp.result.notStarted', notStarted.length)}</span> : null}
           </div>
         </div>
@@ -58,6 +59,19 @@ export function ResultView({ result, onOpen, onRetry, opening }: { result: RunRe
                 <span className="imp-ri-main">
                   <span className="imp-ri-title ellipsis">{title(f)}</span>
                   <span className="imp-ri-reason">{f.error}</span>
+                </span>
+              </li>
+            ))}
+          </Section>
+        ) : null}
+        {interrupted.length ? (
+          <Section kind="muted" label={plural('imp.result.interrupted', interrupted.length)} index={0}>
+            {interrupted.map((x) => (
+              <li key={keyOf(x)} className="imp-ri">
+                <TriangleAlert className="imp-ri-icon" size={14} strokeWidth={1.9} />
+                <span className="imp-ri-main">
+                  <span className="imp-ri-title ellipsis">{title(x)}</span>
+                  <span className="imp-ri-reason">{t('imp.result.interruptedReason')}</span>
                 </span>
               </li>
             ))}

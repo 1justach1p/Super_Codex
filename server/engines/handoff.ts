@@ -1,4 +1,4 @@
-import type { ID, Item, ToolItem } from '../../shared/types.ts';
+import type { CompactionItem, ID, Item, ToolItem } from '../../shared/types.ts';
 import { truncateMiddle } from '../util.ts';
 import type { AssistantMsg, AssistantPart, HistoryMsg, ToolMsg, UserPart } from './native/protocols/types.ts';
 import type { TurnContext } from './types.ts';
@@ -19,6 +19,16 @@ export async function unseenItems(ctx: TurnContext, seenTurnId: ID | undefined):
   let last = -1;
   for (let i = 0; i < prior.length; i++) if (prior[i].turnId === seenTurnId) last = i;
   return last < 0 ? prior : prior.slice(last + 1);
+}
+
+/**
+ * The model-written summary a compaction left, if any. Older transcripts stored display text
+ * (token figures, failure reasons) in `summary`; that is no summary and must not replace history.
+ */
+export function compactionSummary(it: CompactionItem): string | undefined {
+  const s = it.summary?.trim();
+  if (!s || /^(Context compacted:|Compaction failed)/.test(s)) return undefined;
+  return s;
 }
 
 function toolStatusNote(t: ToolItem): string | undefined {
@@ -95,12 +105,13 @@ export function historyFromItems(items: Item[], opts: { toolOutputCap?: number }
         break;
       }
       case 'compaction': {
-        if (!it.summary?.trim()) break;
+        const summary = compactionSummary(it);
+        if (!summary) break;
         // Everything before a compaction is represented by its summary.
         cur = null;
         results = [];
         out.length = 0;
-        out.push({ role: 'user', parts: [{ t: 'text', text: `Summary of the conversation so far:\n\n${it.summary}` }] });
+        out.push({ role: 'user', parts: [{ t: 'text', text: `Summary of the conversation so far:\n\n${summary}` }] });
         break;
       }
       case 'turn_end':
@@ -152,12 +163,14 @@ export function handoffText(items: Item[], opts: { maxChars?: number } = {}): st
         blocks.push({ text: [head, diff && `changed: ${diff}`, note, outText && `output:\n${outText}`].filter(Boolean).join('\n') });
         break;
       }
-      case 'compaction':
-        if (it.summary?.trim()) {
+      case 'compaction': {
+        const summary = compactionSummary(it);
+        if (summary) {
           blocks.length = 0;
-          blocks.push({ text: `[Summary of the earlier conversation]\n${clipText(it.summary, 12_000)}` });
+          blocks.push({ text: `[Summary of the earlier conversation]\n${clipText(summary, 12_000)}` });
         }
         break;
+      }
       default:
         break;
     }

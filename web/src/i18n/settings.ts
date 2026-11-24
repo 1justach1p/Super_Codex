@@ -21,6 +21,9 @@ defineStrings(
   {
     // ───────── frame ─────────
     'settings.title': 'Settings',
+    'settings.discard.title': 'Discard unsaved changes?',
+    'settings.discard.text': 'The changes on this page have not been saved.',
+    'settings.discard.confirm': 'Discard',
     'settings.tab.general': 'General',
     'settings.tab.providers': 'Providers',
     'settings.tab.runtimes': 'Outside clients',
@@ -368,6 +371,7 @@ defineStrings(
     'remote.note.firewall': 'The first time, Windows Firewall may ask whether Node.js may accept connections: allow it on private networks.',
     'remote.note.http': 'Traffic is plain HTTP on the local network. Pair only on networks you trust.',
     'remote.note.https': 'Traffic is encrypted with HTTPS.',
+    'remote.note.pinned': 'Super Codex was started with --port or --host: it keeps that address, and the switch and port above take effect the next time it starts without them.',
     'remote.client.desc': 'This device is paired with the host computer.',
     'remote.client.connected': 'Connected to {host}',
     'remote.client.device': 'This device: {name}',
@@ -507,6 +511,9 @@ defineStrings(
   {
     'zh-CN': {
       'settings.title': '设置',
+      'settings.discard.title': '放弃未保存的修改？',
+      'settings.discard.text': '此页面上的修改尚未保存。',
+      'settings.discard.confirm': '放弃',
       'settings.tab.general': '通用',
       'settings.tab.providers': '供应商',
       'settings.tab.runtimes': '外部客户端',
@@ -868,6 +875,7 @@ defineStrings(
       'remote.note.firewall': '首次使用时，Windows 防火墙可能会询问是否允许 Node.js 接受连接，请在专用网络上允许。',
       'remote.note.http': '局域网内的流量是未加密的 HTTP，请只在可信的网络中配对。',
       'remote.note.https': '流量已通过 HTTPS 加密。',
+      'remote.note.pinned': 'Super Codex 是带 --port 或 --host 参数启动的，会一直使用该地址；上面的开关和端口要等下次不带这些参数启动时才生效。',
       'remote.client.desc': '此设备已与主机配对。',
       'remote.client.connected': '已连接到 {host}',
       'remote.client.device': '当前设备：{name}',
@@ -1001,6 +1009,9 @@ defineStrings(
     },
     fr: fr({
       'settings.title': 'Réglages',
+      'settings.discard.title': 'Abandonner les modifications non enregistrées ?',
+      'settings.discard.text': 'Les modifications de cette page n’ont pas été enregistrées.',
+      'settings.discard.confirm': 'Abandonner',
       'settings.tab.general': 'Général',
       'settings.tab.providers': 'Fournisseurs',
       'settings.tab.runtimes': 'Clients externes',
@@ -1362,6 +1373,7 @@ defineStrings(
       'remote.note.firewall': 'La première fois, le pare-feu Windows peut demander si Node.js peut accepter des connexions : autorisez-le sur les réseaux privés.',
       'remote.note.http': 'Le trafic circule en HTTP non chiffré sur le réseau local. N’associez d’appareil que sur un réseau de confiance.',
       'remote.note.https': 'Le trafic est chiffré en HTTPS.',
+      'remote.note.pinned': 'Super Codex a été lancé avec --port ou --host : il garde cette adresse, et l’interrupteur et le port ci-dessus s’appliqueront au prochain lancement sans ces options.',
       'remote.client.desc': 'Cet appareil est associé à l’ordinateur hôte.',
       'remote.client.connected': 'Connecté à {host}',
       'remote.client.device': 'Cet appareil : {name}',

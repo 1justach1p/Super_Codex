@@ -286,7 +286,16 @@ export function pickMode(modes: AcpModeState | null | undefined, mode: Permissio
     const hit = byNorm.get(w);
     if (hit) return hit;
   }
+  // Nothing stands for this setting (opencode has no "ask" mode): at least leave a read-only mode
+  // the conversation is no longer in, for the agent's first other mode.
+  const readOnly = (id: string) => MODE_CANDIDATES.readonly.includes(norm(id));
+  if (!planMode && mode !== 'readonly' && modes?.currentModeId && readOnly(modes.currentModeId)) return available.find((m) => !readOnly(m.id))?.id;
   return undefined;
+}
+
+/** Is this agent mode id its plan mode? */
+export function isPlanMode(id: unknown): boolean {
+  return typeof id === 'string' && MODE_CANDIDATES.plan.includes(norm(id));
 }
 
 export function flattenOptions(opt: AcpConfigOption | undefined): AcpSelectOption[] {

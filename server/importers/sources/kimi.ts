@@ -53,10 +53,15 @@ export async function parseKimiLines(lines: AsyncIterable<string>, cwd?: string)
   for await (const l of lines) records.push(l.trim() ? (parseJson(l) ?? null) : null);
   const active = activeRecords(records);
   const hasHuman = active.some((i) => records[i]?.type === 'agent.message.appended' || records[i]?.type === 'human.agent.message.appended');
-  const toolInfo = new Map<string, { isError?: boolean; durationMs?: number }>();
+  // Per call id, in log order: ids such as `Bash:0` can repeat across messages.
+  const toolInfo = new Map<string, { isError?: boolean; durationMs?: number }[]>();
   for (const i of active) {
     const r = records[i];
-    if (r?.type === 'context.append_loop_event' && r.event?.type === 'tool.result' && r.event.toolCallId) toolInfo.set(r.event.toolCallId, { isError: !!r.event.result?.isError, durationMs: num(r.event.result?.durationMs) });
+    if (r?.type === 'context.append_loop_event' && r.event?.type === 'tool.result' && r.event.toolCallId) {
+      const list = toolInfo.get(r.event.toolCallId) ?? [];
+      list.push({ isError: !!r.event.result?.isError, durationMs: num(r.event.result?.durationMs) });
+      toolInfo.set(r.event.toolCallId, list);
+    }
   }
   const b = new ConvBuilder();
   let inTurn = false;
@@ -124,7 +129,7 @@ export async function parseKimiLines(lines: AsyncIterable<string>, cwd?: string)
         genericCall(b, cwd, { callId: String(call.id), name: String(call.name ?? call.function?.name ?? 'tool'), args: parseArgs(call.arguments ?? call.function?.arguments), ts });
       }
     } else if (raw.role === 'tool' && raw.toolCallId) {
-      const info = toolInfo.get(raw.toolCallId) ?? {};
+      const info = toolInfo.get(raw.toolCallId)?.shift() ?? {};
       genericResult(b, String(raw.toolCallId), contentParts(raw.content).text, !!info.isError, ts, { durationMs: info.durationMs });
     }
   }

@@ -1,7 +1,7 @@
 import type { ID, Item, Thread, Workspace } from '../../shared/types.ts';
 import { api } from './api.ts';
 import { getLocale, t } from './i18n/index.ts';
-import { actions, run, toast, useStore } from './store.ts';
+import { actions, draftIdOf, projectOf, run, toast, useStore } from './store.ts';
 import { copyText } from './util.ts';
 import { handOff } from './components/Worktree.tsx';
 
@@ -74,7 +74,12 @@ export function runLocalCommand(body: string, host: CommandHost): boolean {
   const name = m[1].toLowerCase();
   const arg = (m[2] ?? '').trim();
   const { thread } = host;
-  const done = () => host.setText('');
+  // The field is cleared, and its saved draft at once: the command may move to another tab before
+  // the field's own (delayed) save, which would leave the command waiting in this one.
+  const done = () => {
+    host.setText('');
+    actions.setDraft(thread.id, '');
+  };
   switch (name) {
     case 'new':
     case 'clear':
@@ -196,7 +201,12 @@ export function runLocalCommand(body: string, host: CommandHost): boolean {
       }
       if (arg) {
         actions.showStart(host.workspace.id, 'coding', thread, { base: '' });
-        void actions.sendFromStart(arg);
+        // Not sent (it failed, or unsaved edits are being asked about first): the task waits in
+        // the start page's message box instead of being lost.
+        const project = projectOf(useStore.getState().workspaces, host.workspace.id);
+        void actions.sendFromStart(arg).then((ok) => {
+          if (!ok && project) actions.setDraft(draftIdOf(project.id), arg);
+        });
         return true;
       }
       const se = useStore.getState().sessions[thread.sessionId];

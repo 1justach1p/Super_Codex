@@ -1,9 +1,10 @@
-import { ArrowUp, AtSign, AudioLines, Check, ChevronDown, File as FileIcon, FileText, Folder, FoldVertical, ListChecks, ListTodo, Lock, MessagesSquare, Mic, Paperclip, Pause, Pencil, Play, Plus, Settings2, ShieldCheck, ShieldOff, ShieldQuestion, Slash, Sparkles, Target, X, Zap } from 'lucide-react';
+import { ArrowUp, AtSign, AudioLines, Check, ChevronDown, CornerDownLeft, CornerDownRight, File as FileIcon, FileText, Folder, FoldVertical, ListChecks, ListEnd, ListTodo, Lock, MessagesSquare, Mic, Paperclip, Pause, Pencil, Play, Plus, Settings2, ShieldCheck, ShieldOff, ShieldQuestion, Slash, Sparkles, Target, TextQuote, X, Zap } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Attachment, CommandInfo, ContextParts, GitStatus, ID, Item, PermissionMode, Thread, ThreadGoal, Workspace } from '../../../shared/types.ts';
 import { runLocalCommand } from '../commands.ts';
 import { ApiError, api } from '../api.ts';
+import type { SendMode } from '../api.ts';
 import { effortDesc, effortLabel, permLabel } from '../i18n/core.ts';
 import { getLocale, t as translate, useT } from '../i18n/index.ts';
 import { actions, isDraftId, reportError, toast, usableModel, useModels, useProviderHints, useStore } from '../store.ts';
@@ -13,13 +14,46 @@ import '../i18n/settings.ts';
 import { Dropdown, IconButton, ModelGlyph, Popover, Spinner, ThinkIcon, useNow } from '../ui.tsx';
 import type { MenuEntry } from '../ui.tsx';
 import { compact, cx, duration, familyOf, modelLabel, providerName } from '../util.ts';
+import { quotePreview, quotedMessage, splitQuoted } from '../quotes.ts';
+import type { Quote } from '../quotes.ts';
 import { ChatGptUsageLink } from './ChatGptUsageLink.tsx';
 import { ActivityPill, ChangesPill, activityOf } from './PillCards.tsx';
+import { ReplyBox } from './SelectionReply.tsx';
+import type { Anchor } from './SelectionReply.tsx';
 import { StatusModal } from './StatusModal.tsx';
 import { setProviderView } from './settings/provider/state.ts';
 
 const PERM_ICON: Record<PermissionMode, LucideIcon> = { readonly: Lock, ask: ShieldQuestion, auto: ShieldCheck, full: ShieldOff };
 const PERMS: PermissionMode[] = ['readonly', 'ask', 'auto', 'full'];
+const NO_QUOTES: Quote[] = [];
+
+/**
+ * A passage quoted with Reply, waiting above the message field: its first line, "With reply" when
+ * something was written about it (the tooltip shows both). Clicking it reopens the reply box to
+ * change that; × drops it.
+ */
+function QuoteChip({ quote, editable, onEdit, onRemove }: { quote: Quote; editable: boolean; onEdit: (el: HTMLElement) => void; onRemove: () => void }) {
+  const t = useT();
+  const line = quote.text.split('\n').find((l) => l.trim())?.trim() ?? '';
+  const tip = quote.reply ? `${quote.text}\n\n↳ ${quote.reply}` : quote.text;
+  return (
+    <div className={cx('quote-chip', quote.reply && 'with-reply')}>
+      <button type="button" className="quote-chip-body" title={tip} disabled={!editable} onClick={(e) => onEdit(e.currentTarget)}>
+        <TextQuote size={13} strokeWidth={1.8} />
+        <span className="quote-chip-text">{line}</span>
+        {quote.reply ? (
+          <span className="quote-chip-badge">
+            <CornerDownRight size={10} strokeWidth={2.2} />
+            {t('reply.withReply')}
+          </span>
+        ) : null}
+      </button>
+      <button type="button" className="quote-chip-x" title={t('common.remove')} aria-label={t('common.remove')} onClick={onRemove}>
+        <X size={12} strokeWidth={2.2} />
+      </button>
+    </div>
+  );
+}
 
 function openProviderSettings(): void {
   setProviderView('list');
@@ -504,6 +538,11 @@ function commandText(c: CommandInfo, t: typeof translate): string {
   return text === key ? c.description : text;
 }
 
+/** Built-in commands that act on the app and work on a start page too, before the conversation exists. */
+const DRAFT_LOCAL = new Set(['model', 'permissions', 'approvals', 'fast', 'plan', 'status', 'diff', 'settings', 'config', 'usage', 'mcp', 'import', 'resume', 'history', 'pwd', 'mention']);
+/** Built-in commands about a conversation that exists: a start page neither offers nor sends them. */
+const NEEDS_THREAD = new Set(['new', 'clear', 'compact', 'rename', 'fork', 'side', 'btw', 'delete', 'copy', 'export', 'recap']);
+
 // ───────────────────────────── voice ─────────────────────────────
 
 type SpeechRec = { lang: string; continuous: boolean; interimResults: boolean; start(): void; stop(): void; abort?(): void; onresult: ((e: any) => void) | null; onend: (() => void) | null; onerror: ((e: any) => void) | null };
@@ -562,6 +601,8 @@ function useVoice(hooks: VoiceHooks, running: boolean, threadId: string) {
   const stream = useRef<MediaStream | null>(null);
   const audio = useRef<AudioContext | null>(null);
   const timers = useRef<number[]>([]);
+  /** Bumped whenever capture is turned off: work started before (a permission prompt, a transcription) is then dropped. */
+  const epoch = useRef(0);
   const setMode = (m: VoiceMode) => {
     modeRef.current = m;
     setModeState(m);
@@ -607,6 +648,7 @@ function useVoice(hooks: VoiceHooks, running: boolean, threadId: string) {
   };
 
   const off = () => {
+    epoch.current++;
     stopEngines();
     setMode('off');
     setPhase('idle');
@@ -615,8 +657,14 @@ function useVoice(hooks: VoiceHooks, running: boolean, threadId: string) {
   const getStream = async (): Promise<MediaStream | null> => {
     if (stream.current) return stream.current;
     try {
-      stream.current = await navigator.mediaDevices.getUserMedia({ audio: true });
-      return stream.current;
+      const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Two requests raced (capture restarted while the browser asked): keep one microphone stream.
+      if (stream.current) {
+        s.getTracks().forEach((tr) => tr.stop());
+        return stream.current;
+      }
+      stream.current = s;
+      return s;
     } catch (e) {
       toast(e instanceof DOMException && e.name === 'NotAllowedError' ? translate('composer.micDenied') : e instanceof Error ? e.message : String(e), 'error');
       return null;
@@ -639,9 +687,12 @@ function useVoice(hooks: VoiceHooks, running: boolean, threadId: string) {
 
   /** Record one clip. In dictation it runs until stopped; in voice mode until a pause after speech. */
   const recordClip = async (kind: 'dictate' | 'voice') => {
+    const my = epoch.current;
     const s = await getStream();
-    if (!s || modeRef.current !== kind) {
+    if (!s || epoch.current !== my || modeRef.current !== kind) {
       if (!s) off();
+      // Capture was turned off while the browser asked for the microphone: let it go.
+      else if (modeRef.current === 'off') releaseStream();
       return;
     }
     const mime = pickMime();
@@ -663,6 +714,8 @@ function useVoice(hooks: VoiceHooks, running: boolean, threadId: string) {
       }
       setPhase('transcribing');
       const text = await transcribe(new Blob(chunks, { type: mr.mimeType || mime || 'audio/webm' }));
+      // Turned off, or another conversation shown, while it was transcribed: the words are not for it.
+      if (epoch.current !== my) return;
       if (text === null) {
         off();
         return;
@@ -903,6 +956,12 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   const draft = useStore((s) => s.drafts[thread.id] ?? '');
   const [text, setText] = useState(draft);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  /** Passages quoted with Reply (in the store: the reply box adds them from the transcript). */
+  const quotes = useStore((s) => s.quotes[thread.id]) ?? NO_QUOTES;
+  /** A quote card whose reply is being changed, and where the card is. */
+  const [editingQuote, setEditingQuote] = useState<{ id: string; anchor: Anchor } | null>(null);
+  const editedQuote = editingQuote ? quotes.find((q) => q.id === editingQuote.id) : undefined;
+  const closeQuoteBox = useCallback(() => setEditingQuote(null), []);
   const [uploading, setUploading] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [menu, setMenu] = useState<'model' | 'effort' | 'perm' | 'plus' | null>(null);
@@ -922,6 +981,29 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   const recall = useRef<{ index: number; saved: string } | null>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  const attachRef = useRef(attachments);
+  attachRef.current = attachments;
+  /** The conversation the field shows now, and whether it is still on screen: async work checks both before touching the field. */
+  const liveThread = useRef(thread.id);
+  liveThread.current = thread.id;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const showing = (id: ID) => mounted.current && liveThread.current === id;
+  /** Attachments waiting in the fields of the other conversations (they come back with their tab). */
+  const parked = useRef(new Map<ID, Attachment[]>());
+  const park = (id: ID, list: Attachment[]) => {
+    const all = [...(parked.current.get(id) ?? []), ...list];
+    if (all.length) parked.current.set(id, all);
+  };
+  /** The conversation whose attachments the field holds (see the switch below). */
+  const shownId = useRef(thread.id);
+  /** Text typed but not saved to the draft yet (saving waits for a pause in typing). */
+  const pendingDraft = useRef<{ id: ID; text: string } | null>(null);
 
   const preferred = useStore((s) => s.settings?.defaultModel);
   const choice = usableModel(providers, thread.model, preferred);
@@ -929,7 +1011,14 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   const providerHintsNow = useProviderHints();
   const efforts = choice?.model.efforts ?? [];
   const running = thread.status === 'running' || thread.status === 'waiting';
-  const canSend = (text.trim().length > 0 || attachments.length > 0) && uploading === 0;
+  // A queued message the transcript already shows (typed in during a turn that ended before it got
+  // to it, so it appears there as a steered message) is not listed again — nor taken back with ↑.
+  const queued = thread.queued.filter((q) => !q.recorded);
+  // While the agent works a message goes into its turn (Enter) or waits for the turn to end (Tab), as
+  // in Codex. An ACP agent takes nothing mid-turn: everything waits.
+  const canSteer = choice?.provider.type !== 'acp';
+  const steerKey = sendKey === 'enter' ? t('common.key.enter') : `${/Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘' : 'Ctrl+'}${t('common.key.enter')}`;
+  const canSend = (text.trim().length > 0 || attachments.length > 0 || quotes.length > 0) && uploading === 0;
   const closeMenu = useCallback(() => setMenu(null), []);
 
   const voice = useVoice(
@@ -958,11 +1047,16 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     thread.id,
   );
 
-  // Each conversation keeps its own unsent text.
+  // Each conversation keeps its own unsent text and attachments.
   useEffect(() => {
+    if (shownId.current !== thread.id) park(shownId.current, attachRef.current);
+    shownId.current = thread.id;
     setText(useStore.getState().drafts[thread.id] ?? '');
-    setAttachments([]);
+    setAttachments(parked.current.get(thread.id) ?? []);
+    parked.current.delete(thread.id);
     setSuggest(null);
+    setEditingQuote(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [thread.id]);
 
   // Text inserted from elsewhere (e.g. "mention in chat" from the file tree) lands in the draft.
@@ -973,9 +1067,27 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   }, [draft]);
 
   useEffect(() => {
-    const id = window.setTimeout(() => actions.setDraft(thread.id, text), 300);
+    pendingDraft.current = { id: thread.id, text };
+    const id = window.setTimeout(() => {
+      pendingDraft.current = null;
+      actions.setDraft(thread.id, text);
+    }, 300);
     return () => window.clearTimeout(id);
   }, [text, thread.id]);
+  // Leaving the conversation (another tab, another view) saves what is typed at once: the timer above is dropped then.
+  useEffect(
+    () => () => {
+      const p = pendingDraft.current;
+      pendingDraft.current = null;
+      if (p) actions.setDraft(p.id, p.text);
+    },
+    [thread.id],
+  );
+  /** Change the field and its saved draft together (for commands that may leave the conversation right away). */
+  const setField = (s: string) => {
+    setText(s);
+    pendingDraft.current = { id: thread.id, text: s };
+  };
 
   // Grow with the content, up to a share of the viewport.
   useLayoutEffect(() => {
@@ -1008,7 +1120,11 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
             setRows([...files, ...chats]);
             setSel(0);
           })
-          .catch(() => alive && setRows(chats));
+          .catch(() => {
+            if (!alive) return;
+            setRows(chats);
+            setSel(0);
+          });
       }, 90);
       return () => {
         alive = false;
@@ -1017,7 +1133,9 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     }
     const fill = (list: CommandInfo[]) => {
       const q = suggest.query.toLowerCase();
-      const hit = list.filter((c) => c.name.toLowerCase().includes(q)).sort((a, b) => Number(b.name.toLowerCase().startsWith(q)) - Number(a.name.toLowerCase().startsWith(q)));
+      // A start page does not offer the built-ins that are about a conversation that exists.
+      const offered = isDraftId(thread.id) ? list.filter((c) => !(c.kind === 'builtin' && NEEDS_THREAD.has(c.name))) : list;
+      const hit = offered.filter((c) => c.name.toLowerCase().includes(q)).sort((a, b) => Number(b.name.toLowerCase().startsWith(q)) - Number(a.name.toLowerCase().startsWith(q)));
       setRows(hit.slice(0, 40).map((c) => ({ key: `${c.kind}:${c.name}`, label: `/${c.name}`, detail: commandText(c, t), icon: c.kind === 'skill' ? Sparkles : Slash, insert: `/${c.name} `, group: c.kind === 'skill' ? t('composer.skills') : t('composer.commands'), run: c.kind === 'builtin' && (!c.argumentHint || c.argumentHint.startsWith('[')) })));
       setSel(0);
     };
@@ -1053,6 +1171,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
 
   // ── attachments ──
   const upload = async (files: File[]) => {
+    const id = thread.id;
     for (const f of files) {
       if (f.size > 40 * 1024 * 1024) {
         reportError(new Error(t('composer.fileTooLarge', { name: f.name })));
@@ -1061,7 +1180,9 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
       setUploading((n) => n + 1);
       try {
         const a = await api.upload(f);
-        setAttachments((list) => [...list, a]);
+        // The field may show another conversation by now: the file waits with the one it was added to.
+        if (showing(id)) setAttachments((list) => [...list, a]);
+        else park(id, [a]);
       } catch (e) {
         reportError(e);
       } finally {
@@ -1071,36 +1192,43 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   };
 
   // ── sending ──
-  /** Send the draft, or `spoken` text from voice mode. */
-  const submit = async (spoken?: string) => {
+  /** Send the draft, or `spoken` text from voice mode; `mode`: into the running turn or after it. */
+  const submit = async (spoken?: string, mode?: SendMode) => {
     if (spoken === undefined && !canSend) return;
+    // Quote cards go first in the message, each with its reply; with any, the text is never a command.
+    const quoted = quotes;
     let body = (spoken ?? text).trim();
-    if (!body && !attachments.length) return;
+    if (!body && !attachments.length && !quoted.length) return;
     // On a start page /worktree picks a new worktree for the conversation (the rest, if any, is sent).
-    const wt = isDraftId(thread.id) && !chatOnly ? /^\/worktree(?:\s+([\s\S]*))?$/i.exec(body) : null;
+    const wt = isDraftId(thread.id) && !chatOnly && !quoted.length ? /^\/worktree(?:\s+([\s\S]*))?$/i.exec(body) : null;
     if (wt) {
       actions.setStartWorktree({ base: useStore.getState().startWorktree?.base ?? '' });
       body = (wt[1] ?? '').trim();
       if (!body && !attachments.length) {
-        setText('');
+        setField('');
         setSuggest(null);
         return;
       }
     }
+    const id = thread.id;
+    const onStart = isDraftId(id);
+    const cmd = quoted.length ? undefined : /^\/([\w-]+)(?:\s|$)/.exec(body)?.[1].toLowerCase();
     // Commands that act on the app (Codex's /rename, /fork, /copy, /export, /status…) are not sent.
+    // A start page runs those that make sense before its conversation exists.
     // (The suggestion list closes first, so a command may open it again — /mention does.)
-    if (!attachments.length && !isDraftId(thread.id)) setSuggest(null);
-    if (!attachments.length && !isDraftId(thread.id) && runLocalCommand(body, {
+    const local = !attachments.length && !quoted.length && (!onStart || (!!cmd && DRAFT_LOCAL.has(cmd)));
+    if (local) setSuggest(null);
+    if (local && runLocalCommand(body, {
         thread,
         workspace,
         items,
         chatOnly,
-        setText,
+        setText: setField,
         openMenu: (m) => setMenu(m),
         showStatus: () => setStatusOpen(true),
         fastAvailable: fastOk,
         startMention: () => {
-          setText('@');
+          setField('@');
           setSuggest({ kind: 'file', from: 0, query: '' });
           requestAnimationFrame(() => {
             ta.current?.focus();
@@ -1108,19 +1236,57 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
           });
         },
       })) {
-      // The field's text (usually cleared, "@" after /mention) reaches the saved draft on its own.
+      // The field's text (usually cleared, "@" after /mention) is saved with it, even when the command leaves the conversation.
       return;
     }
+    // The others are about a conversation that exists: from a start page they would only start one with the command as its message.
+    if (onStart && !attachments.length && cmd && NEEDS_THREAD.has(cmd)) {
+      setSuggest(null);
+      if (cmd === 'new' || cmd === 'clear') setField('');
+      else toast(t('composer.needsConversation', { cmd: `/${cmd}` }), 'info', 2600);
+      return;
+    }
+    const typed = body;
+    if (quoted.length) body = quotedMessage(quoted, typed);
     const sent = attachments;
-    setText('');
+    setField('');
     setAttachments([]);
     setSuggest(null);
-    actions.setDraft(thread.id, '');
-    const ok = await actions.send(thread.id, body, sent);
+    setEditingQuote(null);
+    actions.setDraft(id, '');
+    if (quoted.length) actions.setQuotes(id, []);
+    const ok = await actions.send(id, body, sent, mode);
     if (!ok) {
-      setText(body);
-      setAttachments(sent);
+      // Not sent: the quote cards come back (before any added since), and the text and files.
+      if (quoted.length) actions.setQuotes(id, [...quoted, ...(useStore.getState().quotes[id] ?? [])]);
+      if (showing(id)) {
+        setText(typed);
+        setAttachments(sent);
+      } else {
+        // The field shows another conversation by now (or none): the message goes back to its own draft.
+        const cur = useStore.getState().drafts[id];
+        actions.setDraft(id, cur ? `${cur}\n\n${typed}` : typed);
+        park(id, sent);
+      }
     }
+  };
+
+  // "Send" in the reply box: the card it added is here now; send the message as the send button would.
+  const sendNow = useStore((s) => s.sendNow);
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  useEffect(() => {
+    if (sendNow && actions.takeSendNow(thread.id)) void submitRef.current();
+  }, [sendNow, thread.id]);
+
+  /** Send a queued message now: into the running turn, or (none running) as the next one. */
+  const sendQueuedNow = (q: Thread['queued'][number]) => {
+    void api
+      .sendQueued(thread.id, q.id)
+      .then((r) => {
+        if (r.queued) toast(t('composer.cannotSteer'), 'info', 3000);
+      })
+      .catch(reportError);
   };
 
   /** Take a queued message back into the field to change it (it leaves the queue). */
@@ -1128,7 +1294,10 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     void api
       .removeQueued(thread.id, q.id)
       .then(() => {
-        setText(text.trim() ? `${text.replace(/\s+$/, '')}\n\n${q.text}` : q.text);
+        // Its quotes come back as quote cards, the rest into the field.
+        const back = splitQuoted(q.text);
+        for (const x of back.quotes) actions.addQuote(thread.id, x);
+        setText(text.trim() ? (back.text ? `${text.replace(/\s+$/, '')}\n\n${back.text}` : text) : back.text);
         if (q.attachments?.length) setAttachments((l) => [...l, ...q.attachments!]);
         requestAnimationFrame(() => {
           const el = ta.current;
@@ -1155,7 +1324,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
-        const row = rows[sel];
+        const row = rows[Math.min(sel, rows.length - 1)];
         // As in Codex, Enter on a command that needs nothing more runs it; Tab only completes.
         if (e.key === 'Enter' && row.run && suggest.kind === 'command' && !attachments.length) {
           setSuggest(null);
@@ -1181,9 +1350,9 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
       const h = recall.current;
       const recalling = !!h && el.value === sent[h.index];
       // While the agent works, ↑ in an empty field takes back the last queued message to edit (Codex).
-      if (e.key === 'ArrowUp' && !el.value.trim() && !recalling && thread.queued.length) {
+      if (e.key === 'ArrowUp' && !el.value.trim() && !recalling && queued.length) {
         e.preventDefault();
-        editQueued(thread.queued[thread.queued.length - 1]);
+        editQueued(queued[queued.length - 1]);
         return;
       }
       if (e.key === 'ArrowUp' && sent.length && !before.includes('\n') && (recalling || !el.value.trim())) {
@@ -1203,6 +1372,12 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
         requestAnimationFrame(() => el.setSelectionRange(next.length, next.length));
         return;
       }
+    }
+    // While the agent works, Tab keeps the message for after its turn (Enter puts it into the turn).
+    if (e.key === 'Tab' && running && canSend && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      void submit(undefined, 'queue');
+      return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       const mod = e.ctrlKey || e.metaKey;
@@ -1227,12 +1402,13 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     <div className="composer-wrap">
       <div className="composer-col">
         {isDraftId(thread.id) ? null : <StatusPills thread={thread} items={items} git={git} workspace={workspace} />}
-        {thread.queued.length ? (
+        {queued.length ? (
           <div className="queued">
-            {thread.queued.map((q) => (
+            {queued.map((q) => (
               <div key={q.id} className="queued-item">
                 <span className="badge">{t('composer.queued')}</span>
-                <span className="grow ellipsis">{q.text}</span>
+                <span className="grow ellipsis">{quotePreview(q.text)}</span>
+                {!running || canSteer ? <IconButton icon={CornerDownLeft} size="sm" label={running ? t('composer.sendQueuedNow') : t('composer.sendQueuedIdle')} onClick={() => sendQueuedNow(q)} /> : null}
                 <IconButton icon={Pencil} size="sm" label={t('composer.editQueued')} onClick={() => editQueued(q)} />
                 <IconButton icon={X} size="sm" label={t('composer.removeQueued')} onClick={() => void api.removeQueued(thread.id, q.id).catch(reportError)} />
               </div>
@@ -1254,8 +1430,10 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
             if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false);
           }}
           onDrop={(e) => {
-            e.preventDefault();
             setDragging(false);
+            // Text dropped on the field goes in as text; only files become attachments.
+            if (!e.dataTransfer.types.includes('Files')) return;
+            e.preventDefault();
             void upload([...e.dataTransfer.files]);
           }}
         >
@@ -1279,6 +1457,48 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
               })}
             </div>
           </Popover>
+
+          {quotes.length ? (
+            <div className="quote-chips">
+              {quotes.map((q) => (
+                <QuoteChip
+                  key={q.id}
+                  quote={q}
+                  editable={!isMobile}
+                  onEdit={(el) => {
+                    // Above all the cards, not over the ones before this one.
+                    const r = el.getBoundingClientRect();
+                    const top = el.closest('.quote-chips')?.getBoundingClientRect().top ?? r.top;
+                    setEditingQuote({ id: q.id, anchor: { top, bottom: r.bottom, left: r.left } });
+                  }}
+                  onRemove={() => {
+                    if (editingQuote?.id === q.id) setEditingQuote(null);
+                    actions.removeQuote(thread.id, q.id);
+                  }}
+                />
+              ))}
+            </div>
+          ) : null}
+          {editingQuote && editedQuote ? (
+            <ReplyBox
+              key={editedQuote.id}
+              quote={editedQuote.text}
+              initial={editedQuote.reply ?? ''}
+              anchor={editingQuote.anchor}
+              prefer="above"
+              editing
+              onClose={closeQuoteBox}
+              onAdd={(r) => {
+                actions.updateQuote(thread.id, editedQuote.id, r);
+                setEditingQuote(null);
+                ta.current?.focus();
+              }}
+              onSend={(r) => {
+                setEditingQuote(null);
+                actions.updateQuote(thread.id, editedQuote.id, r, true);
+              }}
+            />
+          ) : null}
 
           {attachments.length || uploading ? (
             <div className="attach-row">
@@ -1311,7 +1531,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
             className="composer-input"
             rows={1}
             value={text}
-            placeholder={placeholder ?? (chatOnly ? t('composer.placeholderChat') : isMobile ? t('composer.placeholderMobile') : t('composer.placeholder'))}
+            placeholder={placeholder ?? (running && !isMobile ? (canSteer ? t('composer.placeholderRunning', { key: steerKey }) : t('composer.placeholderRunningQueue')) : quotes.length ? t('composer.placeholderQuoted') : chatOnly ? t('composer.placeholderChat') : isMobile ? t('composer.placeholderMobile') : t('composer.placeholder'))}
             onChange={(e) => {
               setText(e.target.value);
               refreshSuggest(e.target.value, e.target.selectionStart);
@@ -1322,8 +1542,11 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
             }}
             onClick={(e) => refreshSuggest(e.currentTarget.value, e.currentTarget.selectionStart)}
             onPaste={(e) => {
-              const files = [...e.clipboardData.files];
-              if (files.length) {
+              const cd = e.clipboardData;
+              const files = [...cd.files];
+              // Office apps put a picture of the selection next to its text and HTML: that is a text paste.
+              const textWithPicture = files.every((f) => f.type.startsWith('image/')) && !!cd.getData('text/plain').trim() && cd.types.includes('text/html');
+              if (files.length && !textWithPicture) {
                 e.preventDefault();
                 void upload(files);
               }
@@ -1373,7 +1596,12 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
               {voice.mode === 'dictate' && voice.phase === 'transcribing' ? <Spinner size={13} /> : <Mic size={isMobile ? 23 : 14} strokeWidth={isMobile ? 1.6 : 1.75} />}
             </button>
             {running && canSend ? (
-              <button type="button" className="send-btn queue-btn" title={t('composer.queue')} aria-label={t('composer.queue')} onClick={() => void submit()}>
+              <button type="button" className="send-btn queue-btn later" title={isMobile ? t('composer.queueMobile') : t('composer.queue')} aria-label={t('composer.queueMobile')} onClick={() => void submit(undefined, 'queue')}>
+                <ListEnd size={isMobile ? 19 : 14} strokeWidth={2.2} />
+              </button>
+            ) : null}
+            {running && canSend && canSteer ? (
+              <button type="button" className="send-btn queue-btn" title={isMobile ? t('composer.steerMobile') : t('composer.steer', { key: steerKey })} aria-label={t('composer.steerMobile')} onClick={() => void submit(undefined, 'steer')}>
                 <ArrowUp size={isMobile ? 20 : 15} strokeWidth={2.4} />
               </button>
             ) : null}

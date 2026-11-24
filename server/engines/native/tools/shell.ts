@@ -55,7 +55,9 @@ export function resolveShell(settings: Pick<Settings, 'shell'>): ShellInfo {
   const bash = (exe: string): ShellInfo => ({ kind: 'bash', path: exe, label: isWindows ? 'Git Bash (bash)' : 'bash', argv: (c) => ['-c', c] });
   if (isWindows) {
     const gitBash = settings.shell === 'auto' || settings.shell === 'bash' ? findGitBash() : undefined;
-    if (settings.shell === 'cmd') shell = { kind: 'cmd', path: process.env.ComSpec || 'cmd.exe', label: 'cmd.exe', argv: (c) => ['/d', '/s', '/c', c] };
+    // With `/s`, cmd.exe strips the first and the last quote of the line: the outer pair keeps a
+    // command that itself starts with a quote (`"C:\Program Files\…\node.exe" -v`) intact.
+    if (settings.shell === 'cmd') shell = { kind: 'cmd', path: process.env.ComSpec || 'cmd.exe', label: 'cmd.exe', argv: (c) => ['/d', '/s', '/c', `"${c}"`] };
     else if (settings.shell === 'powershell') shell = powershell();
     else shell = gitBash ? bash(gitBash) : powershell();
   } else {
@@ -66,32 +68,55 @@ export function resolveShell(settings: Pick<Settings, 'shell'>): ShellInfo {
   return shell;
 }
 
-/** Stop a process and everything it started. */
+/** Let go of a process's pipes, so nothing waits for programs that still hold them open. */
+function destroyStdio(proc: ChildProcess): void {
+  proc.stdin?.destroy();
+  proc.stdout?.destroy();
+  proc.stderr?.destroy();
+}
+
+/**
+ * Stop a process and everything it started, also when the shell itself has already exited and
+ * only programs it left running (which may hold its output pipes open) remain.
+ */
 export function killTree(proc: ChildProcess): void {
-  if (!proc.pid || proc.exitCode !== null) return;
+  if (!proc.pid) return;
+  const alive = proc.exitCode === null && proc.signalCode === null;
   if (isWindows) {
-    try {
-      spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    } catch {
-      proc.kill();
+    if (alive) {
+      try {
+        spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } catch {
+        proc.kill();
+      }
+    } else {
+      // The children of a process that is gone cannot be found from it (and its id may already
+      // belong to another program): release the pipes they hold instead.
+      destroyStdio(proc);
     }
     return;
   }
+  // The shell leads its own process group (`detached`), which lives on while any member does.
+  const pgid = proc.pid;
   try {
-    process.kill(-proc.pid, 'SIGTERM');
+    process.kill(-pgid, 'SIGTERM');
   } catch {
-    proc.kill('SIGTERM');
+    if (alive) proc.kill('SIGTERM');
   }
   setTimeout(() => {
-    if (proc.exitCode === null) {
-      try {
-        process.kill(-proc.pid!, 'SIGKILL');
-      } catch {
-        proc.kill('SIGKILL');
-      }
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
     }
   }, 2000).unref();
 }
+
+/**
+ * How long the output of a command may keep coming after its shell exited. Programs it started
+ * in the background inherit the output pipes, and waiting for those to close could take forever.
+ */
+const DRAIN_MS = 2000;
 
 export function shellEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
@@ -168,7 +193,9 @@ export interface RunResult {
 function start(opts: RunOptions): ChildProcess {
   return spawn(opts.shell.path, opts.shell.argv(opts.command), {
     cwd: opts.cwd,
-    env: shellEnv(opts.env),
+    // cmd.exe looks for `git` in the current folder before the PATH: a `git.bat` in a project would
+    // run in place of a command let through as read-only (`.\gradlew` still works).
+    env: opts.shell.kind === 'cmd' ? shellEnv({ NoDefaultCurrentDirectoryInExePath: '1', ...opts.env }) : shellEnv(opts.env),
     windowsHide: true,
     // A closed stdin makes prompts fail fast instead of hanging the turn.
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -217,10 +244,12 @@ export function runCommand(opts: RunOptions): Promise<RunResult> {
     if (opts.signal?.aborted) onAbort();
     else opts.signal?.addEventListener('abort', onAbort, { once: true });
 
+    let drain: NodeJS.Timeout | undefined;
     const finish = (code: number | null, sig: string | null, extra = '') => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (drain) clearTimeout(drain);
       opts.signal?.removeEventListener('abort', onAbort);
       emit(decOut.end());
       emit(decErr.end());
@@ -228,6 +257,13 @@ export function runCommand(opts: RunOptions): Promise<RunResult> {
       resolve({ exitCode: code, output: buf.toString(), timedOut, aborted, signal: sig, durationMs: Date.now() - t0 });
     };
     proc.on('error', (e) => finish(null, null, `\nFailed to run command: ${e.message}`));
+    // `close` waits for the output pipes, which programs left running in the background may hold.
+    proc.on('exit', (code, sig) => {
+      drain = setTimeout(() => {
+        destroyStdio(proc);
+        finish(code, sig);
+      }, DRAIN_MS);
+    });
     proc.on('close', (code, sig) => finish(code, sig));
   });
 }
@@ -254,6 +290,15 @@ export interface Job {
 
 const jobs = new Map<string, Job>();
 
+/** Ended jobs kept per thread (with their output) for the model to read back. */
+const KEEP_ENDED_JOBS = 20;
+
+/** Forget the oldest ended jobs of a thread beyond the ones kept. */
+function pruneEndedJobs(threadId: ID): void {
+  const ended = jobsForThread(threadId).filter((j) => j.exitCode !== undefined);
+  for (const j of ended.slice(0, Math.max(0, ended.length - KEEP_ENDED_JOBS))) jobs.delete(j.id);
+}
+
 export function startJob(threadId: ID, opts: RunOptions): Job {
   const proc = start(opts);
   const job: Job = { id: newId('job').replace('job_', 'bg_'), threadId, command: opts.command, cwd: opts.cwd, proc, buf: new OutputBuffer(), unread: '', exitCode: undefined, startedAt: Date.now(), onExit: [], onOutput: opts.onOutput };
@@ -268,19 +313,30 @@ export function startJob(threadId: ID, opts: RunOptions): Job {
   };
   proc.stdout?.on('data', (chunk: Buffer) => emit(decOut.decode(chunk)));
   proc.stderr?.on('data', (chunk: Buffer) => emit(decErr.decode(chunk)));
+  let drain: NodeJS.Timeout | undefined;
   const done = (code: number | null) => {
     if (job.exitCode !== undefined) return;
+    if (drain) clearTimeout(drain);
     emit(decOut.end());
     emit(decErr.end());
     job.exitCode = code;
     job.endedAt = Date.now();
-    for (const fn of job.onExit) fn(job);
+    // A copy: listeners may remove themselves while they are called.
+    for (const fn of [...job.onExit]) fn(job);
   };
   proc.on('error', (e) => {
     job.buf.push(`\nFailed to run command: ${e.message}`);
     done(null);
   });
+  // As in `runCommand`: what the job left running must not keep it "running" forever.
+  proc.on('exit', (code) => {
+    drain = setTimeout(() => {
+      destroyStdio(proc);
+      done(code);
+    }, DRAIN_MS);
+  });
   proc.on('close', (code) => done(code));
+  pruneEndedJobs(threadId);
   jobs.set(job.id, job);
   return job;
 }

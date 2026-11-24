@@ -25,6 +25,10 @@ export interface NUser {
   ts?: number;
   text: string;
   images?: NImage[];
+  /** What the model saw, when it differs from the text shown (a slash command's expanded prompt). */
+  historyText?: string;
+  /** Handled by the harness (a local slash command): left out of the model history unless the model answered it. */
+  local?: boolean;
 }
 
 /** A visible tool row (also the visible side of a tool call). */

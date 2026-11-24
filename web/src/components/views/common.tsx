@@ -204,11 +204,69 @@ export function absolute(ts: number): string {
   return fmt({ dateStyle: 'full', timeStyle: 'short' }).format(new Date(ts));
 }
 
-/** Short weekday, date and time: `Fri, Nov 21, 9:00 AM`. */
-export function shortDateTime(ts: number): string {
+/** Short weekday, date and time: `Fri, Nov 21, 9:00 AM` (in time zone `tz`, else this device's). */
+export function shortDateTime(ts: number, tz?: string): string {
   const d = new Date(ts);
-  if (getLocale() === 'fr') return `${fmt({ weekday: 'short', day: 'numeric', month: 'short' }).format(d)} à ${timeText(d.getHours(), d.getMinutes())}`;
-  return fmt({ weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(d);
+  if (getLocale() === 'fr') {
+    const p = zonedParts(ts, tz);
+    return `${fmt({ weekday: 'short', day: 'numeric', month: 'short', timeZone: tz }).format(d)} à ${timeText(p.h, p.mi)}`;
+  }
+  return fmt({ weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: tz }).format(d);
+}
+
+// ───────────────────────────── time zones ─────────────────────────────
+
+const tzKnown = new Map<string, boolean>();
+/** `tz` when this browser knows the zone, else undefined (this device's zone). */
+export function knownTz(tz: string | undefined): string | undefined {
+  if (!tz) return undefined;
+  let ok = tzKnown.get(tz);
+  if (ok === undefined) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: tz });
+      ok = true;
+    } catch {
+      ok = false;
+    }
+    tzKnown.set(tz, ok);
+  }
+  return ok ? tz : undefined;
+}
+
+/** The zone the host runs timetables in; undefined (this device's) until the server says. */
+export function useHostTimeZone(): string | undefined {
+  return knownTz(useStore((s) => s.hostTimeZone));
+}
+
+const partsFmt = new Map<string, Intl.DateTimeFormat>();
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** Wall-clock reading of `ts` in `tz` (this device's when undefined). Month 0-based, weekday 0 = Sunday. */
+export function zonedParts(ts: number, tz?: string): { y: number; mo: number; d: number; h: number; mi: number; wd: number } {
+  if (!tz) {
+    const x = new Date(ts);
+    return { y: x.getFullYear(), mo: x.getMonth(), d: x.getDate(), h: x.getHours(), mi: x.getMinutes(), wd: x.getDay() };
+  }
+  let f = partsFmt.get(tz);
+  if (!f) partsFmt.set(tz, (f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', weekday: 'short' })));
+  const p: Record<string, string> = {};
+  for (const x of f.formatToParts(ts)) p[x.type] = x.value;
+  return { y: Number(p.year), mo: Number(p.month) - 1, d: Number(p.day), h: Number(p.hour) % 24, mi: Number(p.minute), wd: WEEKDAYS.indexOf(p.weekday) };
+}
+
+/** The instant at which the clock in `tz` reads y-mo-d h:mi (out-of-range days roll over, as with `Date`). */
+export function zonedTime(y: number, mo: number, d: number, h: number, mi: number, tz?: string): number {
+  if (!tz) return new Date(y, mo, d, h, mi, 0, 0).getTime();
+  const want = Date.UTC(y, mo, d, h, mi);
+  let ts = want;
+  // Correct by the zone's offset at the guess; a second pass settles daylight-saving edges.
+  for (let i = 0; i < 3; i++) {
+    const p = zonedParts(ts, tz);
+    const off = want - Date.UTC(p.y, p.mo, p.d, p.h, p.mi);
+    if (!off) break;
+    ts += off;
+  }
+  return ts;
 }
 
 const rtfCache = new Map<string, Intl.RelativeTimeFormat>();
@@ -256,8 +314,8 @@ function weekdayList(days: number[]): string {
   return new Intl.ListFormat(intlLocale(), { type: 'conjunction' }).format(names);
 }
 
-/** One line describing a timetable in the current language. */
-export function describeTrigger(tr: Schedule['trigger']): string {
+/** One line describing a timetable in the current language (a one-off's date in `tz`, else this device's zone). */
+export function describeTrigger(tr: Schedule['trigger'], tz?: string): string {
   switch (tr.type) {
     case 'interval': {
       const m = Math.max(1, Math.round(tr.minutes));
@@ -279,23 +337,27 @@ export function describeTrigger(tr: Schedule['trigger']): string {
       return t('plans.weekly', { days: weekdayList(days), time });
     }
     case 'once': {
-      const d = new Date(tr.at);
-      const sameYear = d.getFullYear() === new Date().getFullYear();
-      const date = fmt(sameYear ? { month: 'long', day: 'numeric' } : { year: 'numeric', month: 'long', day: 'numeric' }).format(d);
-      return t('plans.once', { date, time: timeText(d.getHours(), d.getMinutes()) });
+      const p = zonedParts(tr.at, tz);
+      const sameYear = p.y === zonedParts(Date.now(), tz).y;
+      const date = fmt({ ...(sameYear ? { month: 'long', day: 'numeric' } : { year: 'numeric', month: 'long', day: 'numeric' }), timeZone: tz }).format(new Date(tr.at));
+      return t('plans.once', { date, time: timeText(p.h, p.mi) });
     }
   }
 }
 
-function atTime(base: Date, hhmm: string): Date {
+/** `hhmm` on the calendar day `days` after the one `from` falls on, in `tz`; with that day's weekday. */
+function atTime(from: number, days: number, hhmm: string, tz?: string): { ts: number; wd: number } {
   const [h, m] = parseHHMM(hhmm) ?? [0, 0];
-  const d = new Date(base);
-  d.setHours(h, m, 0, 0);
-  return d;
+  const p = zonedParts(from, tz);
+  const day = new Date(Date.UTC(p.y, p.mo, p.d + days));
+  return { ts: zonedTime(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), h, m, tz), wd: day.getUTCDay() };
 }
 
-/** Same rule as the server's scheduler: next firing strictly after `from`, if any. */
-export function nextRunOf(tr: Schedule['trigger'], lastRunAt: number | undefined, from = Date.now()): number | undefined {
+/**
+ * Same rule as the server's scheduler: next firing strictly after `from`, if any. Daily and
+ * weekly times are wall-clock times in `tz` (the host's), else in this device's zone.
+ */
+export function nextRunOf(tr: Schedule['trigger'], lastRunAt: number | undefined, from = Date.now(), tz?: string): number | undefined {
   switch (tr.type) {
     case 'interval': {
       const step = Math.max(1, tr.minutes) * 60_000;
@@ -303,17 +365,14 @@ export function nextRunOf(tr: Schedule['trigger'], lastRunAt: number | undefined
       return base + step > from ? base + step : from + step;
     }
     case 'daily': {
-      const d = atTime(new Date(from), tr.time);
-      if (d.getTime() <= from) d.setDate(d.getDate() + 1);
-      return d.getTime();
+      const d = atTime(from, 0, tr.time, tz).ts;
+      return d > from ? d : atTime(from, 1, tr.time, tz).ts;
     }
     case 'weekly': {
       if (!tr.days.length) return undefined;
       for (let i = 0; i < 8; i++) {
-        const day = new Date(from);
-        day.setDate(day.getDate() + i);
-        const d = atTime(day, tr.time);
-        if (tr.days.includes(d.getDay()) && d.getTime() > from) return d.getTime();
+        const d = atTime(from, i, tr.time, tz);
+        if (tr.days.includes(d.wd) && d.ts > from) return d.ts;
       }
       return undefined;
     }

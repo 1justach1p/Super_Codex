@@ -43,10 +43,10 @@ export function VendorPicker({ presets, onBack, onPick }: { presets: ProviderPre
   const searchRef = useRef<HTMLInputElement>(null);
   const added = useMemo(() => new Set(providers.map((p) => p.sourceRef).filter(Boolean) as string[]), [providers]);
 
-  // ⌘F / Ctrl+F goes back to the search field.
+  // ⌘F / Ctrl+F goes back to the search field — only while Settings itself is on top (not under the editor or a confirmation).
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && useStore.getState().modal?.type === 'settings') {
         e.preventDefault();
         e.stopPropagation();
         searchRef.current?.focus();

@@ -142,6 +142,12 @@ function RemoteHost() {
 
       <Section title={t('remote.notes')}>
         <ul className="st-notes">
+          {info?.pinned ? (
+            <li>
+              <TriangleAlert size={14} strokeWidth={1.8} />
+              <span>{t('remote.note.pinned')}</span>
+            </li>
+          ) : null}
           <li>
             <Wifi size={14} strokeWidth={1.8} />
             <span>{t('remote.note.network')}</span>

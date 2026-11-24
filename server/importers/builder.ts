@@ -128,11 +128,25 @@ export class ConvBuilder {
     return this.call({ ...tool, callId: tool.callId ?? `row_${this.calls.size + 1}`, visibleOnly: true });
   }
 
+  /**
+   * The call a result with this id belongs to. A log may reuse an id (repeated ids are registered
+   * as `id_`, `id__`…): the oldest call of that id still waiting wins, else the latest one.
+   */
+  resolveId(callId: string): string | undefined {
+    let last: string | undefined;
+    for (let id = callId; this.calls.has(id); id = `${id}_`) {
+      if (this.open.has(id)) return id;
+      last = id;
+    }
+    return last;
+  }
+
   /** The result of a call; unknown ids are ignored. */
   result(callId: string, r: Partial<NTool>, ts?: number): NTool | undefined {
-    const tool = this.calls.get(callId);
-    if (!tool) return undefined;
-    this.open.delete(callId);
+    const id = this.resolveId(callId);
+    const tool = id === undefined ? undefined : this.calls.get(id);
+    if (!tool || id === undefined) return undefined;
+    this.open.delete(id);
     Object.assign(tool, r);
     tool.unresolved = false;
     if (r.output !== undefined) tool.output = capOutput(r.output);

@@ -6,7 +6,7 @@
 // For a saved provider the additions / removals are sent on Save; for a new one they stay in
 // the draft and are saved with the provider.
 import { CircleAlert, Plus, Save, X, Zap } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { Provider } from '../../../../../shared/types.ts';
 import { useT } from '../../../i18n/index.ts';
@@ -59,7 +59,8 @@ export function EndpointSpeedTest(props: {
   /** New provider: custom endpoints kept in the draft. */
   draftEndpoints: string[];
   onDraftEndpoints: (urls: string[]) => void;
-  proxy: string;
+  /** Omitted: the saved provider's own proxy setting. */
+  proxy?: string;
   onClose: () => void;
 }) {
   const t = useT();
@@ -74,6 +75,19 @@ export function EndpointSpeedTest(props: {
   const [saving, setSaving] = useState(false);
   const [autoSelect, setAutoSelect] = useState(() => load<boolean>(AUTO_KEY, true));
   const selected = normUrl(props.value);
+  // A test that finishes after the dialog closed, or after the user picked an address, changes nothing.
+  const open = useRef(true);
+  const picked = useRef(false);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+  const pick = (url: string) => {
+    picked.current = true;
+    props.onChange(url);
+  };
 
   const sorted = useMemo(
     () =>
@@ -126,9 +140,11 @@ export function EndpointSpeedTest(props: {
     }
     setTesting(true);
     setLastError(null);
+    picked.current = false;
     setEntries((prev) => prev.map((e) => ({ ...e, latency: null, status: undefined, error: null })));
     try {
       const results = await providerTools.speedTest({ urls, timeoutSecs: 8, providerId: props.provider?.id, proxy: props.proxy });
+      if (!open.current) return;
       const byUrl = new Map(results.map((r) => [normUrl(r.url), r]));
       setEntries((prev) =>
         prev.map((e) => {
@@ -137,14 +153,14 @@ export function EndpointSpeedTest(props: {
           return { ...e, latency: typeof r.latencyMs === 'number' ? Math.round(r.latencyMs) : null, status: r.status, error: r.error ?? (r.latencyMs === null ? t('pv.st.failed') : null) };
         }),
       );
-      if (autoSelect) {
+      if (autoSelect && !picked.current) {
         const best = results.filter((r) => typeof r.latencyMs === 'number').sort((a, b) => a.latencyMs! - b.latencyMs!)[0];
         if (best && normUrl(best.url) !== selected) props.onChange(normUrl(best.url));
       }
     } catch (e) {
-      setLastError(t('pv.st.testFailed', { error: errText(e) }));
+      if (open.current) setLastError(t('pv.st.testFailed', { error: errText(e) }));
     } finally {
-      setTesting(false);
+      if (open.current) setTesting(false);
     }
   };
 
@@ -256,11 +272,11 @@ export function EndpointSpeedTest(props: {
                 tabIndex={0}
                 className={cx('pv-st-row', on && 'on')}
                 style={{ '--i': i } as CSSProperties}
-                onClick={() => !on && props.onChange(e.url)}
+                onClick={() => !on && pick(e.url)}
                 onKeyDown={(ev) => {
                   if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === ev.currentTarget) {
                     ev.preventDefault();
-                    if (!on) props.onChange(e.url);
+                    if (!on) pick(e.url);
                   }
                 }}
               >

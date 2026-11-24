@@ -6,10 +6,13 @@
 //   DELETE /api/mcp/:name              → { ok: true }
 //   POST   /api/mcp/:name/restart      → McpServerState                   (reconnect and list tools again)
 //   GET    /api/mcp/discover           → McpCandidate[]                   (servers configured in other harnesses)
-//   POST   /api/mcp/import             { keys: string[] } → McpServerState[]
+//   POST   /api/mcp/import             { keys: string[] } → McpImportResult  (added servers, and the ones that failed)
 // Live updates arrive as the `mcp` server event.
 
-/** Shown instead of secret environment / header values; sending it back means "unchanged". */
+/**
+ * Shown instead of secret values: environment and header values, credentials in the URL (password,
+ * `?api_key=…`), and secret-looking arguments (`--token …`, `KEY=…`). Sending it back means "unchanged".
+ */
 export const MCP_MASK = '••••••';
 
 export interface McpServerConfig {
@@ -62,4 +65,19 @@ export interface McpCandidate {
   summary: string;
   /** A server with this name is already configured here. */
   exists: boolean;
+}
+
+/** A candidate that `POST /api/mcp/import` could not bring in, and why. */
+export interface McpImportFailure {
+  key: string;
+  name: string;
+  /** Label of the tool it was found in. */
+  source: string;
+  error: string;
+}
+
+/** `POST /api/mcp/import`: the servers that were added, and the ones that were not. */
+export interface McpImportResult {
+  servers: McpServerState[];
+  failed: McpImportFailure[];
 }

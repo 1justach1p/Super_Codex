@@ -1,12 +1,13 @@
 import '../i18n/pills.ts';
 import '../styles/panel.css';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, Square } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import type { GitStatus, ID, Item, ToolItem, Workspace } from '../../../shared/types.ts';
 import { useT } from '../i18n/index.ts';
 import { toolErrorText } from '../servertext.ts';
-import { actions } from '../store.ts';
-import { Button, Popover, useNow } from '../ui.tsx';
+import { ApiError, api } from '../api.ts';
+import { actions, reportError, toast } from '../store.ts';
+import { Button, IconButton, Popover, useNow } from '../ui.tsx';
 import { compact, cx, duration } from '../util.ts';
 import { Counts } from './panel/ChangesTab.tsx';
 import { FileGlyph, StatusLetter, splitName, statusOf, statusOfLetter } from './panel/common.tsx';
@@ -56,6 +57,29 @@ export function ActivityPill({ list }: { list: { tone: Tone; item: ToolItem }[] 
   const ref = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const close = () => setOpen(false);
+  /** Calls whose stop was asked for: their button waits for the row to change. */
+  const [stopping, setStopping] = useState<ReadonlySet<ID>>(new Set());
+  const stopCall = (item: ToolItem) => {
+    setStopping((s) => new Set(s).add(item.id));
+    const done = () =>
+      setStopping((s) => {
+        const next = new Set(s);
+        next.delete(item.id);
+        return next;
+      });
+    api.stopItem(item.threadId, item.id).then(
+      (r) => {
+        // Over already: what this page shows of the conversation is out of date.
+        if (!r.stopped) void actions.loadThread(item.threadId, true);
+        done();
+      },
+      (e) => {
+        if (e instanceof ApiError && e.code === 'STOP_UNSUPPORTED') toast(t('pill.stopUnsupported'), 'info', 4000);
+        else reportError(e);
+        done();
+      },
+    );
+  };
   const n = (tone: Tone) => list.filter((x) => x.tone === tone).length;
   const failed = n('failed');
   const waiting = n('waiting');
@@ -91,7 +115,7 @@ export function ActivityPill({ list }: { list: { tone: Tone; item: ToolItem }[] 
                     : typeof item.exitCode === 'number'
                       ? t('tool.exit', { code: item.exitCode })
                       : t('pill.failedShort');
-              return (
+              const row = (
                 <button key={item.id} type="button" className={cx('pill-card-row', tone)} title={t('pill.show')} onClick={() => show(item.id, close)}>
                   <span className="pill-card-mark">
                     <span className={cx('dot', tone === 'failed' ? 'red' : tone === 'waiting' ? 'orange' : 'ring')} />
@@ -106,6 +130,14 @@ export function ActivityPill({ list }: { list: { tone: Tone; item: ToolItem }[] 
                   <span className={cx('pill-card-meta tnum', tone === 'running' && 'shimmer')}>{meta}</span>
                   <ChevronRight className="pill-card-go" size={13} strokeWidth={2} />
                 </button>
+              );
+              if (tone !== 'running') return row;
+              // A running call can be stopped from here, on its own.
+              return (
+                <div key={item.id} className="pill-card-item">
+                  {row}
+                  <IconButton icon={Square} size="sm" iconSize={11} className="pill-card-stop" label={t('pill.stop')} disabled={stopping.has(item.id)} onClick={() => stopCall(item)} />
+                </div>
               );
             })}
           </div>

@@ -159,6 +159,15 @@ function OAuthChannel({ channel, vendor, local, presets, refresh }: { channel: O
     }
   };
 
+  const confirmDisconnect = (providerId: ID, label: string) =>
+    confirmOnTop({
+      title: t('official.disconnect.title', { name: label }),
+      message: t('official.disconnect.text'),
+      confirmLabel: t('official.disconnect'),
+      danger: true,
+      onConfirm: () => disconnect(providerId),
+    });
+
   const disconnect = async (providerId: ID) => {
     setWorking({ providerId, action: 'disconnect' });
     setNotice(null);
@@ -234,7 +243,7 @@ function OAuthChannel({ channel, vendor, local, presets, refresh }: { channel: O
                 </Button>
               ) : null}
               {local && status !== 'signed-out' ? (
-                <Button size="sm" variant="ghost" icon={LogOut} busy={working?.action === 'disconnect' && working.providerId === providerId} disabled={busy} onClick={() => void disconnect(providerId)}>
+                <Button size="sm" variant="ghost" icon={LogOut} busy={working?.action === 'disconnect' && working.providerId === providerId} disabled={busy} onClick={() => confirmDisconnect(providerId, label)}>
                   {t('official.disconnect')}
                 </Button>
               ) : null}

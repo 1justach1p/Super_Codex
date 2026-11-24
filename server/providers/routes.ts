@@ -8,6 +8,7 @@ import { HttpError } from '../util.ts';
 import { enrichModel } from './models.ts';
 import { lookupModelMetadata } from './modelsdev.ts';
 import { PRESETS } from './presets.ts';
+import { unmaskProxy } from './registry.ts';
 import { checkProvider } from './tools/check.ts';
 import { deepLinkProviderInput, previewDeepLink } from './tools/deeplink.ts';
 import { draftProvider, redactSecrets } from './tools/draft.ts';
@@ -88,7 +89,8 @@ export function registerProviderToolRoutes(r: Router, deps: { runtime: Runtime }
     if (!Array.isArray(urls)) throw new HttpError(400, 'urls must be a list');
     const stored = c.body?.providerId ? registry.get(String(c.body.providerId)) : undefined;
     if (c.body?.providerId && !stored) throw new HttpError(404, 'Provider not found');
-    const proxy = typeof c.body?.proxy === 'string' && c.body.proxy.trim() ? c.body.proxy.trim() : (stored?.proxy ?? 'auto');
+    // A masked proxy password from the form stands for the stored one (same proxy only).
+    const proxy = typeof c.body?.proxy === 'string' && c.body.proxy.trim() ? (unmaskProxy(c.body.proxy.trim(), stored?.proxy) ?? 'auto') : (stored?.proxy ?? 'auto');
     return testEndpoints(urls, { settings: settings(), proxy, timeoutSecs: c.body?.timeoutSecs, userAgent: stored?.options?.userAgent });
   });
 

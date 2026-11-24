@@ -44,12 +44,61 @@ export interface Draft {
   endpoints: string[];
 }
 
+/**
+ * A command line into arguments: whitespace separates them, double quotes group (also in the
+ * middle of an argument, `--dir="C:\My Files"`), and backslashes are literal unless they precede
+ * a double quote (Windows argv rules, so paths stay as typed). A single-quoted argument is taken
+ * literally.
+ */
 export function splitArgs(s: string): string[] {
-  return (s.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((a) => (/^(["']).*\1$/.test(a) ? a.slice(1, -1) : a));
+  const out: string[] = [];
+  let cur = '';
+  let started = false;
+  let quoted = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\') {
+      let n = 0;
+      while (s[i + n] === '\\') n++;
+      if (s[i + n] === '"') {
+        // 2n backslashes + quote → n backslashes and a delimiter; 2n+1 → n backslashes and a literal quote.
+        cur += '\\'.repeat(Math.floor(n / 2));
+        if (n % 2) {
+          cur += '"';
+          i += n;
+        } else i += n - 1;
+      } else {
+        cur += '\\'.repeat(n);
+        i += n - 1;
+      }
+      started = true;
+    } else if (quoted) {
+      if (c === '"') quoted = false;
+      else cur += c;
+    } else if (c === '"') {
+      quoted = true;
+      started = true;
+    } else if (c === "'" && !started && s.indexOf("'", i + 1) > i) {
+      const end = s.indexOf("'", i + 1);
+      cur += s.slice(i + 1, end);
+      i = end;
+      started = true;
+    } else if (/\s/.test(c)) {
+      if (started) out.push(cur);
+      cur = '';
+      started = false;
+    } else {
+      cur += c;
+      started = true;
+    }
+  }
+  if (started) out.push(cur);
+  return out;
 }
 
+/** The inverse of `splitArgs`: what it reads back as the same list. */
 export function joinArgs(a: string[]): string {
-  return a.map((x) => (/\s/.test(x) || x === '' ? `"${x}"` : x)).join(' ');
+  return a.map((x) => (x && !/[\s"]/.test(x) && !x.startsWith("'") ? x : `"${x.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`)).join(' ');
 }
 
 /** Key of a header row whose name has not been typed yet (kept out of payloads). */
@@ -223,7 +272,8 @@ export function validate(d: Draft, pr: ProviderPreset | undefined, t: (k: string
       for (const [k, c] of Object.entries(pr.templateValues)) if (!(d.templateValues[k] ?? '').trim() && !(c.defaultValue ?? '').trim()) e[`tpl.${k}`] = t('pv.tpl.required', { label: c.label });
   }
   if (kind === 'acp' && !d.command.trim()) e.command = t('provider.err.command');
-  if (kind === 'acp' && d.baseUrl.trim() && !isHttpUrl(d.baseUrl.trim())) e.baseUrl = t('pv.err.url');
+  // Only the agents that take an endpoint show (and send) one.
+  if (kind === 'acp' && ACP_KEY_AGENTS.includes(d.agent) && d.baseUrl.trim() && !isHttpUrl(d.baseUrl.trim())) e.baseUrl = t('pv.err.url');
   return e;
 }
 
@@ -255,14 +305,25 @@ function cleanOptions(o: Record<string, string>, type: ProviderType): Record<str
 
 const sameMap = (a: Record<string, string> = {}, b: Record<string, string> = {}) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
 
-export function toPayload(d: Draft, orig: Provider | undefined): Partial<Provider> {
+/** Fields a new provider takes from its preset when they are absent from the body. */
+const PRESET_FIELDS: string[] = ['defaultModel', 'modelsUrl', 'icon', 'website', 'color'];
+
+/** The proxy setting as stored: `auto`, `direct` or the URL. */
+export const proxyOf = (d: Draft) => (d.proxyMode === 'custom' ? d.proxyUrl.trim() : d.proxyMode);
+
+/**
+ * The body of a create / update. `seed` is what the preset filled in for a provider that is not
+ * saved yet: what the user emptied is sent as `null`, or the server would put the preset's value back.
+ */
+export function toPayload(d: Draft, orig: Provider | undefined, seed?: Draft): Partial<Provider> {
   const kind = kindOf(d.type);
   const out: Record<string, unknown> = { name: d.name.trim(), enabled: d.enabled, models: d.models };
+  const seeded = (key: string) => !!seed && PRESET_FIELDS.includes(key) && !!String((seed as unknown as Record<string, unknown>)[key] ?? '').trim();
   // `null` clears a field on the server (an absent key leaves the old value in place).
   const opt = (key: keyof Provider, v: string) => {
     const s = v.trim();
     if (s) out[key] = s;
-    else if (orig?.[key]) out[key] = null;
+    else if (orig ? orig[key] : seeded(key)) out[key] = null;
   };
   opt('defaultModel', d.defaultModel);
   opt('notes', d.notes);
@@ -274,11 +335,15 @@ export function toPayload(d: Draft, orig: Provider | undefined): Partial<Provide
     out.baseUrl = d.baseUrl.trim();
     out.runner = canRunCli(d.type) ? d.runner : 'builtin';
     out.headers = realHeaders(d.headers);
-    out.proxy = d.proxyMode === 'custom' ? d.proxyUrl.trim() : d.proxyMode;
-    out.options = cleanOptions(d.options, d.type);
+    out.proxy = proxyOf(d);
+    const options: Record<string, string | null> = cleanOptions(d.options, d.type);
+    // Preset options the user removed (or that no longer apply to the protocol) are cleared explicitly.
+    if (!orig && seed) for (const [k, v] of Object.entries(seed.options)) if (v?.trim() && !(k in options)) options[k] = null;
+    out.options = options;
     opt('modelsUrl', d.modelsUrl);
     opt('keyUrl', d.keyUrl);
     if (!orig ? Object.keys(d.env).length : !sameMap(d.env, orig.env)) out.env = d.env;
+    else if (!orig && Object.keys(seed?.env ?? {}).length) out.env = null;
     if (!orig && d.endpoints.length) {
       const now = Date.now();
       out.endpoints = d.endpoints.map((url, i) => ({ url, addedAt: now - i }));
@@ -293,14 +358,16 @@ export function toPayload(d: Draft, orig: Provider | undefined): Partial<Provide
 }
 
 /** Connection settings for the tools that work on an unsaved draft (model list, check, speed test). */
-export function toToolDraft(d: Draft, keyInput: string): ProviderDraft {
+export function toToolDraft(d: Draft, keyInput: string, orig?: Provider): ProviderDraft {
   const draft: ProviderDraft = {
     type: d.type,
     baseUrl: d.baseUrl.trim(),
     headers: realHeaders(d.headers),
     options: cleanOptions(d.options, d.type),
-    proxy: d.proxyMode === 'custom' ? d.proxyUrl.trim() : d.proxyMode,
   };
+  // An unchanged proxy is left to the stored one: its password only comes back masked.
+  const proxy = proxyOf(d);
+  if (!orig || proxy !== (orig.proxy ?? 'auto').trim()) draft.proxy = proxy;
   if (keyInput.trim()) draft.apiKey = keyInput.trim();
   return draft;
 }

@@ -188,7 +188,11 @@ export function goalUpdatedPrompt(g: ThreadGoal, r: GoalReporting): string {
   ].join('\n');
 }
 
-/** What an outside client's final message says about the goal, by its first or last line. */
+/**
+ * What an outside client's final message says about the goal, by its first or last line. The
+ * line must be the mark alone (Markdown and punctuation aside): "Goal complete once CI passes"
+ * or "Goal blocked by X — retrying" says nothing of the kind.
+ */
 export function goalReport(answer: string): 'complete' | 'blocked' | 'paused' | undefined {
   const lines = answer
     .split('\n')
@@ -201,7 +205,7 @@ export function goalReport(answer: string): 'complete' | 'blocked' | 'paused' | 
       [GOAL_BLOCKED_MARK, 'blocked'],
       [GOAL_PAUSED_MARK, 'paused'],
     ] as const) {
-      if (line === mark || line.startsWith(`${mark} `)) return status;
+      if (line === mark) return status;
     }
   }
   return undefined;

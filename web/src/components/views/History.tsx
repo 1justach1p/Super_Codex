@@ -58,7 +58,8 @@ export function HistoryView() {
     }
     // Rows on their way out stay in place (from their last snapshot) until they have collapsed.
     for (const ghost of Object.values(leave.leaving)) if (!seen.has(ghost.id)) out.push(ghost);
-    out.sort((a, b) => (a.pinned === b.pinned ? b.updatedAt - a.updatedAt : a.pinned ? -1 : 1));
+    // `pinned` is absent on sessions never pinned and false on unpinned ones: compare as booleans.
+    out.sort((a, b) => (!!a.pinned === !!b.pinned ? b.updatedAt - a.updatedAt : a.pinned ? -1 : 1));
     return out;
   }, [sessions, archived, activeWs, kind, needle, untitled, leave.leaving, wsById]);
 

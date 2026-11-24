@@ -2,6 +2,7 @@ import fsp from 'node:fs/promises';
 import type { Provider } from '../../../../shared/types.ts';
 import { ProviderError, dispatcherFor, errorFromResponse, hasVersionSuffix, httpRequest, joinUrl } from '../../../net.ts';
 import { appVersion } from '../../../paths.ts';
+import { safeJsonParse } from '../../../util.ts';
 import type { ModelRequest, Quirks } from './types.ts';
 
 export const USER_AGENT = `SuperCodex/${appVersion()} (${process.platform}; ${process.arch}) node/${process.versions.node}`;
@@ -21,20 +22,64 @@ export function providerHeaders(provider: Pick<Provider, 'headers' | 'options'>,
   return { ...base, 'user-agent': own || USER_AGENT, ...extra };
 }
 
-const imageCache = new Map<string, string>();
+/** Bytes of base64 kept for images re-sent with every request. */
+const IMAGE_CACHE_BYTES = 128 * 1024 * 1024;
+const imageCache = new Map<string, { stamp: string; b64: string }>();
+let imageCacheBytes = 0;
 
-/** Read an attachment as base64, cached because the same image is re-sent on every request. */
-export async function imageBase64(file: string): Promise<string> {
+/**
+ * Read an attachment as base64, cached because the same image is re-sent on every request. The
+ * file's size and modification time are part of the key: an image rewritten at the same path is
+ * read again. Undefined when the file can no longer be read (moved or deleted since): the history
+ * still refers to it, and one lost image must not make every later request of the thread fail.
+ */
+export async function imageBase64(file: string): Promise<string | undefined> {
+  let stamp: string;
+  try {
+    const st = await fsp.stat(file);
+    stamp = `${st.size}|${st.mtimeMs}`;
+  } catch {
+    return undefined;
+  }
   const hit = imageCache.get(file);
-  if (hit) return hit;
-  const b64 = (await fsp.readFile(file)).toString('base64');
-  if (imageCache.size > 64) imageCache.delete(imageCache.keys().next().value!);
-  imageCache.set(file, b64);
+  if (hit && hit.stamp === stamp) {
+    // Most recently used last.
+    imageCache.delete(file);
+    imageCache.set(file, hit);
+    return hit.b64;
+  }
+  let b64: string;
+  try {
+    b64 = (await fsp.readFile(file)).toString('base64');
+  } catch {
+    return undefined;
+  }
+  // (Looked up again: a concurrent read of the same file may have stored it meanwhile.)
+  const prev = imageCache.get(file);
+  if (prev) {
+    imageCache.delete(file);
+    imageCacheBytes -= prev.b64.length;
+  }
+  if (b64.length <= IMAGE_CACHE_BYTES) {
+    imageCache.set(file, { stamp, b64 });
+    imageCacheBytes += b64.length;
+    for (const [k, v] of imageCache) {
+      if (imageCacheBytes <= IMAGE_CACHE_BYTES) break;
+      imageCache.delete(k);
+      imageCacheBytes -= v.b64.length;
+    }
+  }
   return b64;
 }
 
-export async function imageDataUrl(file: string, mediaType: string): Promise<string> {
-  return `data:${mediaType};base64,${await imageBase64(file)}`;
+export async function imageDataUrl(file: string, mediaType: string): Promise<string | undefined> {
+  const b64 = await imageBase64(file);
+  return b64 === undefined ? undefined : `data:${mediaType};base64,${b64}`;
+}
+
+/** What the model is told in place of an image that can no longer be read. */
+export function missingImageText(file: string): string {
+  return `[image no longer available: ${file}]`;
 }
 
 /**
@@ -115,6 +160,12 @@ export function fullUrlFetch(provider: Provider, f: typeof fetch): typeof fetch 
   }) as typeof fetch;
 }
 
+/** The error body carries an API error code (`model_not_found`): the route exists. */
+function hasApiCode(err: ProviderError): boolean {
+  const code = safeJsonParse<{ error?: { code?: unknown } }>(err.body ?? '')?.error?.code;
+  return typeof code === 'string' && code.trim() !== '';
+}
+
 /** POST a JSON body, probing URL shapes on 404/405 and remembering the one that works. */
 export async function postJson(
   req: Pick<ModelRequest, 'provider' | 'settings' | 'signal'>,
@@ -139,9 +190,11 @@ export async function postJson(
       return res;
     }
     const err = await errorFromResponse(res);
-    lastErr = err;
-    // Only a "no such route" answer justifies trying the next URL shape.
-    if (!(res.status === 404 || res.status === 405) || urls.length === 1) throw err;
+    // Only a "no such route" answer justifies trying the next URL shape. A 404 that is the API's
+    // own answer (`model_not_found`…) comes from the right URL: it is what the user must see.
+    if (!(res.status === 404 || res.status === 405) || urls.length === 1 || (res.status === 404 && hasApiCode(err))) throw err;
+    // When no shape works, the first (the documented one) says best what is wrong.
+    lastErr ??= err;
   }
   throw lastErr ?? new ProviderError('NOT_FOUND', 'Endpoint not found');
 }
@@ -151,7 +204,8 @@ export function requireKey(provider: Provider): string {
   // Local runtimes (Ollama, LM Studio) accept any token.
   try {
     const h = new URL(provider.baseUrl ?? '').hostname;
-    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return 'local';
+    // (A URL's hostname keeps the brackets of an IPv6 address.)
+    if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]') return 'local';
   } catch {
     /* fall through */
   }
@@ -163,9 +217,17 @@ export function requireBase(provider: Provider): string {
   return provider.baseUrl;
 }
 
+/** Arguments as the JSON text the transcript streams: gateways occasionally send an object instead of a string. */
+export function argsText(raw: unknown): string {
+  if (raw === undefined || raw === null) return '';
+  return typeof raw === 'string' ? raw : JSON.stringify(raw);
+}
+
 /** Parse tool-call arguments; models occasionally emit an empty string for no-arg calls. */
-export function parseArgs(raw: string | undefined | null): { args: Record<string, unknown>; ok: boolean } {
-  if (!raw || !raw.trim()) return { args: {}, ok: true };
+export function parseArgs(value: unknown): { args: Record<string, unknown>; ok: boolean } {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return { args: value as Record<string, unknown>, ok: true };
+  const raw = argsText(value);
+  if (!raw.trim()) return { args: {}, ok: true };
   try {
     const v = JSON.parse(raw);
     return v && typeof v === 'object' && !Array.isArray(v) ? { args: v as Record<string, unknown>, ok: true } : { args: { value: v }, ok: true };

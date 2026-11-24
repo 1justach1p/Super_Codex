@@ -38,35 +38,66 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, url: string, body?: unknown, raw?: { body: Blob | ArrayBuffer; type: string }): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method,
-      credentials: 'same-origin',
-      headers: raw ? { 'content-type': raw.type || 'application/octet-stream' } : body !== undefined ? { 'content-type': 'application/json' } : undefined,
-      body: raw ? raw.body : body !== undefined ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw new ApiError(0, 'NETWORK');
-  }
-  const text = await res.text();
-  let data: any = undefined;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text.slice(0, 300) };
-    }
-  }
-  if (!res.ok) throw new ApiError(res.status, data?.error ?? res.statusText, data?.code);
-  return data as T;
+/** How a message typed while the agent works goes out: into the running turn, or after it. */
+export type SendMode = 'steer' | 'queue';
+
+export interface RequestOptions {
+  /** Cancels the request; it then fails with `ApiError(0, 'ABORTED')`. */
+  signal?: AbortSignal;
+  /** Gives up after this long; it then fails with `ApiError(0, 'TIMEOUT')`. */
+  timeoutMs?: number;
 }
 
-const get = <T>(url: string) => request<T>('GET', url);
-const post = <T>(url: string, body?: unknown) => request<T>('POST', url, body ?? {});
-const patch = <T>(url: string, body: unknown) => request<T>('PATCH', url, body);
-const del = <T>(url: string) => request<T>('DELETE', url);
+async function request<T>(method: string, url: string, body?: unknown, raw?: { body: Blob | ArrayBuffer; type: string }, opts: RequestOptions = {}): Promise<T> {
+  const { signal, timeoutMs } = opts;
+  if (signal?.aborted) throw new ApiError(0, 'ABORTED');
+  const ctl = signal || timeoutMs ? new AbortController() : undefined;
+  let timedOut = false;
+  const onAbort = () => ctl?.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = timeoutMs
+    ? setTimeout(() => {
+        timedOut = true;
+        ctl?.abort();
+      }, timeoutMs)
+    : undefined;
+  // A request that did not get through: given up on (timed out), called off, or the network.
+  const failed = () => new ApiError(0, timedOut ? 'TIMEOUT' : signal?.aborted ? 'ABORTED' : 'NETWORK');
+  try {
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(url, {
+        method,
+        credentials: 'same-origin',
+        headers: raw ? { 'content-type': raw.type || 'application/octet-stream' } : body !== undefined ? { 'content-type': 'application/json' } : undefined,
+        body: raw ? raw.body : body !== undefined ? JSON.stringify(body) : undefined,
+        signal: ctl?.signal,
+      });
+      text = await res.text();
+    } catch {
+      throw failed();
+    }
+    let data: any = undefined;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { error: text.slice(0, 300) };
+      }
+    }
+    if (!res.ok) throw new ApiError(res.status, data?.error ?? res.statusText, data?.code);
+    return data as T;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+const get = <T>(url: string, opts?: RequestOptions) => request<T>('GET', url, undefined, undefined, opts);
+const post = <T>(url: string, body?: unknown, opts?: RequestOptions) => request<T>('POST', url, body ?? {}, undefined, opts);
+const patch = <T>(url: string, body: unknown, opts?: RequestOptions) => request<T>('PATCH', url, body, undefined, opts);
+const del = <T>(url: string, opts?: RequestOptions) => request<T>('DELETE', url, undefined, undefined, opts);
 const q = (params: Record<string, string | number | boolean | undefined>) => {
   const s = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') s.set(k, String(v));
@@ -108,6 +139,8 @@ export interface FileContent {
   kind: 'text' | 'image' | 'binary' | 'too_large';
   content?: string;
   mediaType?: string;
+  /** The file is not valid UTF-8: `content` shows it with replacement characters, and saving it is refused (415 `NOT_UTF8`). */
+  lossy?: boolean;
 }
 
 export const api = {
@@ -139,7 +172,8 @@ export const api = {
   thread: (id: ID) => get<ThreadSnapshot>(`/api/threads/${id}`),
   updateThread: (id: ID, p: Partial<Pick<Thread, 'title' | 'model' | 'effort' | 'permissionMode' | 'fast' | 'planMode' | 'closed'>>) => patch<Thread>(`/api/threads/${id}`, p),
   deleteThread: (id: ID) => del(`/api/threads/${id}`),
-  send: (id: ID, text: string, attachments: Attachment[] = []) => post<{ queued: boolean }>(`/api/threads/${id}/messages`, { text, attachments }),
+  /** `mode` while a turn runs: `steer` puts the message into it (the default), `queue` sends it once the turn is over. */
+  send: (id: ID, text: string, attachments: Attachment[] = [], mode: SendMode = 'steer') => post<{ queued: boolean }>(`/api/threads/${id}/messages`, { text, attachments, mode }),
   interrupt: (id: ID) => post(`/api/threads/${id}/interrupt`),
   /** Codex's `/goal edit`: a new objective for the standing goal. */
   editGoal: (id: ID, objective: string) => post(`/api/threads/${id}/goal`, { objective }),
@@ -149,6 +183,10 @@ export const api = {
   checkpoint: (id: ID, itemId: ID) => get<{ available: boolean; reason?: string; files: { path: string; action: 'restore' | 'delete' }[] }>(`/api/threads/${id}/checkpoint${q({ itemId })}`),
   restoreCode: (id: ID, itemId: ID) => post<{ restored: string[]; removed: string[]; failed: string[] }>(`/api/threads/${id}/restore`, { itemId }),
   compact: (id: ID) => post(`/api/threads/${id}/compact`),
+  /** Stop one running tool call; the turn goes on (`stopped: false`: it was over already). */
+  stopItem: (id: ID, itemId: ID) => post<{ stopped: boolean }>(`/api/threads/${id}/items/${itemId}/stop`),
+  /** Send a queued message now: into the running turn, or as the next one (`queued`: it had to stay). */
+  sendQueued: (id: ID, qid: ID) => post<{ queued: boolean }>(`/api/threads/${id}/queued/${qid}/send`),
   removeQueued: (id: ID, qid: ID) => del(`/api/threads/${id}/queued/${qid}`),
   commands: (id: ID) => get<CommandInfo[]>(`/api/threads/${id}/commands`),
   /** Commands and skills of a workspace, for its start page (no conversation yet). */
@@ -168,7 +206,8 @@ export const api = {
   findFiles: (ws: ID, query: string) => get<{ path: string; dir: boolean }[]>(`/api/ws/${ws}/files${q({ q: query })}`),
 
   gitStatus: (ws: ID) => get<GitStatus>(`/api/ws/${ws}/git/status`),
-  gitDiff: (ws: ID, path: string, staged = false) => get<{ diff: string }>(`/api/ws/${ws}/git/diff${q({ path, staged: staged ? 1 : undefined })}`),
+  /** `from`: the path the file had before a rename, so the diff is against its old content. */
+  gitDiff: (ws: ID, path: string, staged = false, from?: string) => get<{ diff: string }>(`/api/ws/${ws}/git/diff${q({ path, staged: staged ? 1 : undefined, from })}`),
   gitCommit: (ws: ID, message: string, opts: { files?: string[]; push?: boolean } = {}) => post<{ hash: string; pushed: boolean; output: string }>(`/api/ws/${ws}/git/commit`, { message, ...opts }),
   gitInit: (ws: ID) => post(`/api/ws/${ws}/git/init`),
   gitDiscard: (ws: ID, path: string) => post(`/api/ws/${ws}/git/discard`, { path }),
@@ -181,7 +220,8 @@ export const api = {
   disconnectOfficialAccount: (id: ID) => del<{ remoteRevoked: boolean }>(`/api/provider-accounts/${encodeURIComponent(id)}`),
 
   presets: () => get<ProviderPreset[]>('/api/providers/presets'),
-  createProvider: (p: Partial<Provider> & { presetId?: string }) => post<Provider>('/api/providers', p),
+  /** `copySecretsFrom`: a provider whose stored key and secret headers the new one takes (duplicating it). */
+  createProvider: (p: Partial<Provider> & { presetId?: string; copySecretsFrom?: ID }) => post<Provider>('/api/providers', p),
   updateProvider: (id: ID, p: Partial<Provider>) => patch<Provider>(`/api/providers/${id}`, p),
   deleteProvider: (id: ID) => del(`/api/providers/${id}`),
   refreshModels: (id: ID) => post<Provider>(`/api/providers/${id}/models`),
@@ -207,19 +247,30 @@ export const api = {
 };
 
 /** Live event stream with automatic reconnection. */
-export function connectEvents(clientId: string, handlers: { onEvent(ev: ServerEvent): void; onOpen(): void; onDown(): void }): () => void {
+export function connectEvents(clientId: string, handlers: { onEvent(ev: ServerEvent): void; onOpen(): void; onDown(): void; onUnauthorized?(): void }): () => void {
   let es: EventSource | null = null;
   let closed = false;
   let retry: number | undefined;
   let attempts = 0;
+  /** When the page was hidden (0 = it is visible). */
+  let hiddenAt = 0;
+  /** When the stream last said anything (an event, or the host's ping). */
+  let heardAt = 0;
+  const heard = () => {
+    heardAt = Date.now();
+  };
   const open = () => {
     if (closed) return;
+    heard();
     es = new EventSource(`/api/events?client=${encodeURIComponent(clientId)}`);
     es.onopen = () => {
+      heard();
       attempts = 0;
       handlers.onOpen();
     };
+    es.addEventListener('ping', heard);
     es.onmessage = (m) => {
+      heard();
       try {
         handlers.onEvent(JSON.parse(m.data) as ServerEvent);
       } catch {
@@ -231,24 +282,57 @@ export function connectEvents(clientId: string, handlers: { onEvent(ev: ServerEv
       es?.close();
       es = null;
       if (closed) return;
+      // A stream that keeps failing may be refused (the device was unpaired): ask, rather than
+      // retrying forever behind a stale screen.
+      if (attempts >= 2 && handlers.onUnauthorized) {
+        api.authStatus().then(
+          (s) => {
+            if (!s.authorized && !closed) handlers.onUnauthorized?.();
+          },
+          () => {},
+        );
+      }
       // Back off a little, but stay responsive: phones drop connections whenever the screen locks.
       retry = window.setTimeout(open, Math.min(8000, 500 * 2 ** attempts++));
     };
   };
   open();
-  const wake = () => {
-    if (document.visibilityState === 'visible' && !es && !closed) {
-      window.clearTimeout(retry);
-      attempts = 0;
-      open();
+  /** A fresh connection in place of the current one (which may be dead without having said so); it reloads what is on screen. */
+  const restart = () => {
+    window.clearTimeout(retry);
+    attempts = 0;
+    if (es) {
+      es.close();
+      es = null;
+      handlers.onDown();
     }
+    open();
   };
-  document.addEventListener('visibilitychange', wake);
+  // The host pings every 15 s: two and a half of those in silence and the connection is taken for dead.
+  const watchdog = window.setInterval(() => {
+    if (!closed && es && Date.now() - heardAt > 37_500) restart();
+  }, 5000);
+  const wake = () => {
+    if (closed || document.visibilityState !== 'visible') return;
+    // After a while in the background (a locked phone) the connection can be dead without having
+    // said so: start a fresh one.
+    const away = hiddenAt > 0 && Date.now() - hiddenAt > 60_000;
+    hiddenAt = 0;
+    // (Not when the watchdog has just started one.)
+    if (es && (!away || Date.now() - heardAt < 5000)) return;
+    restart();
+  };
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+    else wake();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('online', wake);
   return () => {
     closed = true;
     window.clearTimeout(retry);
-    document.removeEventListener('visibilitychange', wake);
+    window.clearInterval(watchdog);
+    document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('online', wake);
     es?.close();
   };

@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Settings } from '../../shared/types.ts';
 import { APP_ROOT } from '../paths.ts';
 import { errMessage, isWindows, which } from '../util.ts';
+import { killTree } from './native/tools/shell.ts';
 
 // Helpers shared by the engines that drive an official CLI as a child process.
 
@@ -14,6 +15,20 @@ export interface ResolvedCli {
   prefix: string[];
   /** The path the command resolved to, for display. */
   resolved: string;
+  /** A batch file run through cmd.exe (`file`), whose command line needs cmd's own quoting. */
+  viaCmd?: string;
+}
+
+/** Characters cmd.exe treats specially (the set cross-spawn escapes). */
+const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
+
+/**
+ * One argument for a batch file started through `cmd /s /c`: quoted for the program the batch
+ * runs, then caret-escaped twice (once for this command line, once more for the batch's `%*`).
+ */
+function cmdArg(arg: string): string {
+  const quoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
+  return quoted.replace(CMD_META, '^$1').replace(CMD_META, '^$1');
 }
 
 /**
@@ -57,12 +72,18 @@ export function resolveCli(command: string, extraDirs: string[] = []): ResolvedC
       /* fall through to the shell */
     }
     // Last resort: let cmd.exe interpret the shim.
-    return { file: process.env.ComSpec || 'cmd.exe', prefix: ['/d', '/s', '/c', cmdFile], resolved: cmdFile };
+    return { file: process.env.ComSpec || 'cmd.exe', prefix: ['/d', '/s', '/c', cmdFile], resolved: cmdFile, viaCmd: cmdFile };
   }
   return { file: found, prefix: [], resolved: found };
 }
 
 export function spawnCli(cli: ResolvedCli, args: string[], opts: SpawnOptions = {}): ChildProcess {
+  if (cli.viaCmd) {
+    // cmd.exe parses the command line itself: escape every part, and wrap the whole in one more
+    // pair of quotes for `/s` to strip (otherwise a path with spaces is cut at its first quote).
+    const line = [cli.viaCmd.replace(CMD_META, '^$1'), ...args.map(cmdArg)].join(' ');
+    return spawn(cli.file, ['/d', '/s', '/c', `"${line}"`], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], ...opts, windowsVerbatimArguments: true });
+  }
   return spawn(cli.file, [...cli.prefix, ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], ...opts });
 }
 
@@ -78,17 +99,22 @@ export function runCli(cli: ResolvedCli, args: string[], opts: { timeoutMs?: num
       resolve({ code: null, out: '', err: errMessage(e) });
       return;
     }
-    const timer = setTimeout(() => proc.kill(), opts.timeoutMs ?? 15_000);
+    let settled = false;
+    const done = (r: { code: number | null; out: string; err: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    // A wrapper (cmd.exe, a Node launcher) must not leave the real program running.
+    const timer = setTimeout(() => killTree(proc), opts.timeoutMs ?? 15_000);
     proc.stdout?.on('data', (d: Buffer) => (out += d.toString('utf8')));
     proc.stderr?.on('data', (d: Buffer) => (err += d.toString('utf8')));
-    proc.on('error', (e) => {
-      clearTimeout(timer);
-      resolve({ code: null, out, err: err + e.message });
-    });
-    proc.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, out, err });
-    });
+    proc.on('error', (e) => done({ code: null, out, err: err + e.message }));
+    proc.on('close', (code) => done({ code, out, err }));
+    // A child that inherited the pipes can hold them open after the process itself has gone, so
+    // 'close' may never come: give the output a moment to drain, then answer with what arrived.
+    proc.on('exit', (code) => setTimeout(() => done({ code, out, err }), 2000).unref());
   });
 }
 
@@ -219,6 +245,9 @@ export class RpcPeer {
       end(null);
     });
     proc.on('close', (code) => end(code));
+    // A child that inherited stdout can keep the pipe open after the agent itself crashed, and then
+    // 'close' never comes: let what is already in the pipe arrive, then end anyway (once).
+    proc.on('exit', (code) => setTimeout(() => end(code), 2000).unref());
     proc.stdin?.on('error', () => {});
   }
 
@@ -295,7 +324,8 @@ export class RpcPeer {
       /* already closed */
     }
     const t = setTimeout(() => {
-      if (this.proc.exitCode === null) this.proc.kill();
+      // The whole tree: through a wrapper (cmd.exe, a Node launcher) the real program is a grandchild.
+      if (this.proc.exitCode === null) killTree(this.proc);
     }, 1500);
     t.unref();
   }
@@ -305,10 +335,14 @@ export class RpcPeer {
 export function openTerminal(cli: ResolvedCli, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; title?: string } = {}): boolean {
   try {
     if (isWindows) {
-      const quoted = [cli.file, ...cli.prefix, ...args].map((a) => (/[\s&()^|<>"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
+      // Inside the window's own cmd a batch file is run as it is, not through a second cmd.exe.
+      const parts = cli.viaCmd ? [cli.viaCmd, ...args] : [cli.file, ...cli.prefix, ...args];
+      const quoted = parts.map((a) => (/[\s&()^|<>"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
       // `start` only treats its first argument as the window title when it is quoted.
       const title = `"${(opts.title ?? 'Super Codex').replace(/["%]/g, '')}"`;
-      spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'start', title, 'cmd', '/k', quoted], { cwd: opts.cwd, env: opts.env, detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
+      // A `/k` line that starts with a quote and holds more than two loses its first and last quote
+      // (two quoted paths would break); a leading `@` (echo off for that command) keeps it whole.
+      spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'start', title, 'cmd', '/k', `@${quoted}`], { cwd: opts.cwd, env: opts.env, detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
       return true;
     }
     const line = [cli.file, ...cli.prefix, ...args].map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(' ');
