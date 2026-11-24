@@ -1,0 +1,8 @@
+# Dependencies and build output
+node_modules/
+web/dist/
+server-dist/
+.server-dist-test-*/
+server-dist.old-*/
+.tmp-*/
+*.log
