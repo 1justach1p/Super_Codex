@@ -60,26 +60,129 @@ const GIT_READ_ONLY = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls
 /** Sub-commands that matter for telling what a multiplexer command does. */
 const MULTIPLEXERS = new Set(['git', 'npm', 'pnpm', 'yarn', 'bun', 'npx', 'cargo', 'go', 'docker', 'kubectl', 'pip', 'pip3', 'uv', 'poetry', 'dotnet', 'gradle', 'mvn', 'make', 'gh', 'brew', 'apt', 'apt-get', 'conda', 'python', 'python3', 'py', 'node', 'deno', 'rustup', 'composer', 'bundle', 'rake', 'flutter', 'dart']);
 
-/** Commands that must be confirmed even in full-access mode. */
+export type ShellKind = ShellInfo['kind'];
+
+/**
+ * Where a program name stands: the start of the text or of a segment, possibly behind wrappers
+ * that run what follows (`sudo`, `xargs`, `then`, `VAR=x`) and a directory (`/sbin/reboot`).
+ */
+const AT = String.raw`(?:^|[;&|({\n\r\x60]|\$\()\s*(?:(?:sudo|doas|exec|nohup|time|nice|command|builtin|busybox|env|xargs|then|do|else|!)(?:\s+-\S+)*\s+|[A-Za-z_]\w*=\S*\s+)*(?:[^\s;&|]*[\\/])?`;
+const at = (program: string, rest: string, flags = '') => new RegExp(`${AT}(?:${program})${rest}`, flags);
+
+/** Commands that must be confirmed even in full-access mode, matched where they run as a command. */
 const CATASTROPHIC: RegExp[] = [
-  /\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*(\/|~\/?|\$HOME\/?|\/\*|~\/\*|\$HOME\/\*|[a-zA-Z]:[\\/]?)(\s|$)/,
-  /\bRemove-Item\b.*-Recurse.*\s([a-zA-Z]:[\\/]?|~|\$HOME|\$env:USERPROFILE)(\s|$)/i,
-  /\b(mkfs(\.\w+)?|fdisk|diskpart|format)\s+(\/dev\/|[a-zA-Z]:)/i,
-  /\bdd\s+.*\bof=\/dev\/(sd|nvme|hd|disk)/,
+  at('rm', String.raw`\s+(?:-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(?:-[a-zA-Z]+\s+)*(?:\/|~\/?|\$HOME\/?|\/\*|~\/\*|\$HOME\/\*|[a-zA-Z]:[\\/]?)(?:\s|$)`),
+  at('Remove-Item', String.raw`\b[^;&|\n]*-Recurse[^;&|\n]*\s(?:[a-zA-Z]:[\\/]?|~|\$HOME|\$env:USERPROFILE)(?:\s|$)`, 'i'),
+  at(String.raw`mkfs(?:\.\w+)?|fdisk|diskpart|format`, String.raw`(?:\.(?:exe|com))?\s+(?:\/dev\/|[a-zA-Z]:)`, 'i'),
+  at('dd', String.raw`\s[^;&|\n]*\bof=\/dev\/(?:sd|nvme|hd|disk)`),
   /:\(\)\s*\{\s*:\|:&\s*\}/,
-  /\b(shutdown|reboot|halt|poweroff)\b/,
-  /\bRestart-Computer\b|\bStop-Computer\b/i,
-  /\bgit\s+push\b.*\s(--force|-f)\b.*\b(main|master)\b/,
-  /\bgit\s+push\b.*\b(main|master)\b.*\s(--force|-f)\b/,
-  /\b(del|rd|rmdir)\s+\/[sS]\b.*\s[a-zA-Z]:\\?(\s|$)/,
-  /\breg\s+delete\s+HK(LM|CR)\b/i,
+  // Not followed by what makes the word a name in code (`halt = True`, `shutdown()`).
+  at('shutdown|reboot|halt|poweroff', String.raw`(?:\.exe)?(?=$|[\s;&|)\x60])(?!\s*[=(:.,\[])`, 'i'),
+  at('systemctl', String.raw`\s+(?:-\S+\s+)*(?:reboot|poweroff|halt|kexec)\b`),
+  at('Restart-Computer|Stop-Computer', String.raw`\b`, 'i'),
+  at('git', String.raw`\s[^;&|\n]*\bpush\b[^;&|\n]*\s(?:--force|-f)\b[^;&|\n]*\b(?:main|master)\b`),
+  at('git', String.raw`\s[^;&|\n]*\bpush\b[^;&|\n]*\b(?:main|master)\b[^;&|\n]*\s(?:--force|-f)\b`),
+  at('del|erase|rd|rmdir', String.raw`(?:\.exe)?\s+\/s\b[^;&|\n]*\s[a-zA-Z]:\\?(?:\s|$)`, 'i'),
+  at('reg', String.raw`(?:\.exe)?\s+delete\s+HK(?:LM|CR)\b`, 'i'),
 ];
 
-export function isCatastrophic(command: string): boolean {
-  return CATASTROPHIC.some((re) => re.test(command));
+/** What, written just before a quoted string, makes that string a command line or a script that gets run. */
+const RUNS_QUOTED: RegExp[] = [
+  /\b(?:ba|z|da|k|fi)?sh(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s*$/i,
+  /\bsu\s+(?:\S+\s+)*-c\s*$/i,
+  /\b(?:pwsh|powershell)(?:\.exe)?\s+(?:\S+\s+)*$/i,
+  /\bcmd(?:\.exe)?\s+(?:\/\w+\s+)*\/[ck]\s*$/i,
+  /\b(?:eval|iex|invoke-expression|wsl|ssh|watch)(?:\.exe)?\s+(?:\S+\s+)*$/i,
+  /\b(?:python[\d.]*|py|node|deno|bun|ruby|perl|php)(?:\.exe)?\s+(?:-\S+\s+)*-[a-zA-Z]*[ce]\s*$/i,
+  /\b(?:system|popen|Popen|run|call|check_call|check_output|getoutput|getstatusoutput|exec|execSync|execFile|execFileSync|spawn|spawnSync|shell_exec|passthru)\s*\(\s*\[?\s*$/,
+];
+/** A command that reads the script it runs from a heredoc. */
+const RUNS_HEREDOC = /\b(?:(?:ba|z|da|k|fi)?sh|su|sudo|ssh|wsl|pwsh|powershell|python[\d.]*|py|node|deno|bun|ruby|perl|php)(?:\.exe)?\b/i;
+
+/**
+ * The texts of a command line that the shell (or a program it starts) runs as commands: the line
+ * with its quoted strings and heredocs blanked out, plus, read the same way, the strings and
+ * heredocs that are themselves run (`bash -c "…"`, `ssh host '…'`, `os.system('…')`, `"$(…)"`).
+ * A line whose quoting cannot be read is returned whole, with every quote read as a command start.
+ */
+function commandTexts(text: string, shell?: ShellKind, depth = 0): string[] {
+  const strict = [text.replace(/['"]/g, '\n')];
+  if (depth > 4) return strict;
+  const posix = shell === 'bash' || shell === 'sh' || shell === undefined;
+  const ps = shell === 'powershell' || shell === undefined;
+  const nested: string[] = [];
+  const heredocs: { end: string; strip: boolean; runs: boolean }[] = [];
+  let bare = '';
+  /** Where the current segment starts in `bare`. */
+  let seg = 0;
+  const quoted = (content: string, double: boolean) => {
+    if (RUNS_QUOTED.some((re) => re.test(bare.slice(seg)))) nested.push(...commandTexts(content, undefined, depth + 1));
+    // A command substitution runs inside double quotes.
+    else if (double && /\$\(|`/.test(content)) nested.push(...commandTexts(content, shell, depth + 1));
+    // A plain word (`"$HOME"`, `'C:\'`) stays an argument; anything longer is data.
+    bare += /^[^\s;&|(){}<>`]*$/.test(content) ? content : '_';
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const next = text[i + 1] ?? '';
+    if (c === '\n' && heredocs.length) {
+      bare += c;
+      i++;
+      for (const h of heredocs) {
+        let body = '';
+        while (i < text.length) {
+          const nl = text.indexOf('\n', i);
+          const end = nl < 0 ? text.length : nl;
+          const line = text.slice(i, end).replace(/\r$/, '');
+          i = end + 1;
+          if ((h.strip ? line.replace(/^\t+/, '') : line) === h.end) break;
+          body += `${line}\n`;
+        }
+        if (h.runs) nested.push(...commandTexts(body, undefined, depth + 1));
+      }
+      heredocs.length = 0;
+      seg = bare.length;
+      i--;
+    } else if (ps && c === '@' && (next === "'" || next === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2))) {
+      // PowerShell here-string: runs to a line starting with the closing quote and `@`.
+      const close = text.indexOf(`\n${next}@`, i + 2);
+      if (close < 0) return strict;
+      quoted(text.slice(i + 2, close), next === '"');
+      i = close + 2;
+    } else if (c === '"' || (c === "'" && shell !== 'cmd')) {
+      let content = '';
+      let j = i + 1;
+      for (; j < text.length && text[j] !== c; j++) {
+        if (c === '"' && ((text[j] === '\\' && posix) || (text[j] === '`' && ps))) j++;
+        content += text[j] ?? '';
+      }
+      if (j >= text.length) return strict;
+      quoted(content, c === '"');
+      i = j;
+    } else if (c === '\\' && posix) {
+      bare += c + next;
+      i++;
+    } else if (c === '<' && next === '<' && posix && text[i + 2] !== '<') {
+      const m = /^<<(-?)[ \t]*(['"]?)([^\s'"<>;&|()]+)\2/.exec(text.slice(i));
+      if (!m) {
+        bare += c;
+        continue;
+      }
+      heredocs.push({ end: m[3], strip: m[1] === '-', runs: RUNS_HEREDOC.test(bare.slice(seg)) });
+      bare += ' ';
+      i += m[0].length - 1;
+    } else {
+      bare += c;
+      if (/[;&|\n\r]/.test(c)) seg = bare.length;
+    }
+  }
+  return [bare, ...nested];
 }
 
-export type ShellKind = ShellInfo['kind'];
+/** `shell`: the shell that runs the line, which decides how its quotes read (unknown: every reading). */
+export function isCatastrophic(command: string, shell?: ShellKind): boolean {
+  return commandTexts(command, shell).some((t) => CATASTROPHIC.some((re) => re.test(t)));
+}
 
 /** A PowerShell script block that only looks at values (`{ $_.Length -gt 1 }`): nothing in it can run a command. */
 function plainScriptBlock(body: string): boolean {
@@ -314,7 +417,7 @@ export interface CommandAnalysis {
 /** `shell`: the shell that will run the line, which decides how its quotes read (unknown: the strictest reading). */
 export function analyzeCommand(command: string, shell?: ShellKind): CommandAnalysis {
   const segs = splitSegments(command, shell);
-  const catastrophic = isCatastrophic(command);
+  const catastrophic = isCatastrophic(command, shell);
   if (!segs) return { readOnly: false, prefixes: [], catastrophic };
   const changing = segs.filter((s) => !segmentIsReadOnly(s));
   // A remembered prefix never covers a command whose environment can change what it runs, and

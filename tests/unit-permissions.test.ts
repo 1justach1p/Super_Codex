@@ -112,6 +112,25 @@ test('analyzeCommand: ordinary destructive-looking commands are not catastrophic
   }
 });
 
+test('isCatastrophic: dangerous words in data, patterns, comments and code names are not commands', () => {
+  const deploy = String.raw`grep -inE 'argparse|default=|systemctl|service' reward_client/deploy_linux.py | tail -95; printf '\n--- previous shutdown receipt metadata ---\n'; python -c 'import json; from pathlib import Path; print(json.loads(Path("logs/server-stopped.json").read_text()))'`;
+  const pyHeredoc = "python - <<'PY'\nhalt = True\ndef shutdown():\n    pass\nprint('shutdown done; reboot later')\nPY";
+  for (const c of [deploy, pyHeredoc, "grep -E 'reboot|shutdown' log.txt", 'rg "systemctl reboot" docs', 'echo "rm -rf /"', "git log --grep='push --force main'", "cat > notes.md <<'EOF'\nreboot the server\nEOF", 'grep -n halt a.py # reboot later']) {
+    assert.equal(isCatastrophic(c, 'bash'), false, c);
+    assert.equal(isCatastrophic(c), false, c);
+  }
+  assert.equal(decide(input({ mode: 'full', access: 'shell', command: deploy, shell: 'bash' })).verdict, 'allow');
+});
+
+test('isCatastrophic: commands run through a shell, an interpreter or a wrapper are still caught', () => {
+  const pyHeredoc = "python - <<'PY'\nimport os\nos.system('shutdown /s /t 0')\nPY";
+  for (const c of ['bash -lc "rm -rf /"', "ssh host 'sudo reboot'", 'powershell -NoProfile -Command "Restart-Computer -Force"', pyHeredoc, "python3 -c \"import subprocess; subprocess.run(['reboot'])\"", 'echo "$(reboot)"', 'sudo systemctl reboot', '/sbin/reboot', "bash <<'EOF'\nrm -rf ~\nEOF", 'ls; shutdown.exe /s /t 0', 'if x; then reboot; fi', 'echo hi && rm -rf "$HOME"', 'xargs -0 rm -rf /', 'echo "unbalanced; reboot']) {
+    assert.equal(isCatastrophic(c, 'bash'), true, c);
+    assert.equal(isCatastrophic(c), true, c);
+  }
+  assert.equal(isCatastrophic('cmd /c "rd /s /q C:\\"', 'powershell'), true);
+});
+
 test('analyzeCommand: catastrophic is detected even when the line contains a substitution', () => {
   const a = analyzeCommand('echo $(date); rm -rf /');
   assert.equal(a.catastrophic, true);
