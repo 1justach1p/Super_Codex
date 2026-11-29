@@ -34,8 +34,11 @@ const quiet = argv.includes('--quiet');
 // Taken before building: a file edited while the build runs must make the build count as stale.
 const sources = sourceHash(ROOT);
 
-/** Never built in: optional packages that hold other vendors' programs, found at run time. */
-const OPTIONAL = ['@anthropic-ai/claude-agent-sdk', '@openai/codex'];
+/**
+ * Never built in, found at run time: optional packages that hold other vendors' programs, and
+ * sharp, which loads a native image library of its own.
+ */
+const OPTIONAL = ['@anthropic-ai/claude-agent-sdk', '@openai/codex', 'sharp'];
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const deps = Object.keys(pkg.dependencies ?? {});
 const isExternal = (id) => {

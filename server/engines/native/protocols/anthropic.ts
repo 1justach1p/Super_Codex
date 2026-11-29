@@ -1,9 +1,10 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import type { ModelInfo, Provider, Settings } from '../../../../shared/types.ts';
+import { MANY_IMAGES, MANY_IMAGES_MAX_SIDE, oversizedImageText } from '../../../images.ts';
 import { OUT_OF_CREDIT, ProviderError, apiTrace, dispatcherFor, fetchWith } from '../../../net.ts';
 import { bareModelId, detectFamily } from '../../../providers/models.ts';
-import { abortError, errMessage } from '../../../util.ts';
-import { effectiveEffort, fullUrlFetch, imageBase64, missingImageText, providerHeaders, requireBase, requireKey } from './common.ts';
+import { Semaphore, abortError, errMessage } from '../../../util.ts';
+import { claudeImage, effectiveEffort, fullUrlFetch, imageBase64, missingImageText, providerHeaders, requireBase, requireKey } from './common.ts';
 import type { AnthropicDialect } from './dialects.ts';
 import { anthropicDialect, bareId, mapEffort, sameFamily, sanitizeSchema } from './dialects.ts';
 import { officialBearer } from './official.ts';
@@ -137,14 +138,45 @@ export function toolUseId(id: string): string {
   return `${id.replace(/[^a-zA-Z0-9_-]/g, '_')}_${h.toString(36)}`;
 }
 
-async function imageBlock(path: string, mediaType: string): Promise<Anthropic.ImageBlockParam | Anthropic.TextBlockParam> {
-  const data = await imageBase64(path);
-  return data === undefined ? { type: 'text', text: missingImageText(path) } : { type: 'image', source: { type: 'base64', media_type: mediaType as 'image/png', data } };
+type Picture = { b64: string; mediaType: string; width?: number; height?: number };
+
+/**
+ * Every picture the history refers to, read once, and how to put each in the request. Claude gets
+ * them shrunk to what it reads (images.ts). Should that not have been possible (sharp missing), a
+ * picture the API would refuse because the request carries more than MANY_IMAGES is described in
+ * words instead, so the thread can go on; other models get every picture as it is.
+ */
+async function pictures(history: ModelRequest['history'], claude: boolean): Promise<(path: string) => Anthropic.ImageBlockParam | Anthropic.TextBlockParam> {
+  const refs: { path: string; mediaType: string }[] = [];
+  for (const msg of history) {
+    if (msg.role === 'user') for (const p of msg.parts) if (p.t === 'image') refs.push(p);
+    if (msg.role === 'tool') refs.push(...(msg.images ?? []));
+  }
+  const files = new Map(refs.map((r) => [r.path, r.mediaType]));
+  const gate = new Semaphore(4);
+  const loaded = await Promise.all(
+    [...files].map(([path, mediaType]) =>
+      gate.run(async (): Promise<[string, Picture | undefined]> => {
+        if (claude) return [path, await claudeImage(path, mediaType)];
+        const b64 = await imageBase64(path);
+        return [path, b64 === undefined ? undefined : { b64, mediaType }];
+      }),
+    ),
+  );
+  const pics = new Map(loaded);
+  const many = claude && refs.filter((r) => pics.get(r.path)).length > MANY_IMAGES;
+  return (path) => {
+    const pic = pics.get(path);
+    if (!pic) return { type: 'text', text: missingImageText(path) };
+    if (many && pic.width && pic.height && Math.max(pic.width, pic.height) > MANY_IMAGES_MAX_SIDE) return { type: 'text', text: oversizedImageText(path, pic.width, pic.height) };
+    return { type: 'image', source: { type: 'base64', media_type: pic.mediaType as 'image/png', data: pic.b64 } };
+  };
 }
 
 async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[]> {
   const out: Anthropic.MessageParam[] = [];
   const family = req.model.family ?? detectFamily(bareId(req.model.id));
+  const imageBlock = await pictures(req.history, family === 'claude');
   const push = (role: 'user' | 'assistant', blocks: Anthropic.ContentBlockParam[]) => {
     if (!blocks.length) return;
     const last = out[out.length - 1];
@@ -159,7 +191,7 @@ async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[
         if (p.t === 'text') {
           if (p.text) blocks.push({ type: 'text', text: p.text });
         } else {
-          blocks.push(await imageBlock(p.path, p.mediaType));
+          blocks.push(imageBlock(p.path));
         }
       }
       push('user', blocks);
@@ -184,7 +216,7 @@ async function buildMessages(req: ModelRequest): Promise<Anthropic.MessageParam[
       let content: Anthropic.ToolResultBlockParam['content'] = msg.output || '(no output)';
       if (msg.images?.length) {
         const parts: Anthropic.ContentBlockParam[] = [{ type: 'text', text: msg.output || '(no output)' }];
-        for (const im of msg.images) parts.push(await imageBlock(im.path, im.mediaType));
+        for (const im of msg.images) parts.push(imageBlock(im.path));
         content = parts as Anthropic.ToolResultBlockParam['content'];
       }
       push('user', [{ type: 'tool_result', tool_use_id: toolUseId(msg.callId), content, is_error: msg.isError || undefined }]);

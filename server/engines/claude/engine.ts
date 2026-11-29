@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { EngineStatus, ID, Item, ModelInfo, Provider, RateLimitInfo, Settings, Thread } from '../../../shared/types.ts';
 import { dataDir } from '../../paths.ts';
 import { enrichModel } from '../../providers/models.ts';
 import { CLI_DEFAULT_MODEL } from '../../providers/registry.ts';
+import { claudeImage } from '../native/protocols/common.ts';
 import type { Runtime } from '../../runtime.ts';
 import { HttpError, debounce, errMessage, expandHome, isAbort, oneLine } from '../../util.ts';
 import type { EngineController, EngineManager } from '../manager.ts';
@@ -163,11 +163,9 @@ async function userMessage(input: TurnInput, priority?: 'now' | 'next' | 'later'
   const blocks: unknown[] = [];
   for (const a of input.attachments) {
     if (a.kind !== 'image' || !a.path) continue;
-    try {
-      blocks.push({ type: 'image', source: { type: 'base64', media_type: a.mediaType, data: (await fsp.readFile(a.path)).toString('base64') } });
-    } catch {
-      text += `\n\n[image ${a.name} could not be read]`;
-    }
+    const pic = await claudeImage(a.path, a.mediaType);
+    if (pic) blocks.push({ type: 'image', source: { type: 'base64', media_type: pic.mediaType, data: pic.b64 } });
+    else text += `\n\n[image ${a.name} could not be read]`;
   }
   const content = blocks.length ? [...blocks, { type: 'text', text }] : text;
   // Typed by a person: stamped as such (unattributed input fails Claude Code's trust gates), with a

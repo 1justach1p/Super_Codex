@@ -54,4 +54,4 @@ How Gemini CLI classifies quota errors and treats empty or malformed model answe
 
 ## Runtime dependencies
 
-Installed through npm and not copied into this repository; see each package for its license: `@anthropic-ai/sdk`, `@anthropic-ai/claude-agent-sdk`, `@openai/codex`, `diff`, `qrcode`, `smol-toml`, `undici`, and for the interface `react`, `zustand`, `marked`, `highlight.js`, `lucide-react`, `electron`.
+Installed through npm and not copied into this repository; see each package for its license: `@anthropic-ai/sdk`, `@anthropic-ai/claude-agent-sdk`, `@openai/codex`, `diff`, `qrcode`, `sharp` (optional; its prebuilt package carries libvips, LGPL-3.0), `smol-toml`, `undici`, and for the interface `react`, `zustand`, `marked`, `highlight.js`, `lucide-react`, `electron`.

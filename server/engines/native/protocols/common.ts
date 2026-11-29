@@ -1,6 +1,7 @@
 import fsp from 'node:fs/promises';
 import type { Provider } from '../../../../shared/types.ts';
 import { ProviderError, dispatcherFor, errorFromResponse, hasVersionSuffix, httpRequest, joinUrl } from '../../../net.ts';
+import { CLAUDE_MAX_EDGE, shrinkImage } from '../../../images.ts';
 import { appVersion } from '../../../paths.ts';
 import { safeJsonParse } from '../../../util.ts';
 import type { ModelRequest, Quirks } from './types.ts';
@@ -24,16 +25,18 @@ export function providerHeaders(provider: Pick<Provider, 'headers' | 'options'>,
 
 /** Bytes of base64 kept for images re-sent with every request. */
 const IMAGE_CACHE_BYTES = 128 * 1024 * 1024;
-const imageCache = new Map<string, { stamp: string; b64: string }>();
+/** An image as a request carries it; `mediaType`, `width` and `height` are known for Claude's copies. */
+export type CachedImage = { b64: string; mediaType?: string; width?: number; height?: number };
+const imageCache = new Map<string, { stamp: string; image: CachedImage }>();
 let imageCacheBytes = 0;
 
 /**
- * Read an attachment as base64, cached because the same image is re-sent on every request. The
+ * Read an attachment, cached under `key` because the same image is re-sent on every request. The
  * file's size and modification time are part of the key: an image rewritten at the same path is
  * read again. Undefined when the file can no longer be read (moved or deleted since): the history
  * still refers to it, and one lost image must not make every later request of the thread fail.
  */
-export async function imageBase64(file: string): Promise<string | undefined> {
+async function cachedImage(file: string, key: string, prepare: (data: Buffer) => Promise<CachedImage>): Promise<CachedImage | undefined> {
   let stamp: string;
   try {
     const st = await fsp.stat(file);
@@ -41,35 +44,49 @@ export async function imageBase64(file: string): Promise<string | undefined> {
   } catch {
     return undefined;
   }
-  const hit = imageCache.get(file);
+  const hit = imageCache.get(key);
   if (hit && hit.stamp === stamp) {
     // Most recently used last.
-    imageCache.delete(file);
-    imageCache.set(file, hit);
-    return hit.b64;
+    imageCache.delete(key);
+    imageCache.set(key, hit);
+    return hit.image;
   }
-  let b64: string;
+  let image: CachedImage;
   try {
-    b64 = (await fsp.readFile(file)).toString('base64');
+    image = await prepare(await fsp.readFile(file));
   } catch {
     return undefined;
   }
   // (Looked up again: a concurrent read of the same file may have stored it meanwhile.)
-  const prev = imageCache.get(file);
+  const prev = imageCache.get(key);
   if (prev) {
-    imageCache.delete(file);
-    imageCacheBytes -= prev.b64.length;
+    imageCache.delete(key);
+    imageCacheBytes -= prev.image.b64.length;
   }
-  if (b64.length <= IMAGE_CACHE_BYTES) {
-    imageCache.set(file, { stamp, b64 });
-    imageCacheBytes += b64.length;
+  if (image.b64.length <= IMAGE_CACHE_BYTES) {
+    imageCache.set(key, { stamp, image });
+    imageCacheBytes += image.b64.length;
     for (const [k, v] of imageCache) {
       if (imageCacheBytes <= IMAGE_CACHE_BYTES) break;
       imageCache.delete(k);
-      imageCacheBytes -= v.b64.length;
+      imageCacheBytes -= v.image.b64.length;
     }
   }
-  return b64;
+  return image;
+}
+
+/** An attachment as base64, as it is on disk. */
+export async function imageBase64(file: string): Promise<string | undefined> {
+  return (await cachedImage(file, file, async (data) => ({ b64: data.toString('base64') })))?.b64;
+}
+
+/** An attachment as Claude is sent it: no longer on its long edge than Claude reads (see images.ts). */
+export async function claudeImage(file: string, mediaType: string): Promise<(CachedImage & { mediaType: string }) | undefined> {
+  const image = await cachedImage(file, `claude\0${file}`, async (data) => {
+    const pic = await shrinkImage(data, mediaType, CLAUDE_MAX_EDGE);
+    return { b64: pic.data.toString('base64'), mediaType: pic.mediaType, width: pic.width, height: pic.height };
+  });
+  return image && { ...image, mediaType: image.mediaType ?? mediaType };
 }
 
 export async function imageDataUrl(file: string, mediaType: string): Promise<string | undefined> {
