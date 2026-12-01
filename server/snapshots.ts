@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { ID, Workspace } from '../shared/types.ts';
 import { git } from './git.ts';
 import { dataDir } from './paths.ts';
-import { HttpError, errMessage, isInside, toPosix } from './util.ts';
+import { HttpError, errMessage, isInside, isWindows, toPosix } from './util.ts';
 
 // Workspace snapshots, so the files an agent turn changed can be put back.
 //
@@ -13,6 +13,15 @@ import { HttpError, errMessage, isInside, toPosix } from './util.ts';
 // index and its history are never touched. A snapshot is a tree object: taking one after
 // little has changed costs a directory scan, and it captures everything a turn did, whichever
 // engine ran it and whether it went through an edit tool or a shell command.
+//
+// Nothing in a snapshot repository is ever packed or pruned, so what goes into it is limited:
+//  - Links (symbolic links, NTFS junctions) are not followed. Git on Windows walks into them like
+//    folders: a junction to another drive was copied into the repository whole (tens of GB), and
+//    restoring through it would have written outside the workspace.
+//  - A file over `maxFileBytes` is left out (archives, disk images, dumps, databases: every change
+//    would store another full copy).
+//  - A repository that outgrows `maxRepoBytes` starts over, and `prune` removes the repositories
+//    of folders that are gone or that nobody has used for a long while.
 
 export interface TurnSnapshot {
   /** Tree before the turn started. */
@@ -36,6 +45,103 @@ const DEFAULT_EXCLUDES = ['node_modules/', '.venv/', 'venv/', '__pycache__/', '.
 const TAKE_BUDGET_MS = 25_000;
 /** A workspace whose snapshot takes this long is too big to snapshot on every turn. */
 const SLOW_MS = 12_000;
+/** Time allowed for reading the workspace's folders for links, for listing what is new or changed, and for sizing those files. */
+const LINK_WALK_MS = 8_000;
+const LIST_MS = 15_000;
+const SIZE_SCAN_MS = 10_000;
+/** The size of a snapshot repository is looked at on the first snapshot of a run, then on every this-many-th. */
+const SIZE_CHECK_EVERY = 20;
+const TOO_LARGE = 'the workspace is too large to snapshot on every turn';
+const MB = 1024 * 1024;
+
+function envNumber(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export interface SnapshotLimits {
+  /** A file bigger than this is left out of snapshots. */
+  maxFileBytes: number;
+  /** A snapshot repository bigger than this starts over (the checkpoints in it can no longer be restored). */
+  maxRepoBytes: number;
+}
+
+const DEFAULT_LIMITS: SnapshotLimits = {
+  maxFileBytes: envNumber('SUPER_CODEX_SNAPSHOT_MAX_FILE_MB', 32) * MB,
+  maxRepoBytes: envNumber('SUPER_CODEX_SNAPSHOT_MAX_REPO_MB', 3072) * MB,
+};
+/** A snapshot repository whose index has not changed for this long is removed by `prune`. */
+const IDLE_MS = envNumber('SUPER_CODEX_SNAPSHOT_IDLE_DAYS', 30) * 86_400_000;
+
+/** Folders that are never snapshotted (or are not the workspace's own files), so nothing looks into them. */
+const NOT_WALKED = new Set([...DEFAULT_EXCLUDES.filter((e) => e.endsWith('/')).map((e) => e.slice(0, -1).toLowerCase()), '.git', '.hg', '.svn']);
+
+/**
+ * The links (symbolic links and NTFS junctions) below `root`, as paths relative to it with forward
+ * slashes; undefined when reading the folders took longer than `budgetMs`.
+ */
+async function findLinks(root: string, budgetMs: number): Promise<string[] | undefined> {
+  const deadline = Date.now() + budgetMs;
+  const links: string[] = [];
+  let level = [''];
+  while (level.length) {
+    const next: string[] = [];
+    for (let i = 0; i < level.length; i += 32) {
+      if (Date.now() > deadline) return undefined;
+      await Promise.all(
+        level.slice(i, i + 32).map(async (rel) => {
+          const entries = await fsp.readdir(path.join(root, rel), { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+          for (const e of entries) {
+            const child = rel ? `${rel}/${e.name}` : e.name;
+            if (e.isSymbolicLink()) links.push(child);
+            else if (e.isDirectory() && !NOT_WALKED.has(e.name.toLowerCase())) next.push(child);
+          }
+        }),
+      );
+    }
+    level = next;
+  }
+  return links.sort();
+}
+
+/** `rel` as a line of an ignore file that matches exactly that path, counted from the top of the work tree. */
+function ignoreLine(rel: string): string {
+  return `/${rel.replace(/[\\*?[\]]/g, '\\$&').replace(/ +$/, (s) => s.replace(/ /g, '\\ '))}`;
+}
+
+/** The files among `files` (relative to `root`) bigger than `limit` bytes; undefined when sizing them took longer than `budgetMs`. */
+async function oversize(root: string, files: string[], limit: number, budgetMs: number): Promise<string[] | undefined> {
+  const deadline = Date.now() + budgetMs;
+  const big: string[] = [];
+  let next = 0;
+  let late = false;
+  const worker = async () => {
+    while (next < files.length && !late) {
+      const f = files[next++];
+      if (Date.now() > deadline) {
+        late = true;
+        return;
+      }
+      // A file that is gone by now was deleted since it was listed.
+      const st = await fsp.lstat(path.join(root, f)).catch(() => undefined);
+      if (st && st.size > limit) big.push(f);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(64, files.length) }, worker));
+  return late ? undefined : big.sort();
+}
+
+/** Whether `rel` runs through a link inside `root`: putting a file back there would write outside the folder. */
+async function viaLink(root: string, rel: string): Promise<boolean> {
+  let cur = root;
+  for (const part of rel.split('/')) {
+    cur = path.join(cur, part);
+    const st = await fsp.lstat(cur).catch(() => undefined);
+    if (!st) return false;
+    if (st.isSymbolicLink()) return true;
+  }
+  return false;
+}
 
 export class Snapshots {
   private disabled = new Map<ID, string>();
@@ -44,6 +150,19 @@ export class Snapshots {
   private ready = new Set<ID>();
   private chains = new Map<ID, Promise<unknown>>();
   private gitMissing = false;
+  /** Git before 2.25 has no `--pathspec-from-file`: big files cannot be left out one by one there. */
+  private noPathspecFile = false;
+  /** What each repository's ignore file holds, and which links it names (the file is only written when they change). */
+  private excludes = new Map<ID, string>();
+  private links = new Map<ID, Set<string>>();
+  private takes = new Map<ID, number>();
+  /** What was already logged for a workspace, so a turn does not repeat it. */
+  private told = new Set<string>();
+  readonly limits: SnapshotLimits;
+
+  constructor(limits: Partial<SnapshotLimits> = {}) {
+    this.limits = { ...DEFAULT_LIMITS, ...limits };
+  }
 
   private dir(ws: Workspace): string {
     return dataDir('snapshots', ws.id);
@@ -103,6 +222,69 @@ export class Snapshots {
     }
   }
 
+  private tell(ws: Workspace, key: string, message: string): void {
+    if (this.told.has(`${ws.id}:${key}`)) return;
+    this.told.add(`${ws.id}:${key}`);
+    console.log(`[snapshots] ${ws.name}: ${message}`);
+  }
+
+  /**
+   * Start the repository over when it has outgrown its limit (looked at on the first snapshot of a
+   * run, then now and then). Whether it did.
+   */
+  private async startOverIfOutgrown(ws: Workspace): Promise<boolean> {
+    const n = (this.takes.get(ws.id) ?? 0) + 1;
+    this.takes.set(ws.id, n);
+    if (n % SIZE_CHECK_EVERY !== 1) return false;
+    const r = await git(ws.path, [`--git-dir=${this.dir(ws)}`, 'count-objects', '-v'], { timeoutMs: 30_000 });
+    if (r.code !== 0) return false;
+    const kib = (key: string) => Number(new RegExp(`^${key}: (\\d+)`, 'm').exec(r.out)?.[1] ?? 0);
+    if ((kib('size') + kib('size-pack') + kib('size-garbage')) * 1024 <= this.limits.maxRepoBytes) return false;
+    console.warn(`[snapshots] ${ws.name}: the snapshot repository outgrew ${Math.round(this.limits.maxRepoBytes / MB)} MB and starts over; checkpoints taken before cannot be restored any more`);
+    this.ready.delete(ws.id);
+    this.excludes.delete(ws.id);
+    this.links.delete(ws.id);
+    await fsp.rm(this.dir(ws), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+    return true;
+  }
+
+  /**
+   * What the next snapshot must leave out: links (on Windows, where Git follows them) go into the
+   * repository's ignore file, and the files over the size limit among those that are new or
+   * changed are returned. Undefined when finding out took too long (the workspace is too big).
+   */
+  private async leaveOut(ws: Workspace): Promise<string[] | undefined> {
+    if (isWindows) {
+      const links = await findLinks(ws.path, LINK_WALK_MS);
+      if (!links) return undefined;
+      await this.writeExcludes(ws, links);
+    }
+    const listed = await this.run(ws, ['ls-files', '-z', '--others', '--modified', '--exclude-standard'], { timeoutMs: LIST_MS, maxBytes: 64_000_000 });
+    if (listed.code === null) return undefined;
+    // Cannot tell: everything is snapshotted, as it was before the limit existed.
+    if (listed.code !== 0) return [];
+    const big = await oversize(ws.path, listed.out.split('\0').filter(Boolean), this.limits.maxFileBytes, SIZE_SCAN_MS);
+    if (big?.length) this.tell(ws, 'big', `${big.length} file(s) over ${Math.round(this.limits.maxFileBytes / MB)} MB are left out of snapshots (first: ${big[0]})`);
+    return big;
+  }
+
+  private async writeExcludes(ws: Workspace, links: string[]): Promise<void> {
+    const text = `${DEFAULT_EXCLUDES.join('\n')}\n${links.length ? `# Links lead anywhere: they are not followed.\n${links.map(ignoreLine).join('\n')}\n` : ''}`;
+    if (this.excludes.get(ws.id) === text) return;
+    const info = path.join(this.dir(ws), 'info');
+    await fsp.mkdir(info, { recursive: true });
+    await fsp.writeFile(path.join(info, 'exclude'), text);
+    const known = this.links.get(ws.id);
+    const fresh = links.filter((l) => !known?.has(l));
+    // What an earlier snapshot took through a link is let go too (ignore rules do not touch tracked files).
+    for (let i = 0; i < fresh.length; i += 100) {
+      await this.run(ws, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...fresh.slice(i, i + 100).map((l) => `:(literal)${l}`)], { timeoutMs: 20_000 });
+    }
+    this.links.set(ws.id, new Set(links));
+    this.excludes.set(ws.id, text);
+    if (fresh.length) this.tell(ws, `links:${fresh.join('|')}`, `${fresh.length} link(s) are not followed by snapshots (${fresh.slice(0, 3).join(', ')}${fresh.length > 3 ? ', …' : ''})`);
+  }
+
   /**
    * Record the current state of the workspace; undefined when snapshots are unavailable for it.
    * `after`: the closing snapshot of a turn whose opening one was taken, still taken when that
@@ -111,19 +293,34 @@ export class Snapshots {
   take(ws: Workspace, opts: { after?: boolean } = {}): Promise<string | undefined> {
     return this.serial(ws.id, async () => {
       if (!(await this.init(ws, opts.after))) return undefined;
+      // Never while closing a turn: the snapshot that opened it has to stay good.
+      if (!opts.after && (await this.startOverIfOutgrown(ws)) && !(await this.init(ws))) return undefined;
       const t0 = Date.now();
-      const add = await this.run(ws, ['add', '-A', '--ignore-errors', '.'], { timeoutMs: TAKE_BUDGET_MS });
+      const skip = await this.leaveOut(ws);
+      if (!skip) {
+        this.slow.delete(ws.id);
+        this.disabled.set(ws.id, TOO_LARGE);
+        return undefined;
+      }
+      const base = ['add', '-A', '--ignore-errors'];
+      // Big files are left out with excluding pathspecs, which also keeps the ones already tracked from being added again.
+      let add = skip.length && !this.noPathspecFile ? await this.run(ws, [...base, '--pathspec-from-file=-', '--pathspec-file-nul'], { timeoutMs: TAKE_BUDGET_MS, input: ['.', ...skip.map((f) => `:(exclude,literal)${f}`)].join('\0') }) : undefined;
+      if (add && add.code !== null && add.code !== 0 && /pathspec-from-file|unknown option/i.test(add.err)) {
+        this.noPathspecFile = true;
+        add = undefined;
+      }
+      add ??= await this.run(ws, [...base, '.'], { timeoutMs: TAKE_BUDGET_MS });
       if (add.code === null) {
         await fsp.rm(path.join(this.dir(ws), 'index.lock'), { force: true }).catch(() => {});
         this.slow.delete(ws.id);
-        this.disabled.set(ws.id, 'the workspace is too large to snapshot on every turn');
+        this.disabled.set(ws.id, TOO_LARGE);
         return undefined;
       }
       const tree = await this.run(ws, ['write-tree'], { timeoutMs: 15_000 });
       if (tree.code !== 0 || !/^[0-9a-f]{40,64}$/.test(tree.out.trim())) return undefined;
       if (Date.now() - t0 > SLOW_MS && !this.disabled.has(ws.id)) {
         this.slow.add(ws.id);
-        this.disabled.set(ws.id, 'the workspace is too large to snapshot on every turn');
+        this.disabled.set(ws.id, TOO_LARGE);
       }
       return tree.out.trim();
     });
@@ -169,6 +366,8 @@ export class Snapshots {
     });
     const out: RestorePlan[] = [];
     for (const f of [...new Set(files)].sort()) {
+      // Not through a link: that would put a file back (or delete one) outside the folder.
+      if (await viaLink(ws.path, f)) continue;
       if (inTree.has(f)) out.push({ path: f, action: 'restore' });
       else if (fs.existsSync(path.join(ws.path, f))) out.push({ path: f, action: 'delete' });
     }
@@ -221,6 +420,34 @@ export class Snapshots {
     this.ready.delete(workspaceId);
     this.disabled.delete(workspaceId);
     this.slow.delete(workspaceId);
+    this.excludes.delete(workspaceId);
+    this.links.delete(workspaceId);
+    this.takes.delete(workspaceId);
     await fsp.rm(dataDir('snapshots', workspaceId), { recursive: true, force: true }).catch(() => {});
+  }
+
+  /**
+   * Remove the snapshot repositories of workspaces that are gone (`known`: the ones that exist) and
+   * of those whose repository nobody has changed for `idleMs`; the ids removed. With no workspaces
+   * at all they were not loaded, so nothing counts as gone then.
+   */
+  async prune(known: ReadonlySet<ID>, idleMs = IDLE_MS): Promise<ID[]> {
+    const root = dataDir('snapshots');
+    const names = await fsp.readdir(root).catch(() => [] as string[]);
+    const removed: ID[] = [];
+    for (const name of names) {
+      // In use in this run.
+      if (this.ready.has(name) || this.chains.has(name)) continue;
+      const dir = path.join(root, name);
+      let stale = known.size > 0 && !known.has(name);
+      if (!stale) {
+        const st = await fsp.stat(path.join(dir, 'index')).catch(() => fsp.stat(dir).catch(() => undefined));
+        stale = !!st && Date.now() - st.mtimeMs > idleMs;
+      }
+      if (!stale) continue;
+      await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+      removed.push(name);
+    }
+    return removed;
   }
 }

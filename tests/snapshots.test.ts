@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import type { Workspace } from '../shared/types.ts';
 import { NativeEngine } from '../server/engines/native/engine.ts';
 import { listModels } from '../server/engines/native/protocols/index.ts';
 import { killAllJobs } from '../server/engines/native/tools/shell.ts';
-import { ensureDataDirs, setDataHome } from '../server/paths.ts';
+import { dataDir, ensureDataDirs, setDataHome } from '../server/paths.ts';
 import { ProviderRegistry } from '../server/providers/registry.ts';
 import { Runtime } from '../server/runtime.ts';
 import { Snapshots } from '../server/snapshots.ts';
@@ -182,4 +183,138 @@ test('a turn is bracketed by snapshots; rewinding restores what it changed', asy
   } finally {
     store.updateSettings({ checkpoints: true });
   }
+});
+
+// What goes into a snapshot repository is limited, since nothing in one is ever pruned.
+
+/** The files a snapshot tree holds. */
+const treeFiles = (ws: Workspace, tree: string) =>
+  execFileSync('git', [`--git-dir=${dataDir('snapshots', ws.id)}`, 'ls-tree', '-r', '--name-only', '-z', tree], { encoding: 'utf8' })
+    .split('\0')
+    .filter(Boolean)
+    .sort();
+
+/** A link to a folder (an NTFS junction on Windows, which needs no privilege; a symlink elsewhere); the function removes it. */
+function link(target: string, at: string): () => void {
+  fs.mkdirSync(path.dirname(at), { recursive: true });
+  fs.symlinkSync(target, at, 'junction');
+  return () => fs.rmSync(at, { force: true });
+}
+
+function elsewhere(name: string): string {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'private.txt'), 'not part of the workspace');
+  return dir;
+}
+
+test('snapshots do not follow links out of the workspace', { skip: process.platform !== 'win32' && 'Git keeps links as links outside Windows' }, async () => {
+  const snaps = new Snapshots();
+  const ws = workspace('linked');
+  const outside = elsewhere('outside-1');
+  write(ws, 'a.txt', 'inside\n');
+  const undo = [link(outside, path.join(ws.path, 'portal'))];
+  try {
+    const t1 = await snaps.take(ws);
+    assert.ok(t1, snaps.reason(ws));
+    assert.deepEqual(treeFiles(ws, t1), ['a.txt']);
+    // One made later and deeper down is left out too, and changes behind a link are no change here.
+    undo.push(link(outside, path.join(ws.path, 'deep', 'er', 'portal')));
+    fs.writeFileSync(path.join(outside, 'private.txt'), 'changed');
+    const t2 = await snaps.take(ws);
+    assert.deepEqual(treeFiles(ws, t2!), ['a.txt']);
+    assert.deepEqual(await snaps.changed(ws, t1, t2!), []);
+  } finally {
+    for (const f of undo) f();
+  }
+});
+
+test('what a snapshot took through a link is let go once it is known to be one', { skip: process.platform !== 'win32' && 'Git keeps links as links outside Windows' }, async () => {
+  const snaps = new Snapshots();
+  const ws = workspace('linked-later');
+  const outside = elsewhere('outside-2');
+  write(ws, 'a.txt', 'inside\n');
+  write(ws, 'portal/real.txt', 'a real folder at first');
+  const t1 = await snaps.take(ws);
+  assert.deepEqual(treeFiles(ws, t1!), ['a.txt', 'portal/real.txt']);
+  fs.rmSync(path.join(ws.path, 'portal'), { recursive: true });
+  const undo = link(outside, path.join(ws.path, 'portal'));
+  try {
+    const t2 = await snaps.take(ws);
+    assert.deepEqual(treeFiles(ws, t2!), ['a.txt']);
+  } finally {
+    undo();
+  }
+});
+
+test('restoring never goes through a link', async () => {
+  const snaps = new Snapshots();
+  const ws = workspace('via-link');
+  const outside = elsewhere('outside-3');
+  write(ws, 'dir/inside.txt', 'v1');
+  const t1 = await snaps.take(ws);
+  // The folder is a link to somewhere else by the time it is put back.
+  fs.rmSync(path.join(ws.path, 'dir'), { recursive: true });
+  const undo = link(outside, path.join(ws.path, 'dir'));
+  try {
+    assert.deepEqual(await snaps.plan(ws, t1!, ['dir/inside.txt']), []);
+    assert.deepEqual(await snaps.restore(ws, t1!, ['dir/inside.txt']), { restored: [], removed: [], failed: [] });
+    assert.deepEqual(fs.readdirSync(outside), ['private.txt']);
+  } finally {
+    undo();
+  }
+});
+
+test('files over the size limit are left out, new ones and grown ones', async () => {
+  const snaps = new Snapshots({ maxFileBytes: 1000 });
+  const ws = workspace('big-files');
+  write(ws, 'small.txt', 'small\n');
+  write(ws, 'huge.bin', 'x'.repeat(5000));
+  write(ws, 'grows.log', 'a');
+  const t1 = await snaps.take(ws);
+  assert.deepEqual(treeFiles(ws, t1!), ['grows.log', 'small.txt']);
+  write(ws, 'grows.log', 'b'.repeat(5000));
+  write(ws, 'small.txt', 'small, edited\n');
+  const t2 = await snaps.take(ws);
+  assert.deepEqual(await snaps.changed(ws, t1!, t2!), ['small.txt'], 'the file that grew keeps its last small version');
+  write(ws, 'grows.log', 'c');
+  const t3 = await snaps.take(ws);
+  assert.deepEqual(await snaps.changed(ws, t2!, t3!), ['grows.log'], 'and is snapshotted again once it is small');
+});
+
+test('a snapshot repository that outgrew its limit starts over', async () => {
+  const ws = workspace('outgrown');
+  // Incompressible, so that the repository is a few dozen KB (Git reports its size in whole KiB).
+  write(ws, 'a.txt', randomBytes(30_000).toString('hex'));
+  const t1 = await new Snapshots().take(ws);
+  write(ws, 'a.txt', randomBytes(30_000).toString('hex'));
+  const t2 = await new Snapshots().take(ws);
+  assert.notEqual(t1, t2);
+  // A later run finds the repository over a (tiny) limit: only what is on disk now is in the new one.
+  const later = new Snapshots({ maxRepoBytes: 1024 });
+  assert.equal(await later.take(ws), t2, 'the same content makes the same tree');
+  await assert.rejects(() => later.plan(ws, t1!, ['a.txt']), /not among the snapshots/);
+  assert.deepEqual(await later.plan(ws, t2!, ['a.txt']), [{ path: 'a.txt', action: 'restore' }]);
+});
+
+test('prune removes the repositories of folders that are gone or unused for long', async () => {
+  const snaps = new Snapshots();
+  const kept = workspace('prune-kept');
+  const gone = workspace('prune-gone');
+  const idle = workspace('prune-idle');
+  for (const ws of [kept, gone, idle]) {
+    write(ws, 'a.txt', 'x');
+    assert.ok(await snaps.take(ws), snaps.reason(ws));
+  }
+  const old = new Date(Date.now() - 40 * 86_400_000);
+  fs.utimesSync(path.join(dataDir('snapshots', idle.id), 'index'), old, old);
+  // A new run: nothing is in use yet.
+  const run = new Snapshots();
+  const known = new Set([...store.workspaces.keys()].filter((id) => id !== gone.id));
+  assert.deepEqual((await run.prune(known)).sort(), [gone.id, idle.id].sort());
+  assert.equal(fs.existsSync(dataDir('snapshots', kept.id)), true);
+  assert.equal(fs.existsSync(dataDir('snapshots', gone.id)), false);
+  // No workspaces at all means they were not loaded, not that every folder is gone.
+  assert.deepEqual(await run.prune(new Set()), []);
+  assert.equal(fs.existsSync(dataDir('snapshots', kept.id)), true);
 });

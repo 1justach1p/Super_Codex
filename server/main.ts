@@ -221,6 +221,8 @@ async function main(): Promise<void> {
   const runtime = new Runtime(store, registry, usage);
   // Worktrees deleted outside the app, and those beyond the limit (after the start-up rush).
   setTimeout(() => void runtime.tidyWorktrees(), 15_000).unref();
+  // Snapshot repositories of folders that are gone or long unused.
+  setTimeout(() => void runtime.tidySnapshots(), 20_000).unref();
   const native = new NativeEngine(store);
   runtime.registerEngine(native);
 

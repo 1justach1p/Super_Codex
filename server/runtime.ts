@@ -559,6 +559,16 @@ export class Runtime {
     return this.worktrees.tidy((w) => this.workspaceBusy(w)).catch((e) => console.error('[worktree]', errMessage(e)));
   }
 
+  /** At start-up: the snapshot repositories of folders that are gone, or that nobody has used for a long while. */
+  tidySnapshots(): Promise<void> {
+    return this.snapshots
+      .prune(new Set(this.store.workspaces.keys()))
+      .then((gone) => {
+        if (gone.length) console.log(`[snapshots] removed ${gone.length} unused snapshot ${gone.length === 1 ? 'repository' : 'repositories'}`);
+      })
+      .catch((e) => console.error('[snapshots]', errMessage(e)));
+  }
+
   /** A new conversation in a new worktree of the project, with the local checkout's uncommitted changes copied in. */
   async createWorktreeSession(projectId: ID, opts: Parameters<Runtime['createSession']>[1] & { base?: string }): Promise<{ session: Session; thread: Thread }> {
     const ws = this.store.workspaces.get(projectId);
