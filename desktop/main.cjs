@@ -91,9 +91,9 @@ function uiLanguage() {
 }
 
 const TEXT = {
-  zh: { cut: '剪切', copy: '复制', paste: '粘贴', selectAll: '全选', copyLink: '复制链接', openLink: '在浏览器中打开链接', inspect: '检查元素', open: '打开 Super Codex', quit: '退出', pickFolder: '选择文件夹' },
-  fr: { cut: 'Couper', copy: 'Copier', paste: 'Coller', selectAll: 'Tout sélectionner', copyLink: 'Copier le lien', openLink: 'Ouvrir le lien dans le navigateur', inspect: 'Inspecter', open: 'Ouvrir Super Codex', quit: 'Quitter', pickFolder: 'Choisir un dossier' },
-  en: { cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select all', copyLink: 'Copy link', openLink: 'Open link in browser', inspect: 'Inspect element', open: 'Open Super Codex', quit: 'Quit', pickFolder: 'Choose a folder' },
+  zh: { cut: '剪切', copy: '复制', paste: '粘贴', selectAll: '全选', copyLink: '复制链接', openLink: '在浏览器中打开链接', inspect: '检查元素', open: '打开 Super Codex', quit: '退出', pickFolder: '选择文件夹', restartServer: '重启服务端' },
+  fr: { cut: 'Couper', copy: 'Copier', paste: 'Coller', selectAll: 'Tout sélectionner', copyLink: 'Copier le lien', openLink: 'Ouvrir le lien dans le navigateur', inspect: 'Inspecter', open: 'Ouvrir Super Codex', quit: 'Quitter', pickFolder: 'Choisir un dossier', restartServer: 'Redémarrer le serveur' },
+  en: { cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select all', copyLink: 'Copy link', openLink: 'Open link in browser', inspect: 'Inspect element', open: 'Open Super Codex', quit: 'Quit', pickFolder: 'Choose a folder', restartServer: 'Restart the server' },
 };
 const t = (key) => TEXT[uiLanguage()][key];
 
@@ -399,6 +399,8 @@ function sendShellStatus(status) {
 
 function showFailure(kind, message, log) {
   shellStatus = { state: kind, message, log: log ?? (server ? server.logTail() : '') };
+  // A server that comes back (or another one for this data) is picked up without a click.
+  watchForServer();
   if (!win || win.isDestroyed()) {
     // Sitting in the tray without a window: something the user has to know about brings one back.
     if (!parked || quitting) return;
@@ -436,6 +438,7 @@ function ensureTray() {
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: t('open'), click: show },
+        { label: t('restartServer'), click: () => void restartFromMenu() },
         { type: 'separator' },
         {
           label: t('quit'),
@@ -455,10 +458,12 @@ function ensureTray() {
 
 // ───────────── server ─────────────
 
-async function start() {
+/** `back`: the app page to show once the server is up (after a restart), instead of the start page. */
+async function start(back = '') {
   if (starting) return;
   starting = true;
-  sendShellStatus({ state: 'starting' });
+  stopWatching();
+  sendShellStatus({ state: restarting ? 'restarting' : 'starting' });
   try {
     if (URL_OVERRIDE) {
       appOrigin = originOf(URL_OVERRIDE);
@@ -489,12 +494,19 @@ async function start() {
       }
       watchServerFile();
       sendShellStatus({ state: 'connecting' });
-      if (win && !win.isDestroyed()) await win.loadURL(`${server.url}/`);
+      if (win && !win.isDestroyed()) await win.loadURL(samePageAt(back, server.url));
     }
-    if (SELFTEST_DIR) void runSelfTest();
+    // Once: the self-test restarts the server itself, which comes through here again.
+    if (SELFTEST_DIR && !selftest.started) {
+      selftest.started = true;
+      void runSelfTest();
+    }
   } catch (e) {
     showFailure('failed', String((e && e.message) || e), e && e.logTail);
-    if (SELFTEST_DIR) void selfTestFailure(e);
+    if (SELFTEST_DIR && !selftest.started) {
+      selftest.started = true;
+      void selfTestFailure(e);
+    }
   } finally {
     starting = false;
   }
@@ -502,6 +514,89 @@ async function start() {
 
 function serverArgs() {
   return SELFTEST_DIR ? selftestServerArgs() : [];
+}
+
+/** `page` (an app URL, possibly at an old address) at `base`; the start page when there is none. */
+function samePageAt(page, base) {
+  if (!page) return `${base}/`;
+  try {
+    const u = new URL(page);
+    return `${base}${u.pathname}${u.search}${u.hash}`;
+  } catch {
+    return `${base}/`;
+  }
+}
+
+let restarting = false;
+
+/**
+ * Stop the server this shell started and start it again — rebuilt first when its sources or the
+ * web UI's changed — then show the page that was open. Running turns are interrupted (the server
+ * saves its state first), as when the app is closed. A server someone else started (a terminal,
+ * another launcher) is not ours to stop.
+ * @returns {Promise<{ok: boolean, reason?: 'external' | 'override' | 'busy'}>}
+ */
+async function restartServer() {
+  if (URL_OVERRIDE) return { ok: false, reason: 'override' };
+  if (restarting || starting) return { ok: false, reason: 'busy' };
+  if (server && !server.owned) return { ok: false, reason: 'external' };
+  restarting = true;
+  try {
+    const page = win && !win.isDestroyed() ? win.webContents.getURL() : '';
+    const back = isAppUrl(page) ? page : '';
+    shellStatus = { state: 'restarting' };
+    if (win && !win.isDestroyed() && !isSplashUrl(page)) await win.loadFile(SPLASH).catch(() => {});
+    const old = server;
+    // Its exit is expected: cleared first, so it does not bring up the "stopped" page.
+    server = null;
+    if (old && old.owned && !old.exited) await old.stop();
+    await start(back);
+    return { ok: true };
+  } finally {
+    restarting = false;
+  }
+}
+
+/**
+ * While the window says the server stopped, look every couple of seconds for one that answers
+ * for this data directory (restarted from a terminal, say) and go back to the app when there is.
+ */
+let watchTimer;
+function watchForServer() {
+  stopWatching();
+  if (URL_OVERRIDE || quitting) return;
+  const home = serverHome(serverArgs());
+  let looking = false;
+  watchTimer = setInterval(async () => {
+    if (looking || quitting || starting || restarting) return;
+    if (shellStatus.state !== 'stopped' && shellStatus.state !== 'failed') return stopWatching();
+    looking = true;
+    try {
+      if ((await runningServer(home)) && (shellStatus.state === 'stopped' || shellStatus.state === 'failed')) {
+        stopWatching();
+        void start();
+      }
+    } finally {
+      looking = false;
+    }
+  }, 2000);
+}
+
+function stopWatching() {
+  clearInterval(watchTimer);
+  watchTimer = undefined;
+}
+
+/** For the tray and the app's menu: restart, and say why when that is not possible. */
+async function restartFromMenu() {
+  const r = await restartServer();
+  if (r.ok || r.reason === 'busy') return;
+  const lang = uiLanguage();
+  const message =
+    r.reason === 'external'
+      ? { zh: '这个服务端不是由桌面版启动的（例如在终端里运行的），请在启动它的地方重启。', fr: 'Ce serveur n’a pas été démarré par l’application (dans un terminal, par exemple) : redémarrez-le là où il a été lancé.', en: 'This server was not started by the desktop app (it runs in a terminal, say): restart it where it was started.' }[lang]
+      : { zh: '窗口连接的是 SUPER_CODEX_DESKTOP_URL 指定的地址，桌面版无法重启它。', fr: 'La fenêtre affiche l’adresse donnée par SUPER_CODEX_DESKTOP_URL : l’application ne peut pas la redémarrer.', en: 'The window shows the address given by SUPER_CODEX_DESKTOP_URL: the app cannot restart it.' }[lang];
+  void dialog.showMessageBox(win && !win.isDestroyed() ? win : undefined, { type: 'info', message, buttons: ['OK'] });
 }
 
 /**
@@ -587,6 +682,9 @@ ipcMain.on('sc:toggle-maximize', (e) => {
 });
 ipcMain.on('sc:close', (e) => trustedWindow(e)?.close());
 ipcMain.handle('sc:is-maximized', (e) => !!trustedWindow(e)?.isMaximized());
+ipcMain.handle('sc:restart-server', (e) => (isTrustedFrame(e.senderFrame) ? restartServer() : { ok: false, reason: 'untrusted' }));
+// Whether "Restart the server" can do anything here: only for the server this shell started.
+ipcMain.handle('sc:server-info', (e) => (isTrustedFrame(e.senderFrame) ? { owned: !!(server && server.owned), override: !!URL_OVERRIDE } : null));
 
 ipcMain.handle('sc:pick-folder', async (e, defaultPath) => {
   if (!isTrustedFrame(e.senderFrame)) return null;
@@ -696,6 +794,92 @@ function writeSelfTest(result) {
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Wait for `cond` (polled), at most `ms`; resolves to whether it held. */
+async function waitFor(cond, ms = 60_000, every = 250) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await cond()) return true;
+    await wait(every);
+  }
+  return false;
+}
+
+/** "Restart the server" from the page: a new server process, and the window back on the same page. */
+async function selfTestRestart() {
+  const r = { ok: false };
+  try {
+    const js = (code) => win.webContents.executeJavaScript(code, true);
+    await js('history.replaceState(null, "", "/#selftest-restart"); 1');
+    const before = { pid: server && server.pid, url: win.webContents.getURL() };
+    r.info = await js('window.scDesktop.serverInfo()');
+    const t0 = Date.now();
+    // Not awaited in the page: the page goes away while the server restarts.
+    void js('window.scDesktop.restartServer(); 1').catch(() => {});
+    r.sawSplash = await waitFor(() => isSplashUrl(win.webContents.getURL()), 10_000, 50);
+    r.splashText = r.sawSplash ? await js('document.getElementById("status").textContent').catch(() => '') : '';
+    r.back = await waitFor(() => !restarting && !!server && server.pid !== before.pid && isAppUrl(win.webContents.getURL()));
+    r.ms = Date.now() - t0;
+    r.newPid = server && server.pid !== before.pid;
+    r.oldGone = !!before.pid && !pidAlive(before.pid);
+    r.page = win.webContents.getURL();
+    // (Informational: the app may rewrite its own address once loaded.)
+    r.samePage = r.page.includes('selftest-restart');
+    r.ok = !!(r.info && r.info.owned && r.sawSplash && r.back && r.newPid && r.oldGone);
+  } catch (e) {
+    r.error = String((e && e.stack) || e);
+  }
+  return r;
+}
+
+/**
+ * The server goes away (killed), the window shows "stopped"; a server started for the same data
+ * from elsewhere is picked up without a click.
+ */
+async function selfTestReconnect() {
+  const r = { ok: false };
+  let other;
+  try {
+    const old = server;
+    process.kill(old.pid);
+    r.stopped = await waitFor(() => shellStatus.state === 'stopped' && isSplashUrl(win.webContents.getURL()), 20_000);
+    r.watchText = await win.webContents.executeJavaScript('document.getElementById("watching").textContent', true).catch(() => '');
+    // Started "by hand", as from a terminal: the shell did not start this one.
+    const { spawn } = require('node:child_process');
+    const { serverCommand } = require('./server-control.cjs');
+    const { node, entry } = await serverCommand();
+    const args = [entry.file, ...serverArgs()];
+    if (process.env.SUPER_CODEX_PORT) args.push('--port', process.env.SUPER_CODEX_PORT);
+    other = spawn(node.file, args, { cwd: ROOT, env: { ...process.env, ...node.env }, windowsHide: true, stdio: 'ignore' });
+    r.reconnected = await waitFor(() => !!server && !server.owned && isAppUrl(win.webContents.getURL()), 60_000, 500);
+    r.external = !!server && !server.owned;
+    // A server the shell did not start cannot be restarted from it.
+    r.restartRefused = await win.webContents.executeJavaScript('window.scDesktop.restartServer()', true).catch((e) => String(e));
+    r.ok = !!(r.stopped && r.reconnected && r.external && r.restartRefused && r.restartRefused.reason === 'external');
+  } catch (e) {
+    r.error = String((e && e.stack) || e);
+  } finally {
+    // Ours to stop after all: the test started it.
+    if (other && !other.killed) {
+      try {
+        other.stdin && other.stdin.end();
+        process.kill(other.pid);
+      } catch {
+        /* gone */
+      }
+    }
+  }
+  return r;
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function runSelfTest() {
   const out = { ok: false, switches: appliedSwitches, electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node, controls: currentControls, url: '', serverOwned: !!(server && server.owned), checks: {}, processes: [] };
   try {
@@ -797,7 +981,13 @@ async function runSelfTest() {
       c.nativeCaptureSize = await capture('capture-native.png');
       c.swapMac = await swapTo('mac');
     }
-    out.ok = c.bridgeType === 'object' && c.methods.length === 0 && c.nodeLeak === 'undefined/undefined' && c.toggledOnce && c.toggledBack && c.isMaximizedMatches && c.unsubscribed && c.minimized && c.stayedInApp && c.secondInstance.handedOver && c.secondInstance.exitCode === 0;
+    let serverChecks = true;
+    if (process.env.SUPER_CODEX_DESKTOP_SELFTEST_RESTART === '1') {
+      c.restart = await selfTestRestart();
+      c.reconnect = await selfTestReconnect();
+      serverChecks = c.restart.ok && c.reconnect.ok;
+    }
+    out.ok = serverChecks && c.bridgeType === 'object' && c.methods.length === 0 && c.nodeLeak === 'undefined/undefined' && c.toggledOnce && c.toggledBack && c.isMaximizedMatches && c.unsubscribed && c.minimized && c.stayedInApp && c.secondInstance.handedOver && c.secondInstance.exitCode === 0;
   } catch (e) {
     out.error = String((e && e.stack) || e);
   }

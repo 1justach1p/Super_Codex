@@ -4,7 +4,7 @@ import type { Locale, PermissionMode, Settings } from '../../../../shared/types.
 import { permLabel } from '../../i18n/core.ts';
 import { LOCALES, useT } from '../../i18n/index.ts';
 import { http } from '../../api.ts';
-import { actions, allModels, useProviderHints, useStore } from '../../store.ts';
+import { actions, allModels, toast, useProviderHints, useStore } from '../../store.ts';
 import { CODE_FONTS, UI_FONTS, choiceOf, fontAvailable, fontInstalled } from '../../fonts.ts';
 import type { FontChoice } from '../../fonts.ts';
 import { Button, Collapse, Dropdown, Segmented, Switch } from '../../ui.tsx';
@@ -13,6 +13,7 @@ import { cx, modelLabel, providerName } from '../../util.ts';
 import { FontPicker, familiesOf } from './FontPicker.tsx';
 import '../../i18n/worktree.ts';
 import { CommitInput, CommitTextarea, Pane, Row, Section, Stepper, isApiType, runtimeOf } from './shared.tsx';
+import { confirmOnTop } from './stack.ts';
 
 const MODES: PermissionMode[] = ['readonly', 'ask', 'auto', 'full'];
 const DEFAULT_UI_FONT = '"Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
@@ -326,8 +327,47 @@ export function GeneralTab() {
           <Row label={t('settings.desktop.tray')} desc={t('settings.desktop.tray.desc')}>
             <Switch checked={settings.desktop.closeToTray} onChange={(closeToTray) => set({ desktop: { ...settings.desktop, closeToTray } })} label={t('settings.desktop.tray')} />
           </Row>
+          {desktop.restartServer ? <RestartServerRow /> : null}
         </Section>
       ) : null}
     </Pane>
+  );
+}
+
+/**
+ * Restart the server the desktop app started (rebuilt first when its sources or the web UI's
+ * changed). A server started elsewhere (a terminal) is not the app's to restart: the button is
+ * off then, and the row says why.
+ */
+function RestartServerRow() {
+  const t = useT();
+  const desktop = window.scDesktop!;
+  const running = useStore((s) => Object.values(s.threads).filter((th) => th.status === 'running' || th.status === 'waiting').length);
+  const [owned, setOwned] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void desktop.serverInfo?.().then((info) => alive && setOwned(!!info?.owned && !info.override), () => alive && setOwned(false));
+    return () => {
+      alive = false;
+    };
+  }, [desktop]);
+  const restart = async () => {
+    const r = await desktop.restartServer!();
+    if (!r.ok && r.reason !== 'busy') toast(t('settings.desktop.restart.external'), 'warn');
+  };
+  const ask = () =>
+    confirmOnTop({
+      title: t('settings.desktop.restart.confirmTitle'),
+      message: running ? t('settings.desktop.restart.confirmRunning', { n: running }) : t('settings.desktop.restart.confirm'),
+      confirmLabel: t('settings.desktop.restart'),
+      danger: running > 0,
+      onConfirm: () => void restart(),
+    });
+  return (
+    <Row label={t('settings.desktop.server')} desc={owned === false ? t('settings.desktop.restart.external') : t('settings.desktop.server.desc')}>
+      <Button size="sm" onClick={ask} disabled={!owned}>
+        {t('settings.desktop.restart')}
+      </Button>
+    </Row>
   );
 }

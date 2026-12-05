@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('scDesktop', {
   openExternal: (url) => ipcRenderer.send('sc:open-external', String(url)),
   showInFolder: (target) => ipcRenderer.send('sc:show-in-folder', String(target)),
   setControls: (style) => ipcRenderer.send('sc:set-controls', style === 'native' ? 'native' : 'mac'),
+  restartServer: () => ipcRenderer.invoke('sc:restart-server'),
+  serverInfo: () => ipcRenderer.invoke('sc:server-info'),
 });
 
 // The shell's own start-up / error page (a local file) gets a little more: status updates and a retry button.

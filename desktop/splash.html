@@ -163,6 +163,11 @@
         word-break: break-word;
         margin-bottom: 10px;
       }
+      #watching {
+        color: var(--faint);
+        font-size: 12px;
+        margin: -4px 0 10px;
+      }
       pre {
         margin: 0;
         max-height: 34vh;
@@ -239,6 +244,7 @@
       <div class="bar"></div>
       <div id="error">
         <div id="message"></div>
+        <div id="watching"></div>
         <pre id="log"></pre>
         <div class="actions">
           <button class="primary" id="retry"></button>
@@ -252,9 +258,9 @@
         var lang = (navigator.language || 'en').toLowerCase();
         var L = lang.indexOf('zh') === 0 ? 'zh' : lang.indexOf('fr') === 0 ? 'fr' : 'en';
         var T = {
-          zh: { starting: '正在启动服务…', connecting: '正在连接…', failed: '无法启动', stopped: '服务已停止', retry: '重试', log: '打开日志', quit: '退出' },
-          fr: { starting: 'Démarrage du serveur…', connecting: 'Connexion…', failed: 'Échec du démarrage', stopped: 'Le serveur s’est arrêté', retry: 'Réessayer', log: 'Ouvrir le journal', quit: 'Quitter' },
-          en: { starting: 'Starting the server…', connecting: 'Connecting…', failed: 'Could not start', stopped: 'The server stopped', retry: 'Retry', log: 'Open log', quit: 'Quit' },
+          zh: { starting: '正在启动服务…', restarting: '正在重启服务…', connecting: '正在连接…', failed: '无法启动', stopped: '服务已停止', watching: '服务恢复后会自动重新连接。', retry: '重试', restart: '重新启动服务', log: '打开日志', quit: '退出' },
+          fr: { starting: 'Démarrage du serveur…', restarting: 'Redémarrage du serveur…', connecting: 'Connexion…', failed: 'Échec du démarrage', stopped: 'Le serveur s’est arrêté', watching: 'La fenêtre se reconnecte d’elle-même dès que le serveur répond.', retry: 'Réessayer', restart: 'Redémarrer le serveur', log: 'Ouvrir le journal', quit: 'Quitter' },
+          en: { starting: 'Starting the server…', restarting: 'Restarting the server…', connecting: 'Connecting…', failed: 'Could not start', stopped: 'The server stopped', watching: 'The window reconnects by itself as soon as the server answers.', retry: 'Retry', restart: 'Restart the server', log: 'Open log', quit: 'Quit' },
         }[L];
         document.documentElement.lang = L === 'zh' ? 'zh-CN' : L;
         var $ = function (id) {
@@ -292,7 +298,7 @@
         $('quit').onclick = function () {
           s && s.quit();
         };
-        // Called by the shell: { state: 'starting' | 'connecting' | 'failed' | 'stopped', message?, log? }
+        // Called by the shell: { state: 'starting' | 'restarting' | 'connecting' | 'failed' | 'stopped', message?, log? }
         s &&
           s.onStatus(function (st) {
             if (!st) return;
@@ -300,12 +306,15 @@
               mode('failed');
               $('status').textContent = st.state === 'stopped' ? T.stopped : T.failed;
               $('message').textContent = st.message || '';
+              $('watching').textContent = T.watching;
+              // Stopped: the button starts a new server (the shell also reconnects by itself to one that comes back).
+              $('retry').textContent = st.state === 'stopped' ? T.restart : T.retry;
               $('log').textContent = st.log || '';
               var pre = $('log');
               pre.scrollTop = pre.scrollHeight;
             } else {
               mode('busy');
-              $('status').textContent = st.state === 'connecting' ? T.connecting : T.starting;
+              $('status').textContent = st.state === 'connecting' ? T.connecting : st.state === 'restarting' ? T.restarting : T.starting;
             }
           });
       })();

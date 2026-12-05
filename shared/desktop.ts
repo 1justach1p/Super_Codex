@@ -19,6 +19,14 @@ export interface DesktopBridge {
   showInFolder(path: string): void;
   /** Tell the shell which window-button style the UI is drawing (`mac` = traffic lights drawn by the page). */
   setControls(style: 'mac' | 'native'): void;
+  /**
+   * Stop the server the shell started and start it again (rebuilt first when its sources or the
+   * web UI's changed); the window shows the start-up page meanwhile, then the same page again.
+   * Not for a server the shell did not start. Absent in older shells.
+   */
+  restartServer?(): Promise<{ ok: boolean; reason?: 'external' | 'override' | 'busy' | 'untrusted' }>;
+  /** Whether the window's server was started by the shell (only that one can be restarted from here). */
+  serverInfo?(): Promise<{ owned: boolean; override: boolean } | null>;
 }
 
 declare global {

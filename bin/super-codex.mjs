@@ -16,6 +16,7 @@ const SERVER = path.join(ROOT, 'server', 'main.ts');
 const argv = process.argv.slice(2);
 const require = createRequire(import.meta.url);
 const { serverEntry } = require('./server-entry.cjs');
+const { ensureWeb } = require('./web-entry.cjs');
 const { ALREADY_RUNNING, runningServer, serverHome } = require('../desktop/server-control.cjs');
 
 const [major, minor] = process.versions.node.split('.').map(Number);
@@ -79,6 +80,9 @@ async function runServer(args) {
   // sources otherwise. `--help` and the like never trigger a build.
   const entry = serverEntry(ROOT, { rebuild: !help });
   if (entry.note) console.error(`[super-codex] ${entry.note}`);
+  // The web UI too: an edit to it shows up after a restart, as one to the server does.
+  const web = help ? { built: false } : ensureWeb(ROOT);
+  if (web.note) console.error(`[super-codex] ${web.note}`);
   if (entry.built) {
     process.argv = [process.argv[0], entry.file, ...args];
     await import(pathToFileURL(entry.file).href);

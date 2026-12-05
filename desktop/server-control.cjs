@@ -11,6 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { serverEntryAsync } = require('../bin/server-entry.cjs');
+const { ensureWebAsync } = require('../bin/web-entry.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const IS_WIN = process.platform === 'win32';
@@ -269,11 +270,13 @@ async function serverCommand() {
   const any = await findNode(runsBuild, versions);
   let entry = { file: path.join(ROOT, 'server', 'main.ts'), built: false };
   if (any.file) {
-    try {
-      entry = await serverEntryAsync(ROOT, { node: any.file, env: any.env });
-    } catch (e) {
-      entry.note = e.message;
-    }
+    // The web UI is brought up to date alongside the server (both builds take a second or two).
+    const [server, web] = await Promise.all([
+      serverEntryAsync(ROOT, { node: any.file, env: any.env }).catch((e) => ({ ...entry, note: e.message })),
+      ensureWebAsync(ROOT, { node: any.file, env: any.env }),
+    ]);
+    entry = server;
+    if (web.note) entry.note = [entry.note, web.note].filter(Boolean).join('; ');
   }
   if (entry.built) return { node: any, entry };
   return { node: await findNode(runsTypeScript, versions), entry };
