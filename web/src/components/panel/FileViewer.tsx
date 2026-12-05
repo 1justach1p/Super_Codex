@@ -65,7 +65,7 @@ function insertText(ta: HTMLTextAreaElement, text: string): void {
 
 const OVERSCAN = 40;
 
-const CodeView = memo(function CodeView({ text, lang }: { text: string; lang: string }) {
+export const CodeView = memo(function CodeView({ text, lang }: { text: string; lang: string }) {
   const { html, cols } = useMemo(() => {
     let src = lf(text);
     if (src.endsWith('\n')) src = src.slice(0, -1);

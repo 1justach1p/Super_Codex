@@ -17,6 +17,12 @@ export interface DesktopBridge {
   openExternal(url: string): void;
   /** Reveal a file or folder in the system file manager. */
   showInFolder(path: string): void;
+  /**
+   * Open a file with the app the system has for it. Resolves to '' when it opened, else why not
+   * ('missing', 'runnable' for programs and scripts, which are never opened from the page, or the
+   * system's message). Absent in older shells.
+   */
+  openPath?(path: string): Promise<string>;
   /** Tell the shell which window-button style the UI is drawing (`mac` = traffic lights drawn by the page). */
   setControls(style: 'mac' | 'native'): void;
   /**

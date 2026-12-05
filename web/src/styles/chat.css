@@ -423,6 +423,64 @@
 .attach-chip .attach-x:hover {
   color: var(--text);
 }
+/* A file chip opens the file (click) or its menu (right-click). */
+.file-chip {
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+.file-chip:hover {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+.file-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.file-chip .fglyph {
+  flex: none;
+}
+
+/* ───────────── file preview (an attachment, a file an answer links to) ───────────── */
+.modal.fp-modal {
+  width: min(960px, 100%);
+  height: min(82vh, 900px);
+  max-height: min(82vh, 900px);
+}
+.fp-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fp-title .fglyph {
+  flex: none;
+}
+.fp-size {
+  flex: none;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+.fp-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+.fp-body > .empty {
+  flex: 1 1 auto;
+}
+.fp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.md a.md-filelink {
+  cursor: pointer;
+}
 
 /* ───────────── Markdown ───────────── */
 .md {
@@ -1053,6 +1111,10 @@
 }
 .todo-row.in_progress svg {
   color: var(--accent);
+}
+/* A stopped or failed turn: the step it was on stays open, but nothing works on it any more. */
+.todo.ended .todo-row.in_progress svg {
+  color: var(--text-3);
 }
 .spin {
   animation: spin 1s linear infinite;

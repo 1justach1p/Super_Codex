@@ -203,6 +203,8 @@ export const api = {
   saveFile: (ws: ID, path: string, content: string, mtime?: number) => request<{ mtime: number }>('PUT', `/api/ws/${ws}/file`, { path, content, mtime }),
   fsOp: (ws: ID, op: { op: 'create'; path: string; dir?: boolean } | { op: 'rename'; from: string; to: string } | { op: 'delete'; path: string }) => post(`/api/ws/${ws}/fs`, op),
   rawUrl: (ws: ID, path: string) => `/api/ws/${ws}/raw${q({ path })}`,
+  /** A file referred to by its path on the host (an attachment, a link in an answer); `ws` resolves a relative path. */
+  hostFile: (path: string, ws?: ID) => get<FileContent>(`/api/hostfile${q({ path, ws })}`),
   findFiles: (ws: ID, query: string) => get<{ path: string; dir: boolean }[]>(`/api/ws/${ws}/files${q({ q: query })}`),
 
   gitStatus: (ws: ID) => get<GitStatus>(`/api/ws/${ws}/git/status`),

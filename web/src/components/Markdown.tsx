@@ -3,18 +3,20 @@ import { marked } from 'marked';
 import type { Token, Tokens } from 'marked';
 import { memo, useMemo } from 'react';
 import type { ReactNode } from 'react';
+import { isFileHref } from '../filepath.ts';
 import { highlight, resolveLang } from '../highlight.ts';
 import { useT } from '../i18n/index.ts';
-import { actions } from '../store.ts';
 import { useCopy } from '../ui.tsx';
 import { cx } from '../util.ts';
-import { MediaEmbed, mediaKind } from './Media.tsx';
+import { FileLink } from './FileRef.tsx';
+import { MediaEmbed, isHostPath, mediaKind } from './Media.tsx';
 
 // Markdown is rendered from marked's token tree straight to React elements — no HTML strings
 // are injected (except highlighted code, which is escaped by the highlighter), so model
 // output can never smuggle markup into the page.
 
 const SAFE_URL = /^(https?:|mailto:|#)/i;
+
 /** Inline code that looks like a file reference (`src/app.ts`, `server/main.ts:42`). */
 const FILE_REF = /^(?!https?:)(?:\.{0,2}[\\/])?[\w@.\-]+(?:[\\/][\w@.\-]+)*\.[A-Za-z0-9]{1,10}(?::\d+(?:[-:]\d+)?)?$/;
 
@@ -71,11 +73,10 @@ function inline(tokens: Token[] | undefined, keyPrefix = ''): ReactNode[] {
         // The code as written (marked leaves escaping to its renderer): `&lt;` stays `&lt;`.
         const text = (tok as Tokens.Codespan).text;
         if (FILE_REF.test(text) && text.length < 200) {
-          const file = text.replace(/:\d+(?:[-:]\d+)?$/, '');
           out.push(
-            <code key={key} className="md-fileref" role="link" tabIndex={0} onClick={() => actions.openFile(file.replace(/\\/g, '/'))} onKeyDown={(e) => e.key === 'Enter' && actions.openFile(file.replace(/\\/g, '/'))}>
+            <FileLink key={key} href={text} code>
               {text}
-            </code>,
+            </FileLink>,
           );
         } else out.push(<code key={key}>{text}</code>);
         break;
@@ -90,6 +91,15 @@ function inline(tokens: Token[] | undefined, keyPrefix = ''): ReactNode[] {
         const media = mediaKind(l.href);
         if (media === 'audio' || media === 'video') {
           out.push(<MediaEmbed key={key} href={l.href} alt={l.text} kind={media} />);
+          break;
+        }
+        // A file on the host (`[a.ts](src/a.ts:12)`, `[x](I:/…/x.md)`): opened here, as Claude Code does.
+        if (isHostPath(l.href) && isFileHref(l.href)) {
+          out.push(
+            <FileLink key={key} href={l.href}>
+              {children}
+            </FileLink>,
+          );
           break;
         }
         if (SAFE_URL.test(l.href)) {

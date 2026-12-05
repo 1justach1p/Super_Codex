@@ -7,6 +7,7 @@ import {
   CircleAlert,
   CircleCheck,
   CircleDashed,
+  CircleDot,
   CircleHelp,
   Copy,
   Eye,
@@ -51,6 +52,7 @@ import { Markdown } from './Markdown.tsx';
 import { ImageViewer } from './Media.tsx';
 import { QuestionCard, QuestionSummary } from './Questions.tsx';
 import { SelectionReply } from './SelectionReply.tsx';
+import { FileChip } from './FileRef.tsx';
 import { FindBar } from './FindBar.tsx';
 
 const TOOL_ICON: Record<ToolKind, LucideIcon> = {
@@ -373,7 +375,7 @@ function isLongMessage(text: string): boolean {
 const UserBubble = memo(function UserBubble({ item, thread }: { item: UserItem; thread: Thread }) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
+  const [viewing, setViewing] = useState<{ url: string; name: string; path?: string } | null>(null);
   const long = useMemo(() => isLongMessage(item.text), [item.text]);
   return (
     <div className="msg-user" data-item={item.id}>
@@ -382,19 +384,16 @@ const UserBubble = memo(function UserBubble({ item, thread }: { item: UserItem; 
           <div className="attach-row end">
             {item.attachments.map((a) =>
               a.kind === 'image' && a.url ? (
-                <button key={a.id} type="button" className="attach-thumb" title={a.name} onClick={() => setViewing({ url: a.url!, name: a.name })}>
+                <button key={a.id} type="button" className="attach-thumb" title={a.path ?? a.name} onClick={() => setViewing({ url: a.url!, name: a.name, path: a.path })}>
                   <img src={a.url} alt={a.name} loading="lazy" />
                 </button>
               ) : (
-                <span key={a.id} className="attach-chip">
-                  <FileText size={13} strokeWidth={1.7} />
-                  <span className="ellipsis">{a.name}</span>
-                </span>
+                <FileChip key={a.id} file={{ path: a.path ?? '', name: a.name, url: a.url, size: a.size }} />
               ),
             )}
           </div>
         ) : null}
-        {viewing ? <ImageViewer src={viewing.url} name={viewing.name} onClose={() => setViewing(null)} /> : null}
+        {viewing ? <ImageViewer src={viewing.url} name={viewing.name} path={viewing.path} onClose={() => setViewing(null)} /> : null}
         {item.text ? (
           <div className={cx('bubble', long && !open && 'clamped')}>
             <MessageBody text={item.text} />
@@ -654,20 +653,32 @@ function relPath(p: string): string {
   return norm;
 }
 
-const TodoCard = memo(function TodoCard({ item }: { item: TodoItem }) {
-  const done = item.todos.filter((x) => x.status === 'completed').length;
+/**
+ * The turn's plan, as Claude Code shows it: one card under the latest thing in the turn, not
+ * where the plan was first written. When the turn ends normally the step still in progress is
+ * checked off; a stopped or failed turn leaves it unchecked and no longer spinning.
+ */
+const TodoCard = memo(function TodoCard({ item, end }: { item: TodoItem; end?: TurnEndItem }) {
+  const todos = item.todos.map((x) => (x.status === 'in_progress' && end?.status === 'completed' ? { ...x, status: 'completed' as const } : x));
+  const done = todos.filter((x) => x.status === 'completed').length;
   return (
-    <div className="todo" data-item={item.id}>
+    <div className={cx('todo', end && 'ended')} data-item={item.id}>
       <div className="todo-head">
         <ListChecks size={14} strokeWidth={1.7} />
         <span className="tnum">
-          {done}/{item.todos.length}
+          {done}/{todos.length}
         </span>
         {item.explanation ? <span className="dim ellipsis">{item.explanation}</span> : null}
       </div>
-      {item.todos.map((x, i) => (
+      {todos.map((x, i) => (
         <div key={i} className={cx('todo-row', x.status)}>
-          {x.status === 'completed' ? <CircleCheck size={14} strokeWidth={1.8} /> : x.status === 'in_progress' ? <LoaderCircle className="spin" size={14} strokeWidth={1.8} /> : <CircleDashed size={14} strokeWidth={1.6} />}
+          {x.status === 'completed' ? (
+            <CircleCheck size={14} strokeWidth={1.8} />
+          ) : x.status === 'in_progress' ? (
+            end ? <CircleDot size={14} strokeWidth={1.8} /> : <LoaderCircle className="spin" size={14} strokeWidth={1.8} />
+          ) : (
+            <CircleDashed size={14} strokeWidth={1.6} />
+          )}
           <span>{x.text}</span>
         </div>
       ))}
@@ -866,8 +877,6 @@ function renderItem(it: Item, thread: Thread) {
       return <ReasoningRow key={it.id} item={it} />;
     case 'tool':
       return <ToolRow key={it.id} item={it} thread={thread} />;
-    case 'todo':
-      return <TodoCard key={it.id} item={it} />;
     case 'notice':
       return <NoticeRow key={it.id} item={it} />;
     case 'compaction':
@@ -966,13 +975,15 @@ const ToolGroup = memo(function ToolGroup({ items, done, thread }: { items: Acti
 });
 
 const TurnView = memo(function TurnView({ turn, thread, showReasoning }: { turn: Turn; thread: Thread; showReasoning: boolean }) {
-  // Only the newest plan of a turn is shown in full; earlier snapshots would just repeat it.
-  const lastTodo = [...turn.items].reverse().find((x) => x.type === 'todo');
-  const seq = turn.items.filter((x) => (x.type !== 'todo' || x === lastTodo) && (showReasoning || x.type !== 'reasoning'));
+  // Only the newest plan of a turn is shown (earlier snapshots would just repeat it), and it sits
+  // under the latest thing in the turn — the reader follows it there, not back where it began.
+  const lastTodo = [...turn.items].reverse().find((x): x is TodoItem => x.type === 'todo');
+  const seq = turn.items.filter((x) => x.type !== 'todo' && (showReasoning || x.type !== 'reasoning'));
   const segs = segment(seq, !!turn.end);
   return (
     <div className="turn">
       {segs.map((s) => (s.kind === 'rule' ? <div key={s.id} className="turn-rule" /> : s.kind === 'group' ? <ToolGroup key={s.id} items={s.items} done={s.done} thread={thread} /> : renderItem(s.item, thread)))}
+      {lastTodo ? <TodoCard item={lastTodo} end={turn.end} /> : null}
       {turn.end?.status === 'failed' ? <TurnError end={turn.end} /> : null}
       {turn.end ? <TurnFooter turn={turn} thread={thread} /> : null}
     </div>

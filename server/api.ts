@@ -407,6 +407,23 @@ export function buildApi(d: ApiDeps): Router {
     return HANDLED;
   });
 
+  /**
+   * A file a conversation refers to by its path on the host (an attachment, a link in an answer),
+   * read for a preview as the file viewer reads workspace files. Attachments and files in a
+   * workspace are open to every paired device; anything else only to this computer.
+   */
+  r.get('/api/hostfile', async (c) => {
+    const raw = c.query.get('path') ?? '';
+    const root = store.workspaces.get(c.query.get('ws') ?? '')?.path;
+    assertNotNetworkPath(raw);
+    assertNotNetworkPath(root);
+    const file = resolveMediaPath(raw, root, os.homedir());
+    assertNotNetworkPath(file);
+    const allowed = isInside(dataDir('attachments'), file) || [...store.workspaces.values()].some((w) => isInside(w.path, file));
+    if (!allowed && !c.local) throw new HttpError(403, 'This file is outside the workspaces', 'OUTSIDE_WORKSPACES');
+    return fsapi.readFile(path.dirname(file), path.basename(file));
+  });
+
   // ───────────── workspace files ─────────────
 
   r.get('/api/ws/:id/tree', (c) => fsapi.listDir(workspace(c.params.id).path, c.query.get('path') ?? '', { hidden: c.query.get('hidden') !== '0' }));

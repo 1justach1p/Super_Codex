@@ -711,6 +711,31 @@ ipcMain.on('sc:show-in-folder', (e, target) => {
   else shell.showItemInFolder(p);
 });
 
+/**
+ * Kinds of file the system would run rather than show (programs, scripts, shortcuts, installers):
+ * a page never opens these, whoever wrote the link it was clicked from.
+ */
+const RUNNABLE = /\.(exe|com|bat|cmd|msi|msp|msix|appx|appinstaller|ps1|psm1|psd1|vbs|vbe|js|jse|mjs|cjs|wsf|wsh|hta|scr|pif|cpl|lnk|url|website|reg|inf|jar|py|pyw|pyz|rb|pl|php|sh|bash|command|tool|app|appref-ms|application|gadget|msc|scf|settingcontent-ms|library-ms|search-ms|xll|xlam|ppam|docm|xlsm|pptm|dll|sys|drv|ocx|iso|img|vhd|vhdx)$/i;
+
+ipcMain.handle('sc:open-path', async (e, target) => {
+  if (!isTrustedFrame(e.senderFrame) || typeof target !== 'string' || !target || /^\s*[\\/]{2}/.test(target)) return 'refused';
+  const p = path.resolve(target);
+  if (RUNNABLE.test(p)) return 'runnable';
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    return 'missing';
+  }
+  if (!st.isFile()) return 'refused';
+  if (SELFTEST_DIR) {
+    selftest.opened.push(p);
+    return '';
+  }
+  // '' when it opened, else the system's reason.
+  return shell.openPath(p);
+});
+
 ipcMain.on('sc:set-controls', (e, style) => {
   if (!isTrustedFrame(e.senderFrame) || IS_MAC) return;
   const next = style === 'native' ? 'native' : 'mac';
@@ -744,7 +769,7 @@ ipcMain.on('sc:shell-open-log', (e) => {
 
 // ───────────── self-test (SUPER_CODEX_DESKTOP_SELFTEST=<dir>) ─────────────
 
-const selftest = { external: [], shown: [], secondInstance: 0, pickFolderResult: path.join(ROOT, 'desktop') };
+const selftest = { external: [], shown: [], opened: [], secondInstance: 0, pickFolderResult: path.join(ROOT, 'desktop') };
 
 /** Extra server arguments for the self-test (JSON array), e.g. to exercise the error page. */
 function selftestServerArgs() {

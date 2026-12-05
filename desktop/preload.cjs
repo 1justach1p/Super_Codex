@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld('scDesktop', {
   pickFolder: (defaultPath) => ipcRenderer.invoke('sc:pick-folder', typeof defaultPath === 'string' ? defaultPath : undefined),
   openExternal: (url) => ipcRenderer.send('sc:open-external', String(url)),
   showInFolder: (target) => ipcRenderer.send('sc:show-in-folder', String(target)),
+  openPath: (target) => ipcRenderer.invoke('sc:open-path', String(target)),
   setControls: (style) => ipcRenderer.send('sc:set-controls', style === 'native' ? 'native' : 'mac'),
   restartServer: () => ipcRenderer.invoke('sc:restart-server'),
   serverInfo: () => ipcRenderer.invoke('sc:server-info'),

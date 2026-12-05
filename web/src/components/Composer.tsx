@@ -1,4 +1,4 @@
-import { ArrowUp, AtSign, AudioLines, Check, ChevronDown, CornerDownLeft, CornerDownRight, File as FileIcon, FileText, Folder, FoldVertical, ListChecks, ListEnd, ListTodo, Lock, MessagesSquare, Mic, Paperclip, Pause, Pencil, Play, Plus, Settings2, ShieldCheck, ShieldOff, ShieldQuestion, Slash, Sparkles, Target, TextQuote, X, Zap } from 'lucide-react';
+import { ArrowUp, AtSign, AudioLines, Check, ChevronDown, CornerDownLeft, CornerDownRight, File as FileIcon, Folder, FoldVertical, ListChecks, ListEnd, ListTodo, Lock, MessagesSquare, Mic, Paperclip, Pause, Pencil, Play, Plus, Settings2, ShieldCheck, ShieldOff, ShieldQuestion, Slash, Sparkles, Target, TextQuote, X, Zap } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Attachment, CommandInfo, ContextParts, GitStatus, ID, Item, PermissionMode, Thread, ThreadGoal, Workspace } from '../../../shared/types.ts';
@@ -17,6 +17,7 @@ import { compact, cx, duration, familyOf, modelLabel, providerName } from '../ut
 import { quotePreview, quotedMessage, splitQuoted } from '../quotes.ts';
 import type { Quote } from '../quotes.ts';
 import { ChatGptUsageLink } from './ChatGptUsageLink.tsx';
+import { FileChip } from './FileRef.tsx';
 import { ActivityPill, ChangesPill, activityOf } from './PillCards.tsx';
 import { ReplyBox } from './SelectionReply.tsx';
 import type { Anchor } from './SelectionReply.tsx';
@@ -1514,21 +1515,33 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
 
           {attachments.length || uploading ? (
             <div className="attach-row">
-              {attachments.map((a) => (
-                <span key={a.id} className={cx(a.kind === 'image' ? 'attach-thumb' : 'attach-chip', 'removable')}>
-                  {a.kind === 'image' && a.url ? (
-                    <img src={a.url} alt={a.name} />
-                  ) : (
-                    <>
-                      <FileText size={13} strokeWidth={1.7} />
-                      <span className="ellipsis">{a.name}</span>
-                    </>
-                  )}
-                  <button type="button" className="attach-x" aria-label={t('common.remove')} onClick={() => setAttachments((l) => l.filter((x) => x.id !== a.id))}>
+              {attachments.map((a) => {
+                const remove = (
+                  <button
+                    type="button"
+                    className="attach-x"
+                    aria-label={t('common.remove')}
+                    // Not a click on the file chip it sits in (that opens the file).
+                    onKeyDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setAttachments((l) => l.filter((x) => x.id !== a.id));
+                    }}
+                  >
                     <X size={11} strokeWidth={2.4} />
                   </button>
-                </span>
-              ))}
+                );
+                return a.kind === 'image' && a.url ? (
+                  <span key={a.id} className="attach-thumb removable">
+                    <img src={a.url} alt={a.name} />
+                    {remove}
+                  </span>
+                ) : (
+                  <FileChip key={a.id} className="removable" file={{ path: a.path ?? '', name: a.name, url: a.url, size: a.size }}>
+                    {remove}
+                  </FileChip>
+                );
+              })}
               {uploading ? (
                 <span className="attach-chip">
                   <Spinner size={12} />
