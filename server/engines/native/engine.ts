@@ -27,7 +27,8 @@ import type { Job } from './tools/shell.ts';
 
 const MAX_STEPS = 600;
 const SUB_MAX_STEPS = 200;
-const MAX_RETRIES = 6;
+/** A failed model request is asked again up to this many times, waiting 1, 2, 4, 8, 16 s. */
+const MAX_RETRIES = 5;
 /** Fraction of the context window at which old tool output starts being cleared. */
 const PRUNE_AT = 0.6;
 /** Messages at the end of the history that are never touched by pruning. */

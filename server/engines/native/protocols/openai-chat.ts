@@ -1,5 +1,5 @@
 import type { ModelFamily, ModelInfo, Provider, Settings } from '../../../../shared/types.ts';
-import { ProviderError, dispatcherFor, getJson, sseEvents } from '../../../net.ts';
+import { OUT_OF_CREDIT, ProviderError, dispatcherFor, getJson, sseEvents, transientStreamError } from '../../../net.ts';
 import { detectFamily } from '../../../providers/models.ts';
 import { safeJsonParse } from '../../../util.ts';
 import { argsText, effectiveEffort, imageDataUrl, missingImageText, parseArgs, postJson, providerHeaders, providerUrls, requireKey } from './common.ts';
@@ -331,6 +331,8 @@ function streamError(error: any): ProviderError {
   const text = `${code} ${String(m).toLowerCase()}`;
   if (/rate.?limit|too many requests|\b429\b/.test(text)) return new ProviderError('RATE_LIMIT', m);
   if (/context_length|context.{0,20}(length|window)|maximum context|prompt is too long|too many tokens/.test(text)) return new ProviderError('CONTEXT_WINDOW', m);
+  // An empty balance stays empty: asking again only delays the message.
+  if (OUT_OF_CREDIT.test(text)) return new ProviderError('QUOTA', m);
   return new ProviderError('SERVER', m);
 }
 
@@ -358,7 +360,12 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
   if (ctype.includes('application/json')) {
     // A few gateways ignore `stream: true` and answer with a plain completion.
     const j: any = await res.json();
-    if (j.error) throw new ProviderError('UNKNOWN', j.error.message ?? JSON.stringify(j.error));
+    if (j.error) {
+      // An answer that is only an error is asked again for when it reads as passing.
+      const e = streamError(j.error);
+      if (e.code === 'SERVER' && !transientStreamError(JSON.stringify(j.error))) throw new ProviderError('UNKNOWN', e.message, { retryable: false });
+      throw e;
+    }
     const m = j.choices?.[0]?.message ?? {};
     yield* onSources(j, m);
     const chunked = Array.isArray(m.content) ? contentChunks(m.content) : { text: typeof m.content === 'string' ? m.content : '', reasoning: '' };

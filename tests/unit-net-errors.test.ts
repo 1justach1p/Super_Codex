@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { errorFromResponse } from '../server/net.ts';
+import { errorFromResponse, transientStreamError } from '../server/net.ts';
 
 // How long the engine waits before asking again is partly up to the endpoint. A relay that is
 // down and answers every request with "502, come back in a minute" (seen live) must not hold a
-// turn for six minutes; a rate limit that names its wait is taken at its word.
+// turn for five minutes; a rate limit that names its wait is taken at its word.
 
 const res = (status: number, body: unknown, headers: Record<string, string> = {}) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers });
 
@@ -35,4 +35,25 @@ test('what the endpoint says is kept: no credit, wrong key, a model it does not 
   assert.deepEqual([refused.code, refused.message], ['AUTH', 'This group does not allow /v1/messages dispatch']);
   const gone = await errorFromResponse(res(404, { error: { message: 'model not found' } }));
   assert.equal(gone.code, 'NOT_FOUND');
+});
+
+test('an error inside a stream is asked again for when its words say the cause will pass', () => {
+  for (const passing of [
+    'Upstream response ended before completion. The client may retry automatically.',
+    'stream_error: read tcp 10.0.0.2:443: connection reset by peer',
+    'upstream_error do request failed: unexpected EOF',
+    'context deadline exceeded (Client.Timeout exceeded while awaiting headers)',
+    'The server is overloaded, please try again later',
+    'server_error: internal error',
+    '上游服务繁忙，请稍后重试',
+  ]) assert.equal(transientStreamError(passing), true, passing);
+  for (const lasting of [
+    'Insufficient balance, please top up and retry',
+    '余额不足，请充值后重试',
+    'Invalid API key provided, retry with a valid key',
+    'The response was blocked by the content policy; retrying will not help',
+    'model deepseek-x not found',
+    "This model's maximum context length is 128000 tokens",
+    'bad parameter: tools[3].name',
+  ]) assert.equal(transientStreamError(lasting), false, lasting);
 });

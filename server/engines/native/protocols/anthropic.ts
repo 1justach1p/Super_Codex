@@ -1,7 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import type { ModelInfo, Provider, Settings } from '../../../../shared/types.ts';
 import { MANY_IMAGES, MANY_IMAGES_MAX_SIDE, oversizedImageText } from '../../../images.ts';
-import { OUT_OF_CREDIT, ProviderError, apiTrace, dispatcherFor, fetchWith } from '../../../net.ts';
+import { OUT_OF_CREDIT, ProviderError, apiTrace, dispatcherFor, fetchWith, transientStreamError } from '../../../net.ts';
 import { bareModelId, detectFamily } from '../../../providers/models.ts';
 import { Semaphore, abortError, errMessage } from '../../../util.ts';
 import { claudeImage, effectiveEffort, fullUrlFetch, imageBase64, missingImageText, providerHeaders, requireBase, requireKey } from './common.ts';
@@ -378,6 +378,8 @@ function mapError(e: unknown, signal?: AbortSignal): Error {
     if (!status && type === 'rate_limit_error') return new ProviderError('RATE_LIMIT', text);
     if (!status && (type === 'api_error' || type === 'overloaded_error' || type === 'timeout_error')) return new ProviderError('SERVER', text);
     if (/overloaded/i.test(e.message)) return new ProviderError('SERVER', text, { status });
+    // A relay's own error type for an upstream that dropped the answer: its wording says so.
+    if (!status && transientStreamError(`${type} ${text}`)) return new ProviderError('SERVER', text);
     return new ProviderError('UNKNOWN', text, { status, retryable: false });
   }
   return e instanceof Error ? e : new Error(errMessage(e));

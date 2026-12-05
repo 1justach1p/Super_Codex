@@ -178,6 +178,24 @@ export async function httpRequest(opts: HttpStreamOptions): Promise<Response> {
  */
 export const OUT_OF_CREDIT = /insufficient.{0,12}(quota|balance|credit|funds)|quota.{0,12}exceeded|exceeded your (current )?quota|check your (plan and )?billing|billing.{0,20}(not active|inactive|hard limit|required)|余额不足|余额已用尽|欠费|额度不足/;
 
+/**
+ * How a gateway says the answer was cut off on its side and asking again may work ("Upstream
+ * response ended before completion. The client may retry automatically.", seen from relays).
+ */
+const TRANSIENT = /\bupstream\b|ended before|before (it )?complet|prematurely|unexpected(ly)? (eof|end)|\beof\b|connection (was )?(reset|closed|lost|aborted|interrupted|error)|reset by peer|socket hang up|stream.?(was )?(error|closed|interrupted|terminated|disconnected)|timed? ?out|deadline exceeded|temporar(il)?y|try again|retry|overloaded|unavailable|bad.?gateway|internal.?(server.?)?error|server.?error|服务繁忙|稍后重试|请重试|上游/;
+/** Wording that means asking again cannot help, whatever else the message says. */
+const TERMINAL = /invalid.{0,20}(api.?key|token)|unauthori[sz]ed|authenticat|forbidden|permission|not allowed|content.?(filter|policy)|moderation|safety|not found|does not exist|context.{0,20}(length|window)|too many tokens/;
+
+/**
+ * Whether an error sent inside a stream is worth asking again for. Such errors carry no HTTP
+ * status and often a code of the gateway's own: the wording is all there is to tell a dropped
+ * upstream connection from a request that will never succeed.
+ */
+export function transientStreamError(text: string): boolean {
+  const s = text.toLowerCase();
+  return !OUT_OF_CREDIT.test(s) && !TERMINAL.test(s) && TRANSIENT.test(s);
+}
+
 export function chatgptPlanErrorCode(code: string | undefined): ProviderError['code'] | undefined {
   switch (code) {
     case 'subscription_sharing_usage_limit_exceeded':
@@ -229,8 +247,8 @@ export async function errorFromResponse(res: Response, redact?: (text: string) =
   const lower = `${message} ${providerCode}`.toLowerCase();
   let retryAfter = parseRetryAfter(res.headers.get('retry-after'));
   // A limit that names its wait is taken at its word. A gateway that is down and asks for a
-  // minute between tries (seen from relays answering 502) is not: six such waits would hold a
-  // turn for six minutes, when the user would rather know, or switch model.
+  // minute between tries (seen from relays answering 502) is not: five such waits would hold a
+  // turn for five minutes, when the user would rather know, or switch model.
   if (retryAfter !== undefined && (status >= 500 || status === 409)) retryAfter = Math.min(retryAfter, 20_000);
   const opts = {
     status,

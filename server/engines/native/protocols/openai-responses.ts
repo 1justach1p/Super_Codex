@@ -1,5 +1,5 @@
 import type { ModelInfo, Provider, Settings } from '../../../../shared/types.ts';
-import { ProviderError, chatgptPlanErrorCode, dispatcherFor, getJson, sseEvents } from '../../../net.ts';
+import { ProviderError, chatgptPlanErrorCode, dispatcherFor, getJson, sseEvents, transientStreamError } from '../../../net.ts';
 import { safeJsonParse } from '../../../util.ts';
 import { detectFamily } from '../../../providers/models.ts';
 import { argsText, effectiveEffort, imageDataUrl, missingImageText, parseArgs, postJson, providerHeaders, providerUrls, requireKey } from './common.ts';
@@ -145,6 +145,8 @@ function failure(err: { code?: string; type?: string; message?: string } | undef
   if (/invalid_api_key|authentication|unauthorized/.test(code)) return new ProviderError('AUTH', message);
   if (/invalid_request|invalid_prompt|unsupported/.test(code)) return new ProviderError('INVALID_REQUEST', message);
   if (/server_error|overloaded|unavailable|timeout/.test(code)) return new ProviderError('SERVER', message);
+  // A relay's own code for an upstream that dropped the answer: its wording says so.
+  if (transientStreamError(`${code} ${message}`)) return new ProviderError('SERVER', message);
   return new ProviderError('UNKNOWN', message, { retryable: false });
 }
 

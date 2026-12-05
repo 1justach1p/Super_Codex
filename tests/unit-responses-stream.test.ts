@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
 import type { Provider, Settings } from '../shared/types.ts';
+import type { ProviderError } from '../server/net.ts';
 import { streamModel } from '../server/engines/native/protocols/index.ts';
 import type { ModelRequest, StreamEvent } from '../server/engines/native/protocols/types.ts';
 
@@ -168,4 +169,32 @@ test('reasoning streamed without item ids is not shown again when the item finis
   assert.equal(r.reasoning, 'step by step');
   assert.equal(r.text, 'OK');
   assert.deepEqual(r.parts.map((p) => p.t), ['reasoning', 'text']);
+});
+
+async function failureOf(stream: unknown[]): Promise<ProviderError> {
+  try {
+    await run(stream);
+  } catch (e) {
+    return e as ProviderError;
+  }
+  throw new Error('the stream did not fail');
+}
+
+test('a relay whose upstream dropped the answer says so in its own words: the request is asked again', async () => {
+  // As sent by a relay in front of DeepSeek, twenty minutes into a goal (2026-12-05).
+  const dropped = await failureOf([
+    { type: 'response.output_text.delta', delta: 'Let me' },
+    { type: 'error', code: 'upstream_incomplete', message: 'Upstream response ended before completion. The client may retry automatically.' },
+  ]);
+  assert.deepEqual([dropped.code, dropped.retryable], ['SERVER', true]);
+  const failed = await failureOf([{ type: 'response.failed', response: { status: 'failed', error: { code: 'stream_error', message: 'upstream connection reset by peer' } } }]);
+  assert.deepEqual([failed.code, failed.retryable], ['SERVER', true]);
+});
+
+test('an error of unknown code that will not pass by itself is still not asked again', async () => {
+  const refused = await failureOf([{ type: 'error', code: 'model_blocked', message: 'This model is not allowed for your group' }]);
+  assert.equal(refused.retryable, false);
+  // "retry" in the wording does not make an empty balance worth another try.
+  const broke = await failureOf([{ type: 'error', code: 'pre_consume_failed', message: 'Insufficient balance, please top up and retry' }]);
+  assert.equal(broke.retryable, false);
 });
