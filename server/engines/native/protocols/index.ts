@@ -1,4 +1,4 @@
-import type { ModelInfo, Provider, ProviderType, Settings } from '../../../../shared/types.ts';
+import type { ModelInfo, Provider, ProviderType, Settings, UsageInfo } from '../../../../shared/types.ts';
 import { ProviderError } from '../../../net.ts';
 import { getOfficialAccess } from '../../../providers/accounts/credentials.ts';
 import { anthropic, claudeLinkedBilling } from './anthropic.ts';
@@ -62,11 +62,15 @@ export async function listModels(provider: Provider, settings: Settings): Promis
   return listOfficialModels(provider, settings, await getOfficialAccess(provider, settings));
 }
 
-/** Run a request to completion and return just the text (titles, summaries, commit messages). */
-export async function completeText(req: ModelRequest): Promise<string> {
+/**
+ * Run a request to completion and return just the text (titles, summaries, commit messages).
+ * `onUsage` gets the tokens the request used, for the usage meter.
+ */
+export async function completeText(req: ModelRequest, onUsage?: (u: UsageInfo) => void): Promise<string> {
   let text = '';
   for await (const ev of streamModel(req)) {
     if (ev.type === 'text') text += ev.text;
+    else if (ev.type === 'usage') onUsage?.(ev.usage);
     else if (ev.type === 'done' && !text) {
       text = ev.message.parts
         .filter((p) => p.t === 'text')

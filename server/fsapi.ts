@@ -14,6 +14,35 @@ export function inWorkspace(root: string, rel: string): string {
   return abs;
 }
 
+const changedCache = new Map<string, { at: number; paths: Promise<Map<string, string>> }>();
+
+/**
+ * Changed files of a repository (path → XY status), for the marks in the file tree. One light
+ * `git status` (no line counts, unlike `git.status`), shared by the folders opened within a
+ * couple of seconds of each other.
+ */
+function changedPaths(repo: string): Promise<Map<string, string>> {
+  const t = Date.now();
+  const hit = changedCache.get(repo);
+  if (hit && t - hit.at < 2000) return hit.paths;
+  const paths = git.git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).then((r) => {
+    const m = new Map<string, string>();
+    const recs = r.out.split('\0');
+    for (let i = 0; i < recs.length; i++) {
+      const rec = recs[i];
+      if (rec.length < 4) continue;
+      const xy = rec.slice(0, 2);
+      m.set(rec.slice(3), xy.trim() || '?');
+      // A rename or copy is followed by the path it came from.
+      if (xy[0] === 'R' || xy[0] === 'C') i++;
+    }
+    return m;
+  });
+  changedCache.set(repo, { at: t, paths });
+  if (changedCache.size > 20) changedCache.delete(changedCache.keys().next().value!);
+  return paths;
+}
+
 export async function listDir(root: string, rel: string, opts: { hidden?: boolean } = {}): Promise<FsEntry[]> {
   const dir = inWorkspace(root, rel);
   let entries: fs.Dirent[];
@@ -42,9 +71,7 @@ export async function listDir(root: string, rel: string, opts: { hidden?: boolea
   const repo = await git.repoRoot(root);
   if (repo) {
     const absPaths = out.map((e) => toPosix(path.relative(repo, path.join(root, e.path))));
-    const [ign, st] = await Promise.all([git.ignored(root, absPaths), git.status(root)]);
-    const changed = new Map<string, string>();
-    for (const f of st.files) changed.set(f.path, f.status.trim() || '?');
+    const [ign, changed] = await Promise.all([git.ignored(root, absPaths), changedPaths(repo)]);
     out.forEach((e, i) => {
       const rp = absPaths[i];
       if (ign.has(rp)) e.ignored = true;

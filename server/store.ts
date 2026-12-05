@@ -197,7 +197,9 @@ export class Store {
   // ─────────── workspaces ───────────
 
   createWorkspace(dir: string, name?: string): Workspace {
-    const existing = [...this.workspaces.values()].find((w) => path.resolve(w.path).toLowerCase() === path.resolve(dir).toLowerCase());
+    // Folder names differ by case only on case-sensitive file systems (Linux, as a rule).
+    const key = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? path.resolve(p).toLowerCase() : path.resolve(p));
+    const existing = [...this.workspaces.values()].find((w) => key(w.path) === key(dir));
     if (existing) return existing;
     const order = Math.max(-1, ...[...this.workspaces.values()].map((w) => w.order)) + 1;
     const ws: Workspace = {
@@ -329,6 +331,21 @@ export class Store {
 
   async getItems(threadId: ID): Promise<Item[]> {
     return (await this.log(threadId)).items;
+  }
+
+  /**
+   * The items of a thread for a one-off read (search): the loaded log when there is one, else read
+   * from disk without keeping it, so going through every conversation does not hold them all in memory.
+   */
+  async peekItems(threadId: ID): Promise<Item[]> {
+    const log = this.logs.get(threadId);
+    if (log) return log.items;
+    if (this.deleted.has(threadId)) return [];
+    try {
+      return foldLog(await fsp.readFile(path.join(threadDir(threadId), 'items.jsonl'), 'utf8')).items;
+    } catch {
+      return [];
+    }
   }
 
   async getItem(threadId: ID, itemId: ID): Promise<Item | undefined> {
@@ -481,11 +498,14 @@ function foldLog(text: string): { items: Item[]; lines: number } {
       /* torn last line after a crash — skip */
     }
   }
+  // An item deleted and written again is listed twice in `order`: it belongs at its last place.
+  const last = new Map<ID, number>();
+  order.forEach((id, i) => last.set(id, i));
   const items: Item[] = [];
-  for (const id of order) {
+  order.forEach((id, i) => {
     const it = map.get(id);
-    if (it) items.push(it);
-  }
+    if (it && last.get(id) === i) items.push(it);
+  });
   return { items, lines };
 }
 

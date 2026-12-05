@@ -277,7 +277,17 @@ export function which(cmd: string, extraDirs: string[] = [], skipDirs: string[] 
   return undefined;
 }
 
+let ipCache: { at: number; list: string[] } | null = null;
+
+/** This machine's LAN addresses. Asked on every request (Host check, local trust), so cached briefly. */
 export function localIPs(): string[] {
+  const t = Date.now();
+  if (ipCache && t - ipCache.at < 5000) return ipCache.list;
+  ipCache = { at: t, list: readLocalIPs() };
+  return ipCache.list;
+}
+
+function readLocalIPs(): string[] {
   const out: string[] = [];
   for (const list of Object.values(os.networkInterfaces())) {
     for (const ni of list || []) {

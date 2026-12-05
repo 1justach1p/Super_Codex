@@ -220,9 +220,10 @@ export class ProviderRegistry {
     const keyUrl = 'keyUrl' in patch ? cleanOptionalUrl(patch.keyUrl, 'keyUrl') : p.keyUrl;
     const acp = 'acp' in patch ? mergeAcp(patch.acp, p.acp) : p.acp;
     const storedProxy = p.proxy;
+    const prevModels = new Map(p.models.map((m) => [m.id, m]));
     for (const k of allowed) {
       if (!(k in patch)) continue;
-      (p as unknown as Record<string, unknown>)[k] = k === 'models' ? (patch.models ?? []).map(enrichModel) : k === 'proxy' ? unmaskProxy(patch.proxy, storedProxy) : k === 'acp' ? acp : patch[k];
+      (p as unknown as Record<string, unknown>)[k] = k === 'models' ? (patch.models ?? []).map((m) => enrichModel(markEdited(m, prevModels.get(m.id)))) : k === 'proxy' ? unmaskProxy(patch.proxy, storedProxy) : k === 'acp' ? acp : patch[k];
     }
     const rec = p as unknown as Record<string, unknown>;
     for (const [k, v] of Object.entries({ headers, env, endpoints, modelsUrl, keyUrl })) {
@@ -378,10 +379,27 @@ function withDefault(type: ProviderType, models: ModelInfo[]): ModelInfo[] {
   return [{ id: CLI_DEFAULT_MODEL, name: 'Default', efforts: [], family: 'other', profile: 'generic' }];
 }
 
+/** Model fields the user can change in the editor (Models section). */
+const EDITABLE_MODEL_FIELDS = ['name', 'contextWindow', 'maxOutput', 'efforts', 'defaultEffort', 'vision', 'fast', 'profile', 'family', 'price'] as const;
+
+/** `next` as sent by the client, with the fields that differ from the stored entry added to `edited`. */
+function markEdited(next: ModelInfo, prev: ModelInfo | undefined): ModelInfo {
+  const edited = new Set([...(prev?.edited ?? []), ...(next.edited ?? [])]);
+  if (prev) for (const k of EDITABLE_MODEL_FIELDS) if (JSON.stringify(next[k] ?? null) !== JSON.stringify(prev[k] ?? null)) edited.add(k);
+  const out = { ...next };
+  if (edited.size) out.edited = [...edited].filter((k) => (EDITABLE_MODEL_FIELDS as readonly string[]).includes(k));
+  else delete out.edited;
+  return out;
+}
+
+/** What survives a refresh of the model list: hidden/custom marks and the fields the user edited. */
 function pickUserFields(m: ModelInfo): Partial<ModelInfo> {
   const out: Partial<ModelInfo> = {};
   if (m.hidden) out.hidden = true;
   if (m.custom) out.custom = true;
+  const rec = out as Record<string, unknown>;
+  for (const k of m.edited ?? []) if ((EDITABLE_MODEL_FIELDS as readonly string[]).includes(k)) rec[k] = (m as unknown as Record<string, unknown>)[k];
+  if (m.edited?.length) out.edited = [...m.edited];
   return out;
 }
 

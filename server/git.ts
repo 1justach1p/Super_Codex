@@ -15,7 +15,9 @@ interface GitResult {
 
 export function git(cwd: string, args: string[], opts: { input?: string | Buffer; timeoutMs?: number; maxBytes?: number; env?: Record<string, string> } = {}): Promise<GitResult> {
   return new Promise((resolve) => {
-    const proc = spawn('git', ['-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args], {
+    // core.fsmonitor names a program git runs on status/diff: a repository's own .git/config
+    // (which an agent can write) must not get to run it through our background refreshes.
+    const proc = spawn('git', ['-c', 'core.quotepath=false', '-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args], {
       cwd,
       windowsHide: true,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_PAGER: 'cat', ...opts.env },

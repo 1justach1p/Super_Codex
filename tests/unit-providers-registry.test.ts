@@ -328,6 +328,22 @@ test('refreshModels: filters non-chat models, keeps user flags and custom models
   );
 });
 
+test('refreshModels: fields the user edited survive a refresh, the others follow the listing', async () => {
+  const p = reg.create({ type: 'openai-chat', apiKey: 'k', models: [{ id: 'gpt-6.2-sol' }, { id: 'relay-x' }] });
+  const before = reg.get(p.id)!.models;
+  // The editor sends the whole list back: one name and one context window changed by hand.
+  reg.update(p.id, { models: before.map((m) => (m.id === 'gpt-6.2-sol' ? { ...m, name: 'My GPT', contextWindow: 400_000 } : m)) });
+  assert.deepEqual(reg.get(p.id)!.models.find((m) => m.id === 'gpt-6.2-sol')!.edited?.sort(), ['contextWindow', 'name']);
+  assert.equal(reg.get(p.id)!.models.find((m) => m.id === 'relay-x')!.edited, undefined, 'an untouched model has no edits');
+  reg.setLister(async () => [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', maxOutput: 99_000 }, { id: 'relay-x', name: 'Relay X' }]);
+  await reg.refreshModels(p.id);
+  const sol = reg.get(p.id)!.models.find((m) => m.id === 'gpt-6.2-sol')!;
+  assert.equal(sol.name, 'My GPT');
+  assert.equal(sol.contextWindow, 400_000);
+  assert.equal(sol.maxOutput, 99_000, 'a field the user left alone takes the listed value');
+  assert.equal(reg.get(p.id)!.models.find((m) => m.id === 'relay-x')!.name, 'Relay X');
+});
+
 function rejectsAsync(p: Promise<unknown>, status: number): void {
   p.then(
     () => assert.fail('expected rejection'),

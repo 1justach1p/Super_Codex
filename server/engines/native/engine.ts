@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import type { AssistantItem, CompactionItem, ContextParts, ID, Item, NoticeItem, ReasoningItem, Settings, Thread, ToolItem, ToolKind } from '../../../shared/types.ts';
+import type { AssistantItem, CompactionItem, ContextParts, ID, Item, NoticeItem, ReasoningItem, Settings, Thread, ToolItem, ToolKind, UsageInfo } from '../../../shared/types.ts';
 import { ProviderError } from '../../net.ts';
 import { threadDir } from '../../paths.ts';
 import type { ResolvedModel } from '../../providers/registry.ts';
@@ -154,6 +154,9 @@ function estimateTokens(history: HistoryMsg[]): number {
   }
   return Math.ceil(chars / 3.2);
 }
+
+/** Text the harness puts in a user message on its own (job notes, interruptions, continuations). */
+const HARNESS_NOTE = /^(\[Background command finished\]|\[The user interrupted|Your previous message was cut off)/;
 
 function userMessage(input: TurnInput): HistoryMsg {
   const parts: UserPart[] = [];
@@ -976,13 +979,27 @@ export class NativeEngine implements Engine {
     const history: HistoryMsg[] = [userMessage(sub.input)];
     let report = '';
     let continues = 0;
+    const window = resolved.model.contextWindow ?? 128_000;
+    // A sub-agent's history is its own and short-lived, so it gets no summary: as in the main
+    // loop, old tool output is cleared first when it fills up, and once more on an overflow.
+    const prune = () => {
+      const pruned = pruneToolOutputs(history);
+      if (pruned) history.splice(0, history.length, ...pruned.history);
+      return !!pruned;
+    };
+    let overflowPruned = false;
     for (let step = 0; step < SUB_MAX_STEPS; step++) {
       if (signal.aborted) throw abortError();
+      if (estimateTokens(history) > window * PRUNE_AT) prune();
       let res: StepResult;
       try {
         res = await this.callModel(sub, this.baseRequest(sub, system, history, specs), byName);
       } catch (e) {
         if (isAbort(e) || signal.aborted) throw abortError();
+        if (e instanceof ProviderError && e.code === 'CONTEXT_WINDOW' && !overflowPruned) {
+          overflowPruned = true;
+          if (prune()) continue;
+        }
         return { output: `The sub-agent stopped on an error: ${describeError(e)}${report ? `\n\nIts last message was:\n${report}` : ''}`, display: [...log, describeError(e)].join('\n'), isError: true };
       }
       history.push(res.message);
@@ -1214,7 +1231,10 @@ export class NativeEngine implements Engine {
           : { ...m, parts: m.parts.map((p) => (p.t !== 'tool_call' ? p : p.custom ? { ...p, input: truncateMiddle(p.input ?? '', 3000).text, args: { input: truncateMiddle(p.input ?? '', 3000).text } } : { ...p, input: undefined, args: clip(p.args ?? {}, 2000) as Record<string, unknown> })) },
       );
     }
-    const lastUser = [...history].reverse().find((m) => m.role === 'user' && m.parts.some((p) => p.t === 'text' && !p.text.startsWith('[The user interrupted'))) as Extract<HistoryMsg, { role: 'user' }> | undefined;
+    // The user's own last words: not a note the harness put in their place (a background job that
+    // finished, an interruption, a request to continue after the output limit).
+    const ownText = (p: UserPart) => p.t === 'text' && !HARNESS_NOTE.test(p.text);
+    const lastUser = [...history].reverse().find((m) => m.role === 'user' && m.parts.some(ownText)) as Extract<HistoryMsg, { role: 'user' }> | undefined;
     const req: ModelRequest = {
       ...this.baseRequest(ctx, COMPACT_SYSTEM, [...slim, { role: 'user', parts: [{ t: 'text', text: COMPACT_REQUEST }] }], specs),
       purpose: 'compact',
@@ -1222,7 +1242,8 @@ export class NativeEngine implements Engine {
     };
     let summary: string;
     try {
-      summary = await completeText(req);
+      // The summary is paid for like any request (but its size is not the context's: that is set below).
+      summary = await completeText(req, (u) => ctx.addUsage({ inputTokens: u.inputTokens, outputTokens: u.outputTokens, cachedTokens: u.cachedTokens, cacheWriteTokens: u.cacheWriteTokens, reasoningTokens: u.reasoningTokens, costUsd: u.costUsd }));
     } catch (e) {
       // Shown on the row only: `summary` holds nothing but what the model wrote.
       await ctx.update({ ...item, streaming: false, note: isAbort(e) || ctx.signal.aborted ? 'Compaction interrupted.' : `Compaction failed: ${describeError(e)}` });
@@ -1232,7 +1253,7 @@ export class NativeEngine implements Engine {
       await ctx.update({ ...item, streaming: false, note: 'Compaction failed: the model returned an empty summary.' });
       throw new ProviderError('STREAM', 'The model returned an empty summary.');
     }
-    const lastText = lastUser?.parts.filter((p) => p.t === 'text').map((p) => (p as { text: string }).text).join('\n') ?? '';
+    const lastText = lastUser?.parts.filter(ownText).map((p) => (p as { text: string }).text).join('\n') ?? '';
     const next: HistoryMsg[] = [
       {
         role: 'user',
@@ -1297,23 +1318,23 @@ function auxRequest(resolved: ResolvedModel, settings: Settings, system: string,
   };
 }
 
-export async function generateTitle(resolved: ResolvedModel, settings: Settings, userText: string): Promise<string> {
+export async function generateTitle(resolved: ResolvedModel, settings: Settings, userText: string, onUsage?: (u: UsageInfo) => void): Promise<string> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 45_000);
   try {
-    const raw = await completeText(auxRequest(resolved, settings, TITLE_SYSTEM, `Message:\n${truncateMiddle(userText, 3000).text}`, 'title', ctl.signal));
+    const raw = await completeText(auxRequest(resolved, settings, TITLE_SYSTEM, `Message:\n${truncateMiddle(userText, 3000).text}`, 'title', ctl.signal), onUsage);
     return raw.split('\n')[0].replace(/^["'“«\s]+|["'”»\s.。]+$/g, '').slice(0, 80);
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function generateCommitMessage(resolved: ResolvedModel, settings: Settings, diff: string, recent: string[]): Promise<string> {
+export async function generateCommitMessage(resolved: ResolvedModel, settings: Settings, diff: string, recent: string[], onUsage?: (u: UsageInfo) => void): Promise<string> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 90_000);
   try {
     const prompt = `${recent.length ? `Recent commit subjects in this repository:\n${recent.map((s) => `- ${s}`).join('\n')}\n\n` : ''}Diff to describe:\n\n${truncateMiddle(diff, 60_000).text}`;
-    const raw = await completeText(auxRequest(resolved, settings, COMMIT_SYSTEM, prompt, 'commit', ctl.signal));
+    const raw = await completeText(auxRequest(resolved, settings, COMMIT_SYSTEM, prompt, 'commit', ctl.signal), onUsage);
     return raw.replace(/^```[a-z]*\n?|\n?```$/g, '').trim();
   } finally {
     clearTimeout(timer);

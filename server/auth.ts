@@ -43,7 +43,7 @@ export class Auth {
   private devices: DeviceRecord[] = [];
   private code = '';
   private codeExpires = 0;
-  private qr: { token: string; expires: number } | null = null;
+  private qrs: { token: string; expires: number }[] = [];
   private failures = new Map<string, { count: number; first: number }>();
   private totalFailures = 0;
   private extraHosts = new Set<string>();
@@ -78,9 +78,17 @@ export class Auth {
     return { hostOk, local, device, authorized: hostOk && (local || !!device), ip };
   }
 
-  /** Reject cross-site state-changing requests (CSRF) for both trusted-local and cookie auth. */
+  /**
+   * Reject cross-site requests (CSRF) for both trusted-local and cookie auth. Some GET routes
+   * have side effects too (refreshing engines, rotating the QR token), so a GET that a browser
+   * marks as coming from another site is refused as well; typing the URL ("none") still works.
+   */
   assertSameOrigin(req: IncomingMessage): void {
-    if (req.method === 'GET' || req.method === 'HEAD') return;
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const site = req.headers['sec-fetch-site'];
+      if (site && site !== 'same-origin' && site !== 'none') throw new HttpError(403, 'Cross-site request blocked', 'CSRF');
+      return;
+    }
     const origin = req.headers.origin;
     if (origin && origin !== 'null') {
       let originHost = '';
@@ -124,9 +132,20 @@ export class Auth {
     this.totalFailures = 0;
   }
 
+  /**
+   * The token for the pairing QR code. Reused while it has more than half its life left, so the
+   * Remote page's polling (or two open Remote pages) does not keep invalidating the code on screen;
+   * the few most recent ones stay valid until they expire or one of them is used.
+   */
   newQrToken(): string {
-    this.qr = { token: randomBytes(18).toString('base64url'), expires: now() + QR_TTL };
-    return this.qr.token;
+    const t = now();
+    this.qrs = this.qrs.filter((q) => q.expires > t);
+    const last = this.qrs.at(-1);
+    if (last && last.expires - t > QR_TTL / 2) return last.token;
+    const token = randomBytes(18).toString('base64url');
+    this.qrs.push({ token, expires: t + QR_TTL });
+    if (this.qrs.length > 4) this.qrs.shift();
+    return token;
   }
 
   /** Exchange a pairing code or QR token for a device cookie. */
@@ -134,9 +153,10 @@ export class Auth {
     const f = this.failures.get(input.ip);
     if (f && now() - f.first < 5 * 60_000 && f.count >= 6) throw new HttpError(429, 'Too many attempts. Try again in a few minutes.', 'RATE_LIMITED');
     let ok = false;
-    if (input.token && this.qr && now() < this.qr.expires && safeEqual(this.qr.token, input.token)) {
+    const qrToken = input.token;
+    if (qrToken && this.qrs.some((q) => now() < q.expires && safeEqual(q.token, qrToken))) {
       ok = true;
-      this.qr = null; // single use
+      this.qrs = []; // single use: a pairing consumes every code on screen
     } else if (input.code) {
       const cur = this.currentCode();
       if (safeEqual(cur.code, input.code.replace(/\D/g, ''))) {

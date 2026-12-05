@@ -172,8 +172,11 @@ export async function httpRequest(opts: HttpStreamOptions): Promise<Response> {
   }
 }
 
-/** How providers say that the account has nothing left to spend. */
-export const OUT_OF_CREDIT = /insufficient.{0,12}(quota|balance|credit|funds)|quota.{0,12}exceeded|billing|余额不足|余额已用尽|欠费|额度不足/;
+/**
+ * How providers say that the account has nothing left to spend. Not a bare "billing": rate-limit
+ * messages link to the billing page too ("…by adding a payment method at …/account/billing").
+ */
+export const OUT_OF_CREDIT = /insufficient.{0,12}(quota|balance|credit|funds)|quota.{0,12}exceeded|exceeded your (current )?quota|check your (plan and )?billing|billing.{0,20}(not active|inactive|hard limit|required)|余额不足|余额已用尽|欠费|额度不足/;
 
 export function chatgptPlanErrorCode(code: string | undefined): ProviderError['code'] | undefined {
   switch (code) {

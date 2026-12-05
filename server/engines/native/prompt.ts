@@ -106,7 +106,9 @@ function permissionText(mode: PermissionMode, planMode: boolean): string {
 export async function buildSystemPrompt(i: PromptInput): Promise<string> {
   const platform = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
   const isRepo = fs.existsSync(path.join(i.workspaceRoot, '.git'));
-  const today = new Date().toISOString().slice(0, 10);
+  // The user's calendar day (local time), not UTC's: east of Greenwich the two differ every night.
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const parts: string[] = [];
 
   parts.push(

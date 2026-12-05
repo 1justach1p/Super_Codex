@@ -208,11 +208,22 @@ test('QR token: single use, replaced by a newer token, wrong tokens rejected', (
   assert.equal(first.device.name, 'Tablet');
   failsWith(() => auth.pair({ token, ip: REMOTE }), 401, 'BAD_CODE');
 
+  // Asking again (the Remote page polling, a second Remote page) keeps the code on screen valid.
+  const again = auth.newQrToken();
+  assert.equal(auth.newQrToken(), again);
+  assert.ok(auth.pair({ token: again, ip: '203.0.113.50' }).device.id);
+  failsWith(() => auth.pair({ token: again, ip: '203.0.113.51' }), 401, 'BAD_CODE');
+});
+
+test('QR token: a newer one is issued past half its life; the older stays valid until a pairing uses either', () => {
+  let t = 1_800_000_000_000;
+  mock.method(Date, 'now', () => t);
   const older = auth.newQrToken();
+  t += 6 * 60_000;
   const newer = auth.newQrToken();
   assert.notEqual(older, newer);
-  failsWith(() => auth.pair({ token: older, ip: '203.0.113.50' }), 401, 'BAD_CODE');
-  assert.ok(auth.pair({ token: newer, ip: '203.0.113.50' }).device.id);
+  assert.ok(auth.pair({ token: older, ip: REMOTE }).device.id);
+  failsWith(() => auth.pair({ token: newer, ip: '203.0.113.50' }), 401, 'BAD_CODE');
 });
 
 test('QR token: expires after ten minutes', () => {
@@ -325,10 +336,14 @@ test('devices persist as token hashes and survive a restart', async () => {
 
 // ───────────── CSRF ─────────────
 
-test('assertSameOrigin: GET and HEAD always pass', () => {
+test('assertSameOrigin: GET and HEAD pass unless the browser marks them as coming from another site', () => {
   for (const method of ['GET', 'HEAD']) {
-    assert.doesNotThrow(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', origin: 'http://evil.example' })));
-    assert.doesNotThrow(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', origin: 'null', site: 'cross-site' })));
+    assert.doesNotThrow(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', origin: 'http://evil.example' })), 'non-browser clients');
+    assert.doesNotThrow(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', site: 'same-origin' })));
+    assert.doesNotThrow(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', site: 'none' })), 'a typed URL');
+    // Some GET routes have side effects (refreshing engines, rotating the QR code).
+    failsWith(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', origin: 'null', site: 'cross-site' })), 403, 'CSRF');
+    failsWith(() => auth.assertSameOrigin(req({ method, host: 'localhost:4680', site: 'same-site' })), 403, 'CSRF');
   }
 });
 

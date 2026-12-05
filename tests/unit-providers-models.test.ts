@@ -19,7 +19,7 @@ test('detectFamily: recognises each vendor family from typical ids', () => {
     ['codex-mini-latest', 'gpt'],
     ['text-davinci-003', 'gpt'],
     ['gemini-4-neon', 'gemini'],
-    ['gemma-3-27b', 'gemini'],
+    ['gemma-3-27b', 'other'],
     ['kimi-k3.1-pro', 'kimi'],
     ['moonshot-v1-128k', 'kimi'],
     ['deepseek-v4-pro', 'deepseek'],

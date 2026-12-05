@@ -118,6 +118,15 @@ const TYPE_NAMES: Record<ProviderType, string> = {
 /** The tools a provider can have been brought in from, as their users call them. */
 const APP_NAMES: Record<string, string> = { claude: 'Claude Code', 'claude-desktop': 'Claude Desktop', codex: 'Codex', gemini: 'Gemini CLI', kimi: 'Kimi CLI', opencode: 'opencode', dsh: 'DeepSeek Harness' };
 
+/**
+ * The preset a provider was made from. `sourceRef` names the preset for entries made here, but the
+ * tool for entries brought in from CC Switch or a link (`codex`, `gemini`, `opencode`…), and
+ * those tool names are preset ids too: they must not read as "made from that preset".
+ */
+export function presetIdOf(p: Pick<Provider, 'source' | 'sourceRef'>): string | undefined {
+  return p.source === 'cc-switch' || p.source === 'deeplink' ? undefined : p.sourceRef;
+}
+
 type Named = Pick<Provider, 'id' | 'name' | 'type' | 'baseUrl'> & Partial<Pick<Provider, 'sourceRef'>>;
 
 /**

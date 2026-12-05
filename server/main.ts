@@ -19,6 +19,7 @@ import { ProviderAccountManager } from './providers/accounts/manager.ts';
 import { ProviderRegistry } from './providers/registry.ts';
 import { Runtime } from './runtime.ts';
 import { Scheduler } from './scheduler.ts';
+import { scheduleSweep } from './cleanup.ts';
 import { Store } from './store.ts';
 import { SystemProxyFollower } from './sysproxy.ts';
 import type { ProxyInUse } from './sysproxy.ts';
@@ -260,6 +261,8 @@ async function main(): Promise<void> {
 
   const scheduler = new Scheduler(runtime);
   scheduler.start();
+  // Attachments and image copies no conversation refers to any more.
+  scheduleSweep();
 
   const sse = new SseHub(store.bus);
   const tls = args.cert && args.key ? { cert: fs.readFileSync(args.cert), key: fs.readFileSync(args.key) } : undefined;
@@ -456,7 +459,24 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
   process.on('SIGHUP', () => void shutdown(0));
-  process.on('uncaughtException', (e) => console.error('[uncaught]', e));
+  // One stray error must not take the running conversations down with it, but state is saved at
+  // once in case the process is in a bad way, and a server that keeps failing stops cleanly
+  // (the desktop app then offers to restart it) instead of limping on.
+  let failures: number[] = [];
+  process.on('uncaughtException', (e) => {
+    console.error('[uncaught]', e);
+    try {
+      store.flushSync();
+    } catch {
+      /* nothing more to do */
+    }
+    const t = Date.now();
+    failures = [...failures.filter((x) => t - x < 60_000), t];
+    if (failures.length >= 20) {
+      console.error('[fatal] 20 unexpected errors within a minute: stopping the server.');
+      void shutdown(1);
+    }
+  });
   process.on('unhandledRejection', (e) => console.error('[unhandled]', e));
   // A parent (desktop shell, launcher) can ask us to stop by closing our stdin.
   if (process.env.SUPER_CODEX_EXIT_ON_STDIN_CLOSE === '1') process.stdin.on('end', () => void shutdown(0)).resume();

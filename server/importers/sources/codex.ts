@@ -850,6 +850,9 @@ function threadNames(home: string): Map<string, string> {
   return m;
 }
 
+/** The rollout files found by the last walk, reused by `load` for a short while. */
+let rolloutList: { home: string; at: number; paths: Promise<string[]> } | undefined;
+
 export const codexImporter: Importer = {
   id: 'codex',
   label: 'Codex',
@@ -887,7 +890,13 @@ export const codexImporter: Importer = {
     }
   },
   async load(env, cand) {
-    const all = (await codexImporter.discover(env)).map((c) => c.path);
+    // Importing a batch loads conversation after conversation: walk the rollouts once for all of them.
+    const home = codexHome(env);
+    if (!rolloutList || rolloutList.home !== home || Date.now() - rolloutList.at > 30_000) {
+      rolloutList = { home, at: Date.now(), paths: codexImporter.discover(env).then((list) => list.map((c) => c.path)) };
+      rolloutList.paths.catch(() => (rolloutList = undefined));
+    }
+    const all = await rolloutList.paths;
     const segs = await codexSegments(cand.path, all);
     const own = codexMetaFromLines(await headLines(cand.path, 4, 16 * 1024 * 1024));
     const conv = await parseCodexLines(segs.length > 1 ? segmentLines(segs) : readLines(cand.path));

@@ -454,6 +454,8 @@ export interface ModelInfo {
   custom?: boolean;
   /** USD per million tokens, used for the usage meter. */
   price?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
+  /** Fields the user changed by hand (set by the server); refreshing the model list keeps them. */
+  edited?: string[];
 }
 
 export interface AcpAgentConfig {

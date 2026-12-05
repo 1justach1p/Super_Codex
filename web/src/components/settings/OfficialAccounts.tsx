@@ -10,6 +10,7 @@ import { useStore } from '../../store.ts';
 import { Button, Field, Spinner } from '../../ui.tsx';
 import { cx } from '../../util.ts';
 import { CHATGPT_USAGE_URL, ChatGptUsageLink } from '../ChatGptUsageLink.tsx';
+import { channelMatches } from './provider/listSearch.ts';
 import { ProviderIcon, ProviderIconBox } from './provider/ProviderIcon.tsx';
 import { httpsUrl, useOfficialAccountAttempt } from './provider/useOfficialAccountAttempt.ts';
 import { Card, Section, isApiType, openUrl, upsertProvider } from './shared.tsx';
@@ -23,14 +24,24 @@ function oauthVendor(channel: OfficialAccountChannel): OfficialAccountVendor | u
   if (channel.id === 'chatgpt' || channel.id === 'gemini' || channel.id === 'claude') return channel.id;
 }
 
-export function OfficialAccounts({ presets }: { presets: Presets }) {
+/**
+ * `terms` filters the channels (see listSearch.ts). Cards that do not match are hidden rather
+ * than unmounted, so a sign-in in progress survives a search. `onHits` gets the number of
+ * matching channels, or null while they are still loading.
+ */
+export function OfficialAccounts({ presets, terms = [], onHits }: { presets: Presets; terms?: string[]; onHits?: (n: number | null) => void }) {
   const t = useT();
-  const providers = useStore((s) => s.providers);
+  // Only the official-account entries change what this section shows: editing or testing any
+  // other provider must not fetch it again.
+  const accounts = useStore((s) => s.providers.filter((p) => p.officialAccount).map((p) => `${p.id}:${p.name}:${p.enabled ? 1 : 0}:${p.models.length}`).join('|'));
   const connected = useStore((s) => s.connected);
   const [status, setStatus] = useState<OfficialAccountStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
   const refresh = () => setRevision((n) => n + 1);
+  const searching = terms.length > 0;
+  const hits = status ? status.channels.filter((c) => channelMatches(terms, c)).length : null;
+  useEffect(() => onHits?.(hits), [hits, onHits]);
 
   useEffect(() => {
     let alive = true;
@@ -43,10 +54,10 @@ export function OfficialAccounts({ presets }: { presets: Presets }) {
       () => { if (alive) setFailed(true); },
     );
     return () => { alive = false; };
-  }, [providers, connected, revision]);
+  }, [accounts, connected, revision]);
 
   return (
-    <Section title={t('official.title')}>
+    <Section title={t('official.title')} style={searching && hits === 0 && !failed ? { display: 'none' } : undefined}>
       {failed ? (
         <div className="st-error pv-official-feedback" role="alert">
           <TriangleAlert size={14} aria-hidden />
@@ -63,7 +74,7 @@ export function OfficialAccounts({ presets }: { presets: Presets }) {
           const vendor = oauthVendor(channel);
           const keyDetail = channel.mode === 'api-key' ? t(channel.id === 'kimi-code' ? 'official.kimi.personal' : 'provider.apiKey') : undefined;
           return (
-            <Card key={`${channel.id}/${channel.mode}`} className="pv-official-card">
+            <Card key={`${channel.id}/${channel.mode}`} className="pv-official-card" style={channelMatches(terms, channel) ? undefined : { display: 'none' }}>
               {vendor ? (
                 <OAuthChannel channel={channel} vendor={vendor} local={status.local} presets={presets} refresh={refresh} />
               ) : (

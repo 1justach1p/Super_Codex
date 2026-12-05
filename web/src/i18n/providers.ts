@@ -225,6 +225,9 @@ defineStrings(
     'pv.list.test': 'Test',
     'pv.list.edit': 'Edit {name}',
     'pv.list.more': 'More actions for {name}',
+    'pv.list.search': 'Search providers, URLs or models',
+    'pv.list.searchLabel': 'Search providers',
+    'pv.list.noResultsHint': 'Names, request URLs and model IDs are searched. Try another word.',
 
     // ───────── deep link ─────────
     'pv.dl.open': 'Import from a link…',
@@ -465,6 +468,9 @@ defineStrings(
       'pv.list.test': '测试',
       'pv.list.edit': '编辑 {name}',
       'pv.list.more': '{name} 的更多操作',
+      'pv.list.search': '搜索供应商、网址或模型',
+      'pv.list.searchLabel': '搜索供应商',
+      'pv.list.noResultsHint': '可以搜名称、请求地址和模型 ID，换个关键词试试。',
 
       'pv.dl.open': '从链接导入…',
       'pv.dl.title': '从链接导入',
@@ -701,6 +707,9 @@ defineStrings(
       'pv.list.test': 'Tester',
       'pv.list.edit': 'Modifier {name}',
       'pv.list.more': 'Autres actions pour {name}',
+      'pv.list.search': 'Rechercher un fournisseur, une adresse ou un modèle',
+      'pv.list.searchLabel': 'Rechercher parmi les fournisseurs',
+      'pv.list.noResultsHint': 'La recherche porte sur les noms, les adresses et les identifiants de modèle. Essayez un autre mot.',
 
       'pv.dl.open': 'Importer depuis un lien…',
       'pv.dl.title': 'Importer depuis un lien',

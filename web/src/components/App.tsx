@@ -25,13 +25,20 @@ import { WorktreeGone } from './Worktree.tsx';
  * Nothing to talk to yet. Said where the user is looking, with the ways in: the providers
  * already set up in CC Switch on this computer, official account access, and API keys.
  */
+/** What CC Switch offers, read at most once a minute (the welcome page comes back with every empty tab). */
+let ccSwitchFound: { at: number; n: Promise<number> } | undefined;
+
 function WelcomeSetup() {
   const t = useT();
   const [found, setFound] = useState(0);
   useEffect(() => {
     let alive = true;
-    api.importPreview().then(
-      (r) => alive && setFound(r.candidates.filter((c) => !c.exists && c.hasKey).length),
+    if (!ccSwitchFound || Date.now() - ccSwitchFound.at > 60_000) {
+      ccSwitchFound = { at: Date.now(), n: api.importPreview().then((r) => r.candidates.filter((c) => !c.exists && c.hasKey).length) };
+      ccSwitchFound.n.catch(() => (ccSwitchFound = undefined));
+    }
+    ccSwitchFound.n.then(
+      (n) => alive && setFound(n),
       () => {},
     );
     return () => {
@@ -195,10 +202,30 @@ function useGlobalShortcuts(): void {
 
 /** Tell the user when a turn finishes while they are looking elsewhere. */
 function useTurnNotifications(): void {
+  // Browsers only show notifications once allowed, and only ask on a user gesture: ask on the
+  // first click or key press while the setting is on and nothing has been decided yet.
+  useEffect(() => {
+    if (!('Notification' in window)) return;
+    const ask = () => {
+      if (Notification.permission !== 'default') return stop();
+      if (!useStore.getState().settings?.notifications) return;
+      stop();
+      void Notification.requestPermission().catch(() => {});
+    };
+    const stop = () => {
+      window.removeEventListener('pointerdown', ask, true);
+      window.removeEventListener('keydown', ask, true);
+    };
+    window.addEventListener('pointerdown', ask, true);
+    window.addEventListener('keydown', ask, true);
+    return stop;
+  }, []);
   useEffect(
     () =>
       useStore.subscribe((s, prev) => {
-        if (!s.settings?.notifications || !document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+        // "Elsewhere": another tab, or another app in front of this window.
+        const away = document.hidden || !document.hasFocus();
+        if (!s.settings?.notifications || !away || !('Notification' in window) || Notification.permission !== 'granted') return;
         for (const th of Object.values(s.threads)) {
           const before = prev.threads[th.id];
           if (before && (before.status === 'running' || before.status === 'waiting') && before.status !== th.status && th.status !== 'running') {

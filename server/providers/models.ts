@@ -10,7 +10,8 @@ import { catalogModelFacts } from './ccswitch/modelTable.ts';
 export function detectFamily(id: string): ModelFamily {
   const s = id.toLowerCase();
   if (/claude|fable|mythos|\bopus\b|\bsonnet\b|\bhaiku\b/.test(s)) return 'claude';
-  if (/gemini|gemma/.test(s)) return 'gemini';
+  // Not Gemma: Google's open models have neither Gemini's limits nor its thinking controls.
+  if (/gemini/.test(s)) return 'gemini';
   // Kimi Code also lists bare `k3` / `k3-256k`.
   if (/kimi|moonshot|(^|\/)k\d(\.\d+)?(-[a-z0-9]+)*$/.test(s)) return 'kimi';
   if (/deepseek/.test(s)) return 'deepseek';

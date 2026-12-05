@@ -4,8 +4,8 @@
 // "Add provider" (the vendor picker) and the import from a CC Switch link.
 import '../../i18n/providers.ts';
 import '../../styles/providers.css';
-import { BadgeCheck, Boxes, ChevronDown, ChevronRight, Download, Gauge, KeyRound, Link2, Plus } from 'lucide-react';
-import { useState } from 'react';
+import { BadgeCheck, Boxes, ChevronDown, ChevronRight, Download, Gauge, KeyRound, Link2, Plus, Search, X } from 'lucide-react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { ProviderPreset } from '../../../../shared/types.ts';
 import { useT } from '../../i18n/index.ts';
 import { toast, useStore } from '../../store.ts';
@@ -13,8 +13,9 @@ import { Button, Dropdown, EmptyState, IconButton } from '../../ui.tsx';
 import { cx } from '../../util.ts';
 import { OfficialAccounts } from './OfficialAccounts.tsx';
 import { DeepLinkImport } from './provider/DeepLinkImport.tsx';
+import { providerMatches, searchTerms } from './provider/listSearch.ts';
 import { ProviderCard, testProvider } from './provider/ProviderCard.tsx';
-import { setProviderView, useProviderUi } from './provider/state.ts';
+import { setProviderQuery, setProviderView, useProviderUi } from './provider/state.ts';
 import { VendorPicker } from './provider/VendorPicker.tsx';
 import { Pane, Section, isApiType, usePresets } from './shared.tsx';
 import { pushModal, replaceModal } from './stack.ts';
@@ -62,6 +63,30 @@ function ProviderList({ presets, onAdd }: { presets: ProviderPreset[] | null; on
   const openLink = () => setProviderView('link');
   const configured = providers.filter((p) => !p.officialAccount);
   const testable = configured.filter((p) => p.enabled && isApiType(p.type));
+
+  // Search: filters the official connections and the configured providers alike.
+  const q = useProviderUi((s) => s.query);
+  const query = useDeferredValue(q);
+  const terms = useMemo(() => searchTerms(query), [query]);
+  const searching = terms.length > 0;
+  const shown = searching ? configured.filter((p) => providerMatches(terms, p)) : configured;
+  const [officialHits, setOfficialHits] = useState<number | null>(null);
+  const nothingFound = searching && shown.length === 0 && officialHits === 0;
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  // ⌘F / Ctrl+F goes to the search field — only while Settings itself is on top (not under the editor or a confirmation).
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && useStore.getState().modal?.type === 'settings') {
+        e.preventDefault();
+        e.stopPropagation();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', h, true);
+    return () => window.removeEventListener('keydown', h, true);
+  }, []);
 
   const testAll = async () => {
     setTesting(true);
@@ -113,7 +138,52 @@ function ProviderList({ presets, onAdd }: { presets: ProviderPreset[] | null; on
         </>
       }
     >
-      <OfficialAccounts presets={presets} />
+      {providers.length ? (
+        <div className="st-search pv-search" role="search">
+          <Search size={14} strokeWidth={1.8} />
+          <input
+            ref={searchRef}
+            className="input"
+            value={q}
+            onChange={(e) => setProviderQuery(e.target.value)}
+            placeholder={t('pv.list.search')}
+            aria-label={t('pv.list.searchLabel')}
+            spellCheck={false}
+            autoComplete="off"
+            enterKeyHint="search"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && q) {
+                // Clear first; a second Escape closes Settings as usual.
+                e.stopPropagation();
+                e.preventDefault();
+                setProviderQuery('');
+              }
+            }}
+          />
+          {q ? (
+            <button
+              type="button"
+              className="icon-btn sm pv-search-clear"
+              aria-label={t('pv.pick.clear')}
+              title={t('pv.pick.clear')}
+              onClick={() => {
+                setProviderQuery('');
+                searchRef.current?.focus();
+              }}
+            >
+              <X size={13} strokeWidth={2} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <OfficialAccounts presets={presets} terms={terms} onHits={setOfficialHits} />
+      {nothingFound ? (
+        <EmptyState icon={Search} title={t('pv.pick.noResults', { query: query.trim() })} text={t('pv.list.noResultsHint')}>
+          <Button size="sm" onClick={() => setProviderQuery('')}>
+            {t('pv.pick.clear')}
+          </Button>
+        </EmptyState>
+      ) : null}
       {providers.length === 0 ? (
         <div className="st-ways-wrap">
           <EmptyState icon={Boxes} title={t('provider.empty.title')} text={t('provider.empty.text')} />
@@ -149,10 +219,10 @@ function ProviderList({ presets, onAdd }: { presets: ProviderPreset[] | null; on
           </div>
         </div>
       ) : null}
-      {configured.length ? (
+      {shown.length ? (
         <Section title={t('official.configured')}>
           <div className="st-list">
-            {configured.map((p, i) => (
+            {shown.map((p, i) => (
               <ProviderCard key={p.id} p={p} i={i} />
             ))}
           </div>

@@ -41,6 +41,26 @@ export function nextRun(s: Pick<Schedule, 'trigger' | 'lastRunAt'>, from = now()
   }
 }
 
+const MISSED_RUN_WINDOW = 24 * 3600_000;
+const PERMISSION_MODES = new Set(['readonly', 'ask', 'auto', 'full']);
+
+function checkPermissionMode(mode: unknown): void {
+  if (!PERMISSION_MODES.has(String(mode))) throw new HttpError(400, 'Unknown permission mode');
+}
+
+/** A trigger as the client sends it: a known type with the fields that type needs. */
+function checkTrigger(t: unknown): void {
+  const x = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>;
+  const time = (v: unknown) => typeof v === 'string' && /^\d{1,2}:\d{2}$/.test(v);
+  const ok =
+    x.type === 'interval' ? typeof x.minutes === 'number' && Number.isFinite(x.minutes) && x.minutes >= 1
+    : x.type === 'daily' ? time(x.time)
+    : x.type === 'weekly' ? time(x.time) && Array.isArray(x.days) && x.days.every((d) => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6)
+    : x.type === 'once' ? typeof x.at === 'number' && Number.isFinite(x.at)
+    : false;
+  if (!ok) throw new HttpError(400, 'Invalid schedule trigger');
+}
+
 /** Runs saved prompts on a timetable; each run opens a new session in its workspace. */
 export class Scheduler implements SchedulerControl {
   private schedules: Schedule[] = [];
@@ -55,9 +75,13 @@ export class Scheduler implements SchedulerControl {
 
   start(): void {
     this.schedules = readJsonSync<{ schedules: Schedule[] }>(dataDir('schedules.json'), { schedules: [] }).schedules ?? [];
+    const t = now();
     for (const s of this.schedules) {
       if (s.lastStatus === 'running') s.lastStatus = 'failed';
-      s.nextRunAt = s.enabled ? nextRun(s) : undefined;
+      // A run that fell due while the app was closed happens once, on the first tick — when it
+      // was missed by less than a day; older ones are skipped rather than surprising the user.
+      const missed = s.enabled && !!s.nextRunAt && s.nextRunAt <= t && t - s.nextRunAt < MISSED_RUN_WINDOW;
+      if (!missed) s.nextRunAt = s.enabled ? nextRun(s) : undefined;
     }
     this.runtime.store.bus.on((ev) => {
       // A run's conversation deleted while it ran never reports back: without this the task
@@ -129,6 +153,8 @@ export class Scheduler implements SchedulerControl {
   create(input: Partial<Schedule>): Schedule {
     if (!input.workspaceId || !this.runtime.store.workspaces.has(input.workspaceId)) throw new HttpError(400, 'A workspace is required');
     if (!input.prompt?.trim()) throw new HttpError(400, 'A prompt is required');
+    if (input.trigger !== undefined) checkTrigger(input.trigger);
+    if (input.permissionMode !== undefined) checkPermissionMode(input.permissionMode);
     const s: Schedule = {
       id: newId('sc'),
       name: (input.name ?? '').trim() || input.prompt.trim().split('\n')[0].slice(0, 60),
@@ -150,11 +176,18 @@ export class Scheduler implements SchedulerControl {
   update(id: string, patch: Partial<Schedule>): Schedule {
     const s = this.schedules.find((x) => x.id === id);
     if (!s) throw new HttpError(404, 'Schedule not found');
+    // Validate everything before touching the record (as `create` does).
+    if (patch.workspaceId !== undefined && !this.runtime.store.workspaces.has(patch.workspaceId)) throw new HttpError(400, 'A workspace is required');
+    if (patch.prompt !== undefined && !String(patch.prompt).trim()) throw new HttpError(400, 'A prompt is required');
+    if (patch.trigger !== undefined) checkTrigger(patch.trigger);
+    if (patch.permissionMode !== undefined) checkPermissionMode(patch.permissionMode);
     // A one-off task that already ran is re-armed when it is given a new time.
     if (patch.trigger?.type === 'once' && (s.trigger.type !== 'once' || s.trigger.at !== patch.trigger.at)) s.lastRunAt = undefined;
     for (const k of ['name', 'workspaceId', 'prompt', 'model', 'effort', 'permissionMode', 'enabled', 'trigger'] as const) {
       if (patch[k] !== undefined) (s as unknown as Record<string, unknown>)[k] = patch[k];
     }
+    s.prompt = s.prompt.trim();
+    s.name = (s.name ?? '').trim() || s.prompt.split('\n')[0].slice(0, 60);
     s.nextRunAt = s.enabled ? nextRun(s) : undefined;
     this.changed();
     return s;

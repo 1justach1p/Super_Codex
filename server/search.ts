@@ -22,7 +22,7 @@ export async function searchTranscripts(store: Store, query: string, limit = 60)
       const th = store.threads.get(tid);
       if (!th) continue;
       let perThread = 0;
-      const items = await store.getItems(tid);
+      const items = await store.peekItems(tid);
       for (let i = items.length - 1; i >= 0 && perThread < 4 && hits.length < limit; i--) {
         const it = items[i];
         if (it.type !== 'user' && it.type !== 'assistant') continue;

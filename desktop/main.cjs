@@ -572,16 +572,21 @@ function senderWindow(e) {
   return BrowserWindow.fromWebContents(e.sender);
 }
 
-ipcMain.on('sc:minimize', (e) => senderWindow(e)?.minimize());
+/** The window of a message from the app or its splash page; null for any other page. */
+function trustedWindow(e) {
+  return isTrustedFrame(e.senderFrame) ? senderWindow(e) : null;
+}
+
+ipcMain.on('sc:minimize', (e) => trustedWindow(e)?.minimize());
 ipcMain.on('sc:toggle-maximize', (e) => {
-  const w = senderWindow(e);
+  const w = trustedWindow(e);
   if (!w) return;
   if (w.isFullScreen()) w.setFullScreen(false);
   else if (w.isMaximized()) w.unmaximize();
   else w.maximize();
 });
-ipcMain.on('sc:close', (e) => senderWindow(e)?.close());
-ipcMain.handle('sc:is-maximized', (e) => !!senderWindow(e)?.isMaximized());
+ipcMain.on('sc:close', (e) => trustedWindow(e)?.close());
+ipcMain.handle('sc:is-maximized', (e) => !!trustedWindow(e)?.isMaximized());
 
 ipcMain.handle('sc:pick-folder', async (e, defaultPath) => {
   if (!isTrustedFrame(e.senderFrame)) return null;
@@ -829,15 +834,16 @@ app.whenReady().then(() => {
 
   // Only the app itself may ask for anything, and only for what it needs: the microphone
   // (dictation), writing to the clipboard (copy buttons) and element fullscreen. Everything
-  // else — camera, screen capture, location, notifications, devices… — is denied.
-  // Notifications can be opted into with `"allowNotifications": true` in desktop.json.
+  // else — camera, screen capture, location, devices… — is denied. Notifications ("turn finished")
+  // follow the app's own Notifications setting; `"allowNotifications": false` in desktop.json
+  // turns them off whatever that setting says.
   const allowed = (permission, url, details) => {
     if (!isAppUrl(url)) return false;
     if (permission === 'media') {
       const types = details?.mediaTypes ?? (details?.mediaType ? [details.mediaType] : []);
       return types.length > 0 && types.every((x) => x === 'audio');
     }
-    if (permission === 'notifications') return state.allowNotifications === true;
+    if (permission === 'notifications') return typeof state.allowNotifications === 'boolean' ? state.allowNotifications : settings()?.notifications !== false;
     return permission === 'fullscreen' || permission === 'clipboard-sanitized-write';
   };
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => callback(allowed(permission, details?.requestingUrl || wc?.getURL() || '', details)));

@@ -264,7 +264,8 @@ export function buildApi(d: ApiDeps): Router {
     if (c.body?.kind !== undefined) se.kind = sessionKind(c.body.kind) ?? se.kind;
     if (typeof c.body?.activeThreadId === 'string' && se.threadIds.includes(c.body.activeThreadId)) se.activeThreadId = c.body.activeThreadId;
     if (Array.isArray(c.body?.threadIds)) {
-      const next = (c.body.threadIds as string[]).filter((id) => se.threadIds.includes(id));
+      // A reordering only: the same tabs, each once (a repeated id would push another tab out).
+      const next = [...new Set((c.body.threadIds as unknown[]).map(String))].filter((id) => se.threadIds.includes(id));
       if (next.length === se.threadIds.length) se.threadIds = next;
     }
     store.putSession(se);
@@ -493,7 +494,7 @@ export function buildApi(d: ApiDeps): Router {
     const diff = await git.diffAll(ws.path, Array.isArray(c.body?.files) && c.body.files.length ? c.body.files : undefined);
     if (!diff.trim()) throw new HttpError(400, 'There are no changes to describe.');
     try {
-      return { message: await generateCommitMessage(resolved, store.settings, diff, await git.recentSubjects(ws.path)) };
+      return { message: await generateCommitMessage(resolved, store.settings, diff, await git.recentSubjects(ws.path), runtime.auxUsage(resolved)) };
     } catch (e) {
       throw new HttpError(502, describeError(e));
     }

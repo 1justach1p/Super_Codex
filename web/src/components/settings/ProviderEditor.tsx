@@ -12,7 +12,7 @@ import { useT } from '../../i18n/index.ts';
 import { providerTools } from '../../providerTools.ts';
 import { reportError, run, toast, useStore } from '../../store.ts';
 import { Button, Collapse, EmptyState, Field, IconButton, Modal, Segmented, Switch } from '../../ui.tsx';
-import { cx } from '../../util.ts';
+import { cx, presetIdOf } from '../../util.ts';
 import { ApiKeyField, apiKeyLink } from './provider/ApiKeyField.tsx';
 import { BasicFields } from './provider/BasicFields.tsx';
 import { CheckChip, runCheck } from './provider/CheckStatus.tsx';
@@ -86,7 +86,8 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
   const [savedId, setSavedId] = useState(providerId);
   const [editionId, setEditionId] = useState(presetId);
   const orig = savedId ? providers.find((p) => p.id === savedId) : undefined;
-  const preset = presets?.find((p) => p.id === (editionId ?? orig?.sourceRef));
+  const origPreset = orig ? presetIdOf(orig) : undefined;
+  const preset = presets?.find((p) => p.id === (editionId ?? origPreset));
   const editions = useMemo(() => (preset && presets && !savedId ? editionsOf(presets, preset) : preset ? [preset] : []), [preset, presets, savedId]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const base = useRef('');
@@ -580,10 +581,12 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
                           </Row>
                         ) : null}
                         <Row label={t('provider.opt.webSearch')} desc={t('provider.opt.webSearchDesc')}>
+                          {/* Auto = the vendor's default (on where it is free, off where it is a paid add-on such as MiMo's). */}
                           <Segmented
-                            value={d.options.webSearch === 'off' ? 'off' : 'on'}
-                            onChange={(v) => setOpt('webSearch', v === 'off' ? 'off' : '')}
+                            value={d.options.webSearch === 'off' || d.options.webSearch === 'on' ? d.options.webSearch : 'auto'}
+                            onChange={(v) => setOpt('webSearch', v === 'auto' ? '' : v)}
                             options={[
+                              { value: 'auto', label: t('provider.opt.auto') },
                               { value: 'on', label: t('provider.opt.on') },
                               { value: 'off', label: t('provider.opt.off') },
                             ]}

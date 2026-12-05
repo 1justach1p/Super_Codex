@@ -12,7 +12,7 @@ import type { ProviderPreset } from '../../../../../shared/types.ts';
 import { useT } from '../../../i18n/index.ts';
 import { useStore } from '../../../store.ts';
 import { Button, EmptyState, IconButton } from '../../../ui.tsx';
-import { cx } from '../../../util.ts';
+import { cx, presetIdOf } from '../../../util.ts';
 import { Pane } from '../shared.tsx';
 import { ProviderIconBox } from './ProviderIcon.tsx';
 import type { PickCategory, VendorRow } from './presetGroups.ts';
@@ -41,7 +41,7 @@ export function VendorPicker({ presets, onBack, onPick }: { presets: ProviderPre
   const [q, setQ] = useState('');
   const query = useDeferredValue(q);
   const searchRef = useRef<HTMLInputElement>(null);
-  const added = useMemo(() => new Set(providers.map((p) => p.sourceRef).filter(Boolean) as string[]), [providers]);
+  const added = useMemo(() => new Set(providers.map(presetIdOf).filter(Boolean) as string[]), [providers]);
 
   // ⌘F / Ctrl+F goes back to the search field — only while Settings itself is on top (not under the editor or a confirmation).
   useEffect(() => {

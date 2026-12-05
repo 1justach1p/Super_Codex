@@ -71,7 +71,8 @@ const at = (program: string, rest: string, flags = '') => new RegExp(`${AT}(?:${
 
 /** Commands that must be confirmed even in full-access mode, matched where they run as a command. */
 const CATASTROPHIC: RegExp[] = [
-  at('rm', String.raw`\s+(?:-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(?:-[a-zA-Z]+\s+)*(?:\/|~\/?|\$HOME\/?|\/\*|~\/\*|\$HOME\/\*|[a-zA-Z]:[\\/]?)(?:\s|$)`),
+  // Short or long options in any order (`-rf`, `--recursive --force`, `--no-preserve-root`), then the root, home or a drive.
+  at('rm', String.raw`\s+(?:--?[a-zA-Z][\w-]*\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:--?[a-zA-Z][\w-]*\s+)*(?:\/|~\/?|\$HOME\/?|\$\{HOME\}\/?|\/\*|~\/\*|\$HOME\/\*|\$\{HOME\}\/\*|[a-zA-Z]:[\\/]?)(?:\s|$)`),
   at('Remove-Item', String.raw`\b[^;&|\n]*-Recurse[^;&|\n]*\s(?:[a-zA-Z]:[\\/]?|~|\$HOME|\$env:USERPROFILE)(?:\s|$)`, 'i'),
   at(String.raw`mkfs(?:\.\w+)?|fdisk|diskpart|format`, String.raw`(?:\.(?:exe|com))?\s+(?:\/dev\/|[a-zA-Z]:)`, 'i'),
   at('dd', String.raw`\s[^;&|\n]*\bof=\/dev\/(?:sd|nvme|hd|disk)`),
@@ -334,6 +335,8 @@ function segmentIsReadOnly(seg: string): boolean {
     if (!sub) return true;
     const rest = args.slice(i + 1);
     if (rest.some((a) => GIT_RISKY_OPTION.test(a) || (sub === 'ls-remote' && /^-u/.test(a)))) return false;
+    // `git reflog` lists; `reflog expire` / `reflog delete` throw history away.
+    if (sub === 'reflog') return !/^(expire|delete|drop)$/.test(rest[0] ?? '');
     if (GIT_READ_ONLY.has(sub)) return true;
     // `git branch <name>` creates a branch; a bare name is only a filter together with a listing flag.
     if (sub === 'branch' && !rest.some((a) => /^(-l|--list|--contains|--no-contains|--merged|--no-merged|--points-at)$/.test(a)) && rest.some((a) => !a.startsWith('-'))) return false;

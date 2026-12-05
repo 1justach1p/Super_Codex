@@ -131,6 +131,18 @@ test('isCatastrophic: commands run through a shell, an interpreter or a wrapper 
   assert.equal(isCatastrophic('cmd /c "rd /s /q C:\\"', 'powershell'), true);
 });
 
+test('isCatastrophic: rm with long options or ${HOME}, and only on the root, home or a drive', () => {
+  for (const c of ['rm --no-preserve-root -rf /', 'rm --recursive --force ~', 'rm -r --force ${HOME}', 'rm -fr --one-file-system /*']) assert.equal(isCatastrophic(c, 'bash'), true, c);
+  for (const c of ['rm -rf ./build', 'rm --recursive --force dist', 'rm -rf /tmp/x', 'rm --force ~/notes.txt']) assert.equal(isCatastrophic(c, 'bash'), false, c);
+});
+
+test('analyzeCommand: git reflog lists, reflog expire/delete do not count as read-only', () => {
+  assert.equal(analyzeCommand('git reflog').readOnly, true);
+  assert.equal(analyzeCommand('git reflog show HEAD').readOnly, true);
+  assert.equal(analyzeCommand('git reflog expire --expire=now --all').readOnly, false);
+  assert.equal(analyzeCommand('git reflog delete HEAD@{1}').readOnly, false);
+});
+
 test('analyzeCommand: catastrophic is detected even when the line contains a substitution', () => {
   const a = analyzeCommand('echo $(date); rm -rf /');
   assert.equal(a.catastrophic, true);

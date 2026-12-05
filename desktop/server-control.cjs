@@ -279,11 +279,14 @@ async function serverCommand() {
   return { node: await findNode(runsTypeScript, versions), entry };
 }
 
-function rotateLog(file) {
+const LOG_LIMIT = 5 * 1024 * 1024;
+
+/** Move a log over `limit` bytes to `<file>.1` (replacing the previous one). */
+function rotateLog(file, limit = LOG_LIMIT) {
   try {
-    if (fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, `${file}.1`);
+    if (fs.statSync(file).size > limit) fs.renameSync(file, `${file}.1`);
   } catch {
-    /* no log yet */
+    /* no log yet, or it is busy: try again next time */
   }
 }
 
@@ -314,9 +317,29 @@ async function ensureServer(opts = {}) {
   fs.mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, 'server.log');
   rotateLog(logFile);
-  const log = fs.createWriteStream(logFile, { flags: 'a' });
-  log.on('error', () => {});
-  log.write(`\n===== ${new Date().toISOString()}  starting server with ${node.file} (Node ${node.version}), ${entry.built ? 'built' : 'from sources'}${entry.note ? ` — ${entry.note}` : ''} =====\n`);
+  const openLog = () => {
+    const s = fs.createWriteStream(logFile, { flags: 'a' });
+    s.on('error', () => {});
+    return s;
+  };
+  let log = openLog();
+  let logBytes = 0;
+  try {
+    logBytes = fs.statSync(logFile).size;
+  } catch {
+    /* new file */
+  }
+  /** Append to server.log, which is rotated while the server runs too (a server can run for weeks). */
+  const writeLog = (s) => {
+    log.write(s);
+    logBytes += Buffer.byteLength(s);
+    if (logBytes <= LOG_LIMIT) return;
+    log.end();
+    rotateLog(logFile, 0);
+    log = openLog();
+    logBytes = 0;
+  };
+  writeLog(`\n===== ${new Date().toISOString()}  starting server with ${node.file} (Node ${node.version}), ${entry.built ? 'built' : 'from sources'}${entry.note ? ` — ${entry.note}` : ''} =====\n`);
 
   const env = { ...process.env, ...node.env, SUPER_CODEX_EXIT_ON_STDIN_CLOSE: '1' };
   // Electron's own switches must not leak into a plain Node process.
@@ -335,7 +358,7 @@ async function ensureServer(opts = {}) {
   const exitListeners = [];
   const keep = (s) => {
     tail = (tail + s).slice(-6000);
-    log.write(s);
+    writeLog(s);
     if (opts.onLog) opts.onLog(s);
   };
 

@@ -793,7 +793,8 @@ export class Runtime {
     }
 
     const act = this.active.get(threadId);
-    if (act && input.mode === 'queue') {
+    // `/compact` cannot go into a running turn (the model would only read the word): it waits for the turn to end.
+    if (act && (input.mode === 'queue' || (text === '/compact' && !attachments.length))) {
       // Read when it goes out (`sendQueued`), as if typed then: `/goal …` and `/compact` included.
       thread.queued.push({ id: newId('q'), text, attachments: attachments.length ? attachments : undefined, ts: now() });
       this.store.putThread(thread);
@@ -1310,9 +1311,10 @@ export class Runtime {
     this.scheduleGitRefresh(workspace);
 
     const goalGoesOn = mode !== 'compact' ? await this.settleGoal(live, outcome, turnId, goalTrack, engine.id) : false;
-    // Messages queued during the turn go out next, unless the turn broke.
-    // (While the server stops they stay queued, for the next start.)
-    if (outcome.status !== 'failed' && live.queued.length && !this.active.has(threadId) && !this.closing) {
+    // Messages queued during the turn go out next, unless the turn broke or was stopped: stopping
+    // hands control back, and what waits stays queued (to send now, edit or remove).
+    // (While the server stops they stay queued too, for the next start.)
+    if (outcome.status === 'completed' && live.queued.length && !this.active.has(threadId) && !this.closing) {
       const next = live.queued.shift()!;
       this.store.putThread(live);
       this.sendQueued(live, next);
@@ -1341,9 +1343,17 @@ export class Runtime {
     };
     apply(fallback);
     if (!titler || text.length < 12) return;
-    generateTitle(titler, this.store.settings, text)
+    generateTitle(titler, this.store.settings, text, this.auxUsage(titler))
       .then((t) => t && apply(t))
       .catch(() => {});
+  }
+
+  /** Puts what a one-off request outside any turn (a title, a commit message) used on the usage meter. */
+  auxUsage(resolved: ResolvedModel): (u: UsageInfo) => void {
+    return (u) => {
+      const cost = resolved.provider.officialAccount === 'chatgpt' ? 0 : (u.costUsd ?? estimateCost(resolved.model, { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cachedTokens, cacheWrite: u.cacheWriteTokens }));
+      this.usage.add({ provider: resolved.provider.name, model: resolved.model.id, input: u.inputTokens, output: u.outputTokens, cached: u.cachedTokens ?? 0, cost });
+    };
   }
 
   /** Recompute git state shortly after file activity and push it to clients. */
