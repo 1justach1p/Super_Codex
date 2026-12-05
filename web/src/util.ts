@@ -171,19 +171,29 @@ export function providerName(p: Pick<Provider, 'id' | 'name'>, hints: Map<string
 }
 
 export function copyText(text: string): Promise<boolean> {
-  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).then(() => true, () => false);
-  // Plain-HTTP origins (a phone on the LAN) have no async clipboard; fall back to a hidden textarea.
+  // Where the async clipboard is refused (an embedding browser that denies the permission), the
+  // old way still works while the click that asked is recent.
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).then(() => true, () => copyByTextarea(text));
+  // Plain-HTTP origins (a phone on the LAN) have no async clipboard at all.
+  return Promise.resolve(copyByTextarea(text));
+}
+
+/** Copy through a hidden textarea and `execCommand('copy')`. */
+function copyByTextarea(text: string): boolean {
+  const active = document.activeElement as HTMLElement | null;
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
+    ta.setAttribute('readonly', '');
     ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
     document.body.appendChild(ta);
     ta.select();
     const ok = document.execCommand('copy');
     ta.remove();
-    return Promise.resolve(ok);
+    active?.focus?.({ preventScroll: true });
+    return ok;
   } catch {
-    return Promise.resolve(false);
+    return false;
   }
 }
 
