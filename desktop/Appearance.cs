@@ -83,7 +83,7 @@ namespace SuperCodex {
             {"#424241","#DEDCD6"},{"#434342","#D9D8D2"},{"#575756","#C1BFB7"},{"#494948","#D4D2CC"},{"#686866","#A9A69E"},
             {"#E8E8E6","#242422"},{"#F1EEE9","#292824"},{"#D98B6D","#C6613F"},{"#D97757","#C6613F"},{"#E49879","#D97757"},{"#D77B59","#C6613F"},
             {"#251812","#FFFFFF"},{"#241A16","#FFFFFF"},{"#F8F8F8","#FFFFFF"},{"#2676CF","#2676CF"},{"#286EB9","#2676CF"},{"#337AC8","#2168B5"},
-            {"#985335","#E9C3AF"},{"#88483D","#FFDAD5"},{"#8B503B","#E5BDA9"},{"#15FFFFFF","#10000000"},{"#25FFFFFF","#18000000"},
+            {"#985335","#E9C3AF"},{"#88483D","#FFDAD5"},{"#8B503B","#E5BDA9"},{"#15FFFFFF","#10000000"},{"#25FFFFFF","#18000000"},{"#14FFFFFF","#0E000000"},
             {"#7B000000","#41000000"},{"#AA101010","#44000000"},{"#C42B1C","#C42B1C"},{"#D3A077","#98512F"}
         };
         internal static Color Ink(string key) {
@@ -102,7 +102,10 @@ namespace SuperCodex {
             }
             return (Color)ColorConverter.ConvertFromString(key);
         }
+        // Styles written for the dark theme: recoloured for the light one, and with every
+        // transition cut to nothing when animations are turned off.
         internal static string ThemeMarkup(string xaml) {
+            if(!Motion.Enabled) xaml=Regex.Replace(xaml,@"Duration=(['""])0:0:[0-9.]+\1","Duration=${1}0:0:0${1}");
             return !Light ? xaml : Regex.Replace(xaml,@"#[\da-fA-F]{6}(?:[\da-fA-F]{2})?\b",m=>Ink(m.Value).ToString());
         }
     }

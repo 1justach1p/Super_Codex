@@ -165,9 +165,13 @@ namespace SuperCodex {
         void Suggest() {
             int token=++suggestion;
             suggestionWasVisible=flyoutKind=="mention" || flyoutKind=="command";
-            if(flyoutKind=="mention" || flyoutKind=="command") HideFlyout();
-            if(sending || DialogOpen || settingsHost.Child!=null || input.Text.Length>4096) return;
             var value=input.Text;
+            bool blocked=sending || DialogOpen || settingsHost.Child!=null || value.Length>4096;
+            // A list of files stays up while the next one is fetched: it is replaced when the
+            // answer arrives instead of blinking off and on with every letter.
+            bool keeps=!blocked && flyoutKind=="mention" && workspace!=null && Regex.IsMatch(value,@"(?:^|\s)@[^\s@]*$");
+            if(suggestionWasVisible && !keeps) HideFlyout();
+            if(blocked) return;
             if(Regex.IsMatch(value,@"^/[^\s]*$")) {
                 string q=value.Substring(1).ToLowerInvariant(); int view=viewVersion;
                 Run(async delegate {
@@ -197,7 +201,7 @@ namespace SuperCodex {
                 Run(async delegate {
                     await Task.Delay(110); if(token!=suggestion || view!=viewVersion) return;
                     var files=J.A(await api.Get(WorkspaceUrl+"/files?q="+J.Q(q)));
-                    if(token!=suggestion || view!=viewVersion || input.Text!=value || DialogOpen || settingsHost.Child!=null || flyoutKind!=null) return;
+                    if(token!=suggestion || view!=viewVersion || input.Text!=value || DialogOpen || settingsHost.Child!=null || flyoutKind!=null && flyoutKind!="mention") return;
                     string prefix=value.Substring(0,at); var rows=new List<Choice>();
                     foreach(var t in J.A(state,"threads").Where(t=>Id(t)!=ThreadId).OrderByDescending(t=>J.N(t,"updatedAt"))) {
                         string titleText=TitleOf(t,TitleOf(Find("sessions",J.S(t,"sessionId")),""));
@@ -208,7 +212,8 @@ namespace SuperCodex {
                     foreach(var file in files.Take(24)) {
                         string path=J.S(file,"path"); rows.Add(Option(J.B(file,"dir")?"folder":"file",path,()=>SetInput(prefix+"@"+path+" ")));
                     }
-                    if(rows.Count!=0) PopupMenu(field,380,"mention",rows);
+                    suggestionWasVisible=flyoutKind=="mention";
+                    if(rows.Count!=0) PopupMenu(field,380,"mention",rows); else if(flyoutKind=="mention") HideFlyout();
                 });
             }
         }

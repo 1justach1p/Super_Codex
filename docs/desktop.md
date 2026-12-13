@@ -26,10 +26,30 @@ npm start
 - 原生版支持简体中文、English、Français、跟随 Windows；左上角 Super Codex 或左下角头像 → 语言 / Language / Langue。`Ctrl+,` 的第一组是语言与外观，包含浅色、深色、跟随系统、字号、界面/对话/代码三套字体。选择后点击“保存设置”。字体可搜索、预览和排序。沿用已保存的 CSS 字体列表，本机存在的 Anthropic Sans、Serif、Mono 及其别名直接使用，不分发这些字体。仓库另带 OFL 授权的 Atkinson Hyperlegible Next 拉丁字形。网页的 localStorage 语言不作为桌面端设置，原生端按服务器 locale 或系统语言显示。
 - 输入条右下角圆环显示当前会话的上下文。悬停 140 毫秒预览，点击固定，再点或按 Esc 收起。可查看实际用量、剩余百分比、输入/输出/缓存及服务端提供的估算构成；有记录且空闲时可压缩。`/status` 打开该浮层，`/usage` 打开跨模型的周用量。
 - 左栏可选对话或编程模式。`Ctrl+F` 在当前对话查找；选中文字可引用。文件面板支持新建、重命名、预览、编辑、暂存及按文件提交。计划任务可选间隔、每日、每周或单次。原生端与网页端独立实现，未承诺所有管理操作完全相同。
+- 输入条右侧依次是发送和麦克风。发送是回车箭头；任务进行且输入为空时，同一位置变为方块，点击或按 `Esc` 中止。两者都不带底色。焦点在文件面板内时，`Esc` 先退出文件或 Diff、清空查找，没有可退的一层时才关闭面板。
+
+## 动效
+
+所有时长、曲线和弹簧集中在 `desktop/Motion.cs`，取值沿用网页端的设计变量：按下 60 毫秒，悬停 110，浮层 190，页面和面板 300，按钮回弹 450；进入用 `cubic-bezier(.22,1,.36,1)`，退出用 `(.165,.84,.44,1)`。
+
+- 侧栏和右侧面板改变的是真实宽度，对话区逐帧跟随；对话正文在移动期间按较窄的宽度排一次版，不逐帧重排。
+- 菜单、对话框和提示都有退场：关闭时逻辑状态立即结束，留在屏幕上的只是原位淡出的画面。
+- 折叠的内容按高度展开；手动展开时被点击的标题保持在指针下，不随列表滚动。
+- 控件的悬停、按下、焦点和禁用状态由模板里的图层淡入淡出，不直接换色。滚轮滚动会滑行到位。
+- 设置页切换分区时内容从所在方向进入，进入下一级页面从右侧进入、返回时反向；列表逐行出现。很快完成的操作不显示进度条。
+- 在 Windows「设置 → 辅助功能 → 视觉效果」关闭动画效果或启用高对比度后，所有变化直接到位。`SC_MOTION=0` 或 `SC_MOTION=1` 可强制关闭或开启。
 
 ## 测试与占用
 
 `npm run test:desktop` 在 Windows 创建专用的非交互测试桌面，验证桌面名后才创建 WPF 控件。创建失败时终止，不切换用户输入桌面。测试包含真实进程树、单实例、服务复用、PNG、模拟模型切换及草稿。`npm test` 执行全量测试。`npm run footprint` 测量运行中的应用，或在独立桌面用临时数据测量新进程。
+
+`tests/desktop-motion.test.ts` 在同一个测试桌面上逐帧拍摄过渡，并对每一帧读到的位置、宽度和透明度做断言，例如侧栏宽度必须经过中间值、对话区左缘每一帧都贴着侧栏、被点击的标题不移动、中止按钮没有颜色。
+
+```powershell
+$env:SC_MOTION_OUT=".tmp-motion"; node scripts/isolated-desktop.mjs --test tests/desktop-motion.test.ts
+```
+
+`SC_MOTION_OUT` 保留每个场景的连拍图和数值记录，`SC_MOTION_SCENES=sidebar,files` 只拍指定场景，`SC_MOTION_THEME=light` 拍浅色主题。
 
 ```powershell
 node scripts/capture.cjs --out=screen.png --width=1340 --height=855 --scale=2
@@ -40,8 +60,8 @@ node scripts/capture.cjs --view=commands --data-dir=<测试目录> --out=command
 
 ## English
 
-The Windows client uses C# and WPF on .NET Framework 4.8. It is a native UI, not a web view. `npm run build:desktop` builds `desktop-wpf\Super Codex.exe` using only system framework libraries. Keep it next to the project: it still runs the local Node.js service. `npm run shortcut` creates a direct shortcut. `npm start` launches the app on Windows and runs only the server elsewhere. Existing server-side sessions and providers are shared; web-only drafts are not migrated. Choose English, French, Chinese or the system language via the profile menu. Ctrl+, opens appearance and font preferences. GUI tests run on an isolated desktop.
+The Windows client uses C# and WPF on .NET Framework 4.8. It is a native UI, not a web view. `npm run build:desktop` builds `desktop-wpf\Super Codex.exe` using only system framework libraries. Keep it next to the project: it still runs the local Node.js service. `npm run shortcut` creates a direct shortcut. `npm start` launches the app on Windows and runs only the server elsewhere. Existing server-side sessions and providers are shared; web-only drafts are not migrated. Choose English, French, Chinese or the system language via the profile menu. Ctrl+, opens appearance and font preferences. GUI tests run on an isolated desktop. Motion is defined in one place, `desktop/Motion.cs`: the sidebar and side panel change their real width with the conversation following on every frame, floating layers have exits, and everything jumps to its end state when animations are turned off in Windows (`SC_MOTION=0` forces that). `tests/desktop-motion.test.ts` films the transitions frame by frame and asserts on the positions it reads.
 
 ## Français
 
-Le client Windows natif utilise C# et WPF avec .NET Framework 4.8. `npm run build:desktop` produit `desktop-wpf\Super Codex.exe` avec les seules bibliothèques du système. Conservez-le dans le projet, car il utilise le service Node.js local. `npm run shortcut` crée un raccourci direct. `npm start` lance l’application sous Windows et le service seul sur les autres plateformes. Les sessions et fournisseurs sont partagés, mais pas les brouillons web. Le menu du profil propose le français, l’anglais, le chinois simplifié ou la langue du système. Ctrl+, ouvre les paramètres d’apparence et de polices. Les tests s’exécutent sur un bureau isolé.
+Le client Windows natif utilise C# et WPF avec .NET Framework 4.8. `npm run build:desktop` produit `desktop-wpf\Super Codex.exe` avec les seules bibliothèques du système. Conservez-le dans le projet, car il utilise le service Node.js local. `npm run shortcut` crée un raccourci direct. `npm start` lance l’application sous Windows et le service seul sur les autres plateformes. Les sessions et fournisseurs sont partagés, mais pas les brouillons web. Le menu du profil propose le français, l’anglais, le chinois simplifié ou la langue du système. Ctrl+, ouvre les paramètres d’apparence et de polices. Les tests s’exécutent sur un bureau isolé. Les animations sont définies à un seul endroit, `desktop/Motion.cs` : la barre latérale et le panneau changent réellement de largeur et la conversation suit à chaque image, les menus et les boîtes de dialogue ont une sortie, et tout passe directement à l’état final lorsque les animations sont désactivées dans Windows (`SC_MOTION=0` le force). `tests/desktop-motion.test.ts` filme les transitions image par image et vérifie les positions relevées.

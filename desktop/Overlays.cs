@@ -24,7 +24,11 @@ namespace SuperCodex {
         static Choice Divider() { return new Choice { Separator=true }; }
         readonly Canvas flyouts=new Canvas { ClipToBounds=true };
         readonly Border fly=U.Box(null,"#303030",14,"#424241"), help=U.Box(null,"#303030",8,"#434342");
-        readonly Border modalLayer=U.Box(null,"#7B000000",0);
+        // The dimming behind a dialog fades on its own; the layer that holds the dialog
+        // says whether one is open.
+        readonly Border scrim=U.Box(null,"#7B000000",0), modalLayer=new Border { Background=Brushes.Transparent };
+        Grid flyCard;
+        bool flyAbove, flyRight;
         readonly TextBlock detail=U.Text("",13.5,"#E5E5E3");
         readonly StackPanel options=new StackPanel();
         readonly List<Choice> shown=new List<Choice>();
@@ -38,19 +42,13 @@ namespace SuperCodex {
         double desiredWidth;
         bool DialogOpen { get { return modalLayer.Child!=null; } }
         void BuildOverlays() {
+            U.Add(root,scrim); U.Visible(scrim,false); scrim.IsHitTestVisible=false;
             U.Add(root,modalLayer); U.Visible(modalLayer,false); Chrome(modalLayer);
             modalLayer.MouseDown+=(s,e)=>{ if(e.OriginalSource==modalLayer) CloseDialog(); };
             U.Add(root,flyouts); Chrome(flyouts);
-            flyouts.Children.Add(fly); flyouts.Children.Add(help);
+            flyCard=U.Lift(fly,21,4,.29); flyouts.Children.Add(flyCard); flyouts.Children.Add(help);
             detail.TextWrapping=TextWrapping.Wrap; detail.MaxWidth=224; TextBlock.SetLineHeight(detail,20);
             help.Child=detail; help.Padding=new Thickness(9,5,9,6); help.IsHitTestVisible=false;
-            var shadow=U.Box(null,"#303030",14); shadow.IsHitTestVisible=false;
-            shadow.Effect=new DropShadowEffect { BlurRadius=21, ShadowDepth=4, Opacity=.29, RenderingBias=RenderingBias.Performance };
-            flyouts.Children.Insert(0,shadow);
-            foreach(var prop in new[]{FrameworkElement.WidthProperty,FrameworkElement.HeightProperty,UIElement.VisibilityProperty,Canvas.LeftProperty,Canvas.TopProperty,UIElement.RenderTransformProperty,UIElement.RenderTransformOriginProperty,UIElement.OpacityProperty}) {
-                var source=prop==FrameworkElement.HeightProperty?FrameworkElement.ActualHeightProperty:prop;
-                shadow.SetBinding(prop,new System.Windows.Data.Binding { Source=fly, Path=new PropertyPath(source) });
-            }
             fly.Padding=new Thickness(6); fly.Child=menuContent=U.Grid("*","a *");
             menuScroll=U.Scroll(options); U.Add(menuContent,menuScroll,0,1);
             fly.SizeChanged+=delegate { PositionFlyout(); }; menuScroll.ScrollChanged+=delegate { PositionHelp(); };
@@ -61,26 +59,25 @@ namespace SuperCodex {
             };
             HideFlyout();
         }
-        int closeVersion;
+        // Closed for the app at once. What was on screen leaves as a picture of itself, so
+        // the card is free to be filled again straight away (a submenu, the next keystroke).
         void DismissFlyout() {
             if(flyoutKind==null) return;
-            int token=++closeVersion; ringHover.Stop(); ringLeave.Stop(); ringPinned=false;
-            flyoutKind=null; anchor=null; highlight=-1; U.Visible(help,false);
-            Motion.FadeAway(fly,delegate { if(token==closeVersion) HideFlyout(); });
+            if(flyCard.IsVisible) Motion.Ghost(fly,ghosts,Motion.PopOut(flyAbove,flyRight),U.Shadow(21,4,.29));
+            HideFlyout();
         }
         void HideFlyout() {
-            ++closeVersion; fly.IsHitTestVisible=true;
-            fly.BeginAnimation(UIElement.OpacityProperty,null); fly.RenderTransform=Transform.Identity;
+            Motion.Rest(flyCard);
             ringHover.Stop(); ringLeave.Stop(); ringPinned=false;
             if(filter!=null) { menuContent.Children.Remove(searchField); filter=null; searchField=null; }
             flyoutKind=null; anchor=null; highlight=-1; shown.Clear(); options.Children.Clear();
-            U.Visible(fly,false); U.Visible(help,false);
+            U.Visible(flyCard,false); U.Visible(help,false);
         }
         void Menu(FrameworkElement target,double width,params Choice[] items) { PopupMenu(target,width,"menu",items); }
         void PopupMenu(FrameworkElement target,double width,string kind,IEnumerable<Choice> source,string query="") {
             HideFlyout(); var all=source.ToList();
             anchor=target; flyoutKind=kind; desiredWidth=width;
-            U.Visible(fly,true);
+            U.Visible(flyCard,true);
             if(kind=="models") {
                 filter=U.Input(query); filter.MinHeight=33; filter.BorderThickness=new Thickness(0); filter.Margin=new Thickness(1,1,1,5);
                 filter.ToolTip=L.T("搜索模型或供应商","Search models or providers","Rechercher un modèle ou un fournisseur"); System.Windows.Automation.AutomationProperties.SetName(filter,L.T("搜索模型或供应商","Search models or providers","Rechercher un modèle ou un fournisseur"));
@@ -96,8 +93,8 @@ namespace SuperCodex {
             }
             FilterMenu(all,query);
             if(anchor!=null && ((kind!="command" && kind!="mention") || !suggestionWasVisible)) {
-                var pt=anchor.TranslatePoint(new Point(),root); Motion.In(fly,"menu",Canvas.GetTop(fly)<pt.Y,pt.X>root.ActualWidth*.53);
-                if(help.Visibility==Visibility.Visible) Motion.In(help,"menu",true);
+                Motion.In(flyCard,Motion.Pop(flyAbove,flyRight));
+                if(help.Visibility==Visibility.Visible) Motion.In(help,Motion.Fade);
             }
         }
         void FilterMenu(List<Choice> all,string query) {
@@ -138,7 +135,7 @@ namespace SuperCodex {
         }
         void InvokeChoice(Choice item) {
             if(item==null) return;
-            HideFlyout(); FocusInput(); item.Click();
+            DismissFlyout(); FocusInput(); item.Click();
         }
         void Highlight(int i,bool scroll) {
             if(i<0 || i>=shown.Count || (i==highlight && !scroll)) return;
@@ -161,29 +158,30 @@ namespace SuperCodex {
             fly.Width=Math.Min(desiredWidth,root.ActualWidth-22); fly.MaxHeight=Math.Min(available,completion?295:430);
             fly.Measure(new Size(fly.Width,fly.MaxHeight));
             double x=completion ? p.X+30 : p.X;
-            if(!completion && (p.X>root.ActualWidth*.53 || flyoutKind=="context")) x+=anchor.ActualWidth-fly.Width;
+            flyAbove=up; flyRight=!completion && (p.X>root.ActualWidth*.53 || flyoutKind=="context");
+            if(flyRight) x+=anchor.ActualWidth-fly.Width;
             double y=up?p.Y-fly.DesiredSize.Height-(completion?0:5):p.Y+anchor.ActualHeight+5;
-            Canvas.SetLeft(fly,Math.Max(9,Math.Min(root.ActualWidth-fly.Width-9,x))); Canvas.SetTop(fly,Math.Max(6,y));
+            Canvas.SetLeft(flyCard,Math.Max(9,Math.Min(root.ActualWidth-fly.Width-9,x))); Canvas.SetTop(flyCard,Math.Max(6,y));
             PositionHelp();
         }
         void PositionHelp() {
             U.Visible(help,false);
             if(highlight<0 || highlight>=shown.Count || String.IsNullOrEmpty(shown[highlight].Detail)) return;
-            var x=Canvas.GetLeft(fly)+fly.Width+5; double room=root.ActualWidth-x-10;
+            var x=Canvas.GetLeft(flyCard)+fly.Width+5; double room=root.ActualWidth-x-10;
             if (room<135) {
-                x=Canvas.GetLeft(fly); room=fly.Width;
+                x=Canvas.GetLeft(flyCard); room=fly.Width;
                 detail.Text=shown[highlight].Detail; detail.MaxWidth=room-20; detail.MaxHeight=60;
                 U.Visible(help,true); help.Measure(new Size(room,76));
-                var top=Canvas.GetTop(fly)-help.DesiredSize.Height-4;
+                var top=Canvas.GetTop(flyCard)-help.DesiredSize.Height-4;
                 if (top<5) { U.Visible(help,false); shown[highlight].Button.ToolTip=detail.Text; return; }
                 Canvas.SetLeft(help,x); Canvas.SetTop(help,top); return;
             }
-            var y=Canvas.GetTop(fly)+7+highlight*28-menuScroll.VerticalOffset;
-            if (y<Canvas.GetTop(fly)-3 || y>Canvas.GetTop(fly)+fly.MaxHeight) return;
+            var y=Canvas.GetTop(flyCard)+7+highlight*28-menuScroll.VerticalOffset;
+            if (y<Canvas.GetTop(flyCard)-3 || y>Canvas.GetTop(flyCard)+fly.MaxHeight) return;
             detail.Text=shown[highlight].Detail; detail.MaxWidth=Math.Min(L.Locale=="fr"?231:210,room-20); detail.MaxHeight=121;
             U.Visible(help,true); help.Measure(new Size(room,143));
             double limit=root.ActualHeight-6;
-            if(anchor!=null && Canvas.GetTop(fly)<anchor.TranslatePoint(new Point(),root).Y) limit=anchor.TranslatePoint(new Point(),root).Y-3;
+            if(anchor!=null && Canvas.GetTop(flyCard)<anchor.TranslatePoint(new Point(),root).Y) limit=anchor.TranslatePoint(new Point(),root).Y-3;
             Canvas.SetLeft(help,x); Canvas.SetTop(help,Math.Max(8,Math.Min(limit-help.DesiredSize.Height,y)));
         }
         bool HandleOverlayKeys(KeyEventArgs e) {
@@ -200,15 +198,32 @@ namespace SuperCodex {
             return false;
         }
         void CloseDialog() {
+            var card=modalLayer.Child as Grid;
+            if(card!=null) {
+                Motion.Ghost((FrameworkElement)card.Children[1],ghosts,Motion.ModalOut,U.Shadow(54,20,.5));
+                Motion.Leave(scrim,Motion.Fade,delegate { U.Visible(scrim,false); });
+            }
             modalLayer.Child=null; U.Visible(modalLayer,false); FocusInput();
         }
         StackPanel Dialog(string titleText,double width=500) {
             HideFlyout();
             var panel=U.Grid("*","a *"); var top=U.Grid("* a"); U.Add(top,U.Text(titleText,17,"#EEEDEA",true)); U.Add(top,U.Tool("close",L.T("关闭","Close","Fermer"),CloseDialog),1);
             U.Add(panel,U.Space(top,4,0,0,12)); var body=new StackPanel(); U.Add(panel,U.Scroll(body),0,1);
-            var box=U.Box(panel,"#252524",18,"#414140"); box.Padding=new Thickness(18); box.MaxWidth=width; box.Margin=new Thickness(22,40,22,34); box.VerticalAlignment=VerticalAlignment.Center;
-            modalLayer.Child=box; U.Visible(modalLayer,true); KeyboardNavigation.SetTabNavigation(box,KeyboardNavigationMode.Cycle);
-            box.Focusable=true; box.Focus(); Motion.In(box,"dialog"); return body;
+            var box=U.Box(panel,"#252524",18,"#414140"); box.Padding=new Thickness(18);
+            var card=U.Lift(box,54,20,.5); card.MaxWidth=width; card.Margin=new Thickness(22,40,22,34); card.VerticalAlignment=VerticalAlignment.Center;
+            // A dialog that replaces another (the next step of the same task) only swaps its content.
+            bool next=modalLayer.Child!=null; dialogFresh=!next;
+            modalLayer.Child=card; U.Visible(modalLayer,true); KeyboardNavigation.SetTabNavigation(box,KeyboardNavigationMode.Cycle);
+            box.Focusable=true; box.Focus();
+            if(next) Motion.In(card,Motion.Swap);
+            else { U.Visible(scrim,true); Motion.In(scrim,Motion.Fade); Motion.In(card,Motion.Modal); }
+            return body;
+        }
+        bool dialogFresh;
+        // Rows of a dialog come in one after another: those it opens with only when the
+        // dialog itself has just opened, those it fetches whenever they arrive.
+        void Cascade(Panel pane,int from=0,bool fetched=false) {
+            if(fetched || dialogFresh) Motion.Stagger(pane.Children.OfType<FrameworkElement>().Skip(from),Motion.Item,18,12,fetched?0:70);
         }
         void Prompt(string label,string initial,Action<string> accept) {
             var pane=Dialog(label,440); var fieldBox=U.Input(initial); pane.Children.Add(fieldBox);

@@ -94,21 +94,21 @@ namespace SuperCodex {
         readonly Dictionary<string, Row> index = new Dictionary<string, Row>();
         readonly HashSet<Row> pending = new HashSet<Row>();
         readonly Dictionary<string, Row> plans = new Dictionary<string, Row>();
-        readonly DispatcherTimer frame = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(50) };
+        readonly DispatcherTimer frame = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(33) };
         string thread;
         int first, end; // Mounted range [first, end); a search may be far from the live tail.
         bool following = true;
+        int unfolding;
 
         internal Transcript() {
             ClipToBounds = true;
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition());
-            var column = new StackPanel { MaxWidth = 840, Margin = new Thickness(26, 16, 22, 22) };
+            column = new StackPanel { MaxWidth = 840, Margin = new Thickness(26, 16, 22, 22) };
             SizeChanged += delegate(object sender, SizeChangedEventArgs e) {
                 if (!e.WidthChanged) return;
                 findBar.Width = Math.Max(0, Math.Min(465, ActualWidth - 26));
-                double gap = ActualWidth < 590 ? 16 : ActualWidth < 850 ? 28 : 44;
-                column.Margin = new Thickness(gap, 16, gap - 6, 22);
+                if (!held) Fit(ActualWidth);
             };
             earlier = U.Button("", LoadEarlier);
             earlier.HorizontalAlignment = HorizontalAlignment.Center;
@@ -118,7 +118,7 @@ namespace SuperCodex {
             later.Margin = new Thickness(0, 14, 0, 28);
             column.Children.Add(earlier); column.Children.Add(list); column.Children.Add(later);
             scroll.Content = column; SetRow(scroll, 1); Children.Add(scroll);
-            bottom = U.Button(null, Follow);
+            bottom = U.Button(null, delegate { following = true; bottom.Visibility = Visibility.Collapsed; if (end < rows.Count) Follow(); else Glide.ToEnd(scroll); });
             bottom.Height = bottom.Width = 34; bottom.Padding = new Thickness(0);
             bottom.BorderThickness = new Thickness(1);
             bottom.HorizontalAlignment = HorizontalAlignment.Center; bottom.VerticalAlignment = VerticalAlignment.Bottom;
@@ -131,6 +131,30 @@ namespace SuperCodex {
             scroll.PreviewMouseWheel += Wheel;
             frame.Tick += Flush;
             Loaded += delegate { if (following) Follow(); ScheduleFind(); };
+        }
+
+        readonly StackPanel column;
+        bool held;
+        static double Gap(double width) { return width < 590 ? 16 : width < 850 ? 28 : 44; }
+        static double Measure(double width) { double gap = Gap(width); return Math.Max(0, Math.Min(840, width - gap - (gap - 6))); }
+        void Fit(double width) {
+            double gap = Gap(width);
+            column.Margin = new Thickness(gap, 16, gap - 6, 22);
+        }
+        // While the space around the conversation moves from one width to another, its text
+        // is wrapped once, at the narrower of the two, and carried along centred: before
+        // the move when it is about to lose room, after it when it gains some. Wide windows
+        // never wrap again at all (the column has a greatest width).
+        internal void Hold(double from, double to) {
+            if (Measure(from) == Measure(to)) { Release(); return; }
+            double narrow = Math.Min(from, to);
+            held = true; Fit(narrow);
+            column.Width = Measure(narrow); column.HorizontalAlignment = HorizontalAlignment.Center;
+        }
+        internal void Release() {
+            if (!held) return;
+            held = false; column.Width = Double.NaN; column.HorizontalAlignment = HorizontalAlignment.Stretch;
+            Fit(ActualWidth);
         }
 
         void UpdateChrome() {
@@ -633,7 +657,7 @@ namespace SuperCodex {
             if (e.OriginalSource != scroll) return;
             double gap = scroll.ScrollableHeight - scroll.VerticalOffset;
             if (end < rows.Count) following = false;
-            else if (gap < 1.5) { if (hits.Count == 0) following = true; }
+            else if (gap < 1.5) { if (hits.Count == 0 && unfolding == 0) following = true; }
             else if (e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0 && e.VerticalChange != 0) following = false;
             if (following && gap >= 1.5) {
                 var doc = Keyboard.FocusedElement as RichTextBox;
@@ -659,7 +683,7 @@ namespace SuperCodex {
                 hit = content != null ? content.Parent : hit is Visual ? VisualTreeHelper.GetParent(hit) : null;
             }
             if (e.Delta > 0 && scroll.ScrollableHeight > 0) following = false;
-            scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta * .48);
+            Glide.By(scroll, -e.Delta * .8);
             e.Handled = true;
         }
 
@@ -711,6 +735,7 @@ namespace SuperCodex {
             PageLabels();
             ScheduleFind();
             if (following) Follow();
+            if (!same && rows.Count > 0) Motion.In(column, Motion.View);
         }
 
         // Reconnecting deserializes a new set of dictionaries, even for unchanged rows.
@@ -816,8 +841,9 @@ namespace SuperCodex {
             row = new Row(); row.Set(item); rows.Add(row); index.Add(id, row); TrackPlan(row);
             if (!atTail) { PageLabels(); return; }
             end++; Mount(row); list.Children.Add(row.Host);
-            // Never replay entrance motion when paging, updating a stream or reconnecting.
-            if (following && (row.Type=="user" || row.Type=="assistant")) Motion.In(row.Host,row.Type=="user"?"user":"answer");
+            // Whatever joins the end of a live conversation arrives; paging, a stream being
+            // updated and a reconnect never replay it.
+            if (following && row.Host.Visibility == Visibility.Visible) Motion.In(row.Host, row.Type == "user" ? Motion.Sent : Motion.Item);
             // A long live session must not quietly undo the history window.
             if (following && list.Children.Count > PageSize * 3) {
                 for (int i = 0; i < PageSize; i++) {
@@ -1026,8 +1052,8 @@ namespace SuperCodex {
             row.Document = new Markdown(row.Text, FileClicked, streaming);
             panel.Children.Add(row.Document); row.Sink = row.Document.Append;
             var foot = Horizontal(); foot.Margin = new Thickness(-4, 2, 0, 0);
-            row.Streaming = Label(L.T("正在生成…", "Generating…", "Génération…"), 12.5, Accent);
-            row.Streaming.Margin = new Thickness(5, 0, 7, 0);
+            var writing = Label(L.T("正在生成…", "Generating…", "Génération…"), 12.5, Accent);
+            writing.Margin = new Thickness(5, 0, 7, 0); Motion.Shimmer(writing, true); row.Streaming = writing;
             U.Visible(row.Streaming, streaming); foot.Children.Add(row.Streaming);
             var actions = Horizontal();
             actions.Children.Add(Markdown.Copy(() => row.Text, L.T("复制回答（Markdown）", "Copy response as Markdown", "Copier la réponse en Markdown")));
@@ -1193,7 +1219,10 @@ namespace SuperCodex {
             var icon = U.Icon(tool ? ToolIcon(kind) : compact ? "refresh" : "code", 14, tint);
             icon.Margin = new Thickness(0, 0, 7, 0); head.Children.Add(icon);
             var label = Label(name, 13.5, failed ? Red : "#C1C1BE", true); label.MaxWidth = 240; head.Children.Add(label);
-            var chevron = new Border { Margin = new Thickness(6, 0, 0, 0) };
+            // What is still going on has a highlight passing over its name.
+            if (!ask && (running || J.B(item, "streaming"))) Motion.Shimmer(label, true);
+            var turn = new RotateTransform();
+            var chevron = new Border { Margin = new Thickness(6, 0, 0, 0), RenderTransformOrigin = new Point(.5, .5), RenderTransform = turn };
             Markdown.OnHover(button, chevron);
             DockPanel.SetDock(chevron, Dock.Right); head.Children.Add(chevron);
             if (badge.Length > 0) {
@@ -1212,30 +1241,42 @@ namespace SuperCodex {
             head.Children.Add(summary);
             var body = new Border { BorderThickness = new Thickness(1, 0, 0, 0), BorderBrush = U.Brush(Line),
                 Padding = new Thickness(14, 0, 0, 0), Margin = new Thickness(7, 5, 0, 9) };
-            shell.Children.Add(body);
             bool has = tool || row.Length != 0 || J.B(item, "streaming");
             bool expanded = ask || (row.Open ?? (failed || answer || compact && tint == Red));
-            Action show = delegate {
-                if (!has || ask) { button.Cursor = Cursors.Arrow; button.Focusable = false; }
-                else chevron.Child = U.Icon(expanded ? "down" : "right", 13, Gray);
-                body.Visibility = has && expanded ? Visibility.Visible : Visibility.Collapsed;
+            // The body opens and closes in height under a chevron that turns; what it held
+            // is let go once it has closed.
+            var fold = new Reveal(body, false); shell.Children.Add(fold);
+            if (!has || ask) { button.Cursor = Cursors.Arrow; button.Focusable = false; }
+            else chevron.Child = U.Icon("right", 13, Gray);
+            Action<bool> show = delegate(bool moving) {
+                if (moving) Motion.To(turn, RotateTransform.AngleProperty, expanded ? 90 : 0, Motion.Med, Motion.Out); else turn.Angle = expanded ? 90 : 0;
                 row.Sink = null; row.Sent = row.Extra == null ? 0 : row.Extra.Length;
-                if (!expanded || !has) { body.Child = null; return; }
+                if (!expanded || !has) { fold.Set(false, moving, delegate { body.Child = null; }); return; }
                 if (tool) body.Child = ToolBody(row, ask, answer);
                 else {
                     var document = new Markdown(row.Text, FileClicked, J.B(item, "streaming"), true);
                     row.Sink = document.Append; body.Child = document;
                 }
+                fold.Set(true, moving);
+                if (moving) Motion.In(body, Motion.Body);
             };
             if (has && !ask) button.Click += delegate {
                 expanded = !expanded; row.Open = expanded;
-                if (expanded && scroll.ScrollableHeight > 0) following = false;
-                show(); if(expanded) Motion.In(body,"answer"); row.Matches = null; ScheduleFind();
+                // A row opened by hand grows downwards where it is, its heading staying under
+                // the pointer. A viewer sent to its end stays glued there as the content grows
+                // (the request is kept, not the offset), so it is given the offset it has; and
+                // the first sliver of new height must not be taken for "still at the end".
+                if (expanded && scroll.ScrollableHeight > 0) {
+                    following = false; scroll.ScrollToVerticalOffset(scroll.VerticalOffset);
+                    unfolding++; Motion.After(Motion.Slow + 60, delegate { unfolding--; });
+                }
+                show(true); row.Matches = null; ScheduleFind();
             };
-            show();
+            show(false);
             if (ask) {
                 if (row.Request == null || !SameData(approval, row.RequestData)) {
                     row.Request = RequestCard(row, approval); row.RequestData = approval;
+                    Motion.In(row.Request, Motion.Approval);
                 }
                 var old = row.Request.Parent as Panel;
                 if (old != null) old.Children.Remove(row.Request);

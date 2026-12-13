@@ -15,6 +15,10 @@ namespace SuperCodex {
         readonly string url, workspace;
         readonly Action<string> open, notify;
         readonly Border banner = new Border(), summary = new Border(), content = new Border();
+        readonly Reveal bannerSlot;
+        int said;
+        // Tells the panel that holds this one that a diff is opening over the list, or closing.
+        internal Action<bool> Turn;
         readonly ProjectList rows;
         readonly Border composer;
         readonly TextBox message;
@@ -54,7 +58,8 @@ namespace SuperCodex {
                 }
             };
             P.Dock(this, summary, Dock.Top);
-            P.Dock(this, banner, Dock.Top);
+            bannerSlot = new Reveal(banner, false);
+            P.Dock(this, bannerSlot, Dock.Top);
             var stack = new StackPanel { Margin = new Thickness(14, 12, 14, 12) };
             var selection = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
             selectAll = new CheckBox {
@@ -62,6 +67,7 @@ namespace SuperCodex {
                 VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
                 ToolTip = L.T("选择文件不会改变暂存区。", "Selecting files doesn’t stage them.", "La sélection ne modifie pas l’index.")
             };
+            Motion.Check(selectAll);
             selectAll.Click += delegate {
                 if (Busy || refreshing || status == null) return;
                 bool all = included.Count == status.Eligible.Count;
@@ -255,6 +261,21 @@ namespace SuperCodex {
 
         internal void ShowStatus() { selected = null; Refresh(); }
 
+        // The strip under the branch: it opens for what it has to say and closes again
+        // without the list jumping. Progress that is over within a moment is never shown.
+        void Say(string text, bool working = false) {
+            int mine = ++said;
+            if (text == null) {
+                bannerSlot.Set(false, true, delegate { if (mine == said) banner.Child = null; }, Motion.Med);
+                return;
+            }
+            Action show = delegate {
+                if (mine != said) return;
+                banner.Child = P.Note(text, working); bannerSlot.Set(true, true, null, Motion.Med);
+            };
+            if (working && !bannerSlot.IsOpen) Motion.After(160, show); else show();
+        }
+
         async Task<Snapshot> Fetch() {
             object result = await api.Get(url + "status");
             return await Task.Run(() => Snapshot.Read(result, workspace));
@@ -270,9 +291,11 @@ namespace SuperCodex {
             ++diffVersion;
             refreshing = true;
             UpdateControls();
-            if (status == null || content.Child == null)
+            // Nothing to show yet: what arrives comes in as one piece, not part by part.
+            bool arriving = status == null || content.Child == null;
+            if (arriving)
                 content.Child = P.Empty("branch", L.T("正在读取 Git 状态…", "Loading Git status…", "Chargement de l’état Git…"));
-            else banner.Child = P.Note(L.T("正在刷新…", "Refreshing…", "Actualisation…"));
+            else Say(L.T("正在刷新…", "Refreshing…", "Actualisation…"), true);
             try {
                 var next = await Fetch();
                 if (ticket != statusVersion) return;
@@ -288,7 +311,7 @@ namespace SuperCodex {
                 } else included.IntersectWith(next.Eligible.Select(f => f.Path));
                 status = next;
                 UpdateScope();
-                banner.Child = warning == null ? null : P.Note(warning);
+                Say(warning);
                 if (selected != null) {
                     var previous = selected;
                     selected = status.Files.FirstOrDefault(f => f.Path == previous.Path && f.Staged == previous.Staged) ??
@@ -296,10 +319,11 @@ namespace SuperCodex {
                 }
                 if (selected == null) Overview();
                 else ShowDiff(selected, selected.Staged && (stagedDiff || !selected.Working));
+                if (arriving && IsLoaded) Motion.In(this, Motion.Soft);
             } catch (Exception ex) {
                 if (ticket != statusVersion) return;
                 status = null; selected = null; summary.Child = null;
-                banner.Child = warning == null ? null : P.Note(warning);
+                Say(warning);
                 U.Visible(composer, message.Text.Length != 0);
                 UpdateScope();
                 content.Child = P.Empty("branch", L.T("无法获取 Git 状态", "Couldn’t load Git status", "Impossible de charger l’état Git"), ex.Message, Refresh);
@@ -341,6 +365,7 @@ namespace SuperCodex {
 
         void Back() {
             ++diffVersion;
+            if (Turn != null) Turn(false);
             selected = null;
             Overview();
             rows.Focus();
@@ -409,6 +434,7 @@ namespace SuperCodex {
                     ToolTip = L.T("用于生成说明和提交", "Include in message and commit", "Inclure dans le message et le commit") };
                 System.Windows.Automation.AutomationProperties.SetName(check,
                     L.F("选择 {0} 用于提交", "Include {0} in commit", "Inclure {0} dans le commit", file.Title));
+                Motion.Check(check);
                 check.Click += delegate { Include(file, check.IsChecked == true); };
                 P.Dock(row, check, Dock.Left);
             } else P.Dock(row, new Border { Width = 21 }, Dock.Left);
@@ -458,6 +484,7 @@ namespace SuperCodex {
 
         async void ShowDiff(Change file, bool staged) {
             int ticket = ++diffVersion;
+            if (selected == null && Turn != null) Turn(true);
             selected = file;
             stagedDiff = staged;
             UpdateControls();
@@ -513,7 +540,8 @@ namespace SuperCodex {
                 var lines = await Task.Run(() => new ProjectLines(diff, true));
                 if (ticket != diffVersion) return;
                 P.InsertRight(header, P.Button("", "copy", delegate { P.Copy(diff, notify); }, L.T("复制差异", "Copy diff", "Copier les différences")));
-                preview.Child = lines.View(file.Path, notify);
+                var shown = lines.View(file.Path, notify);
+                preview.Child = shown; Motion.In(shown, Motion.Fade);
             } catch (Exception ex) {
                 if (ticket == diffVersion)
                     preview.Child = P.Empty("code", L.T("无法读取差异", "Couldn’t load diff", "Impossible de charger les différences"), ex.Message, Refresh);
@@ -528,7 +556,7 @@ namespace SuperCodex {
             try {
                 if (!P.Confirm(this, L.T("初始化 Git 仓库？", "Initialize Git repository?", "Initialiser le dépôt Git ?"),
                     workspace, L.T("初始化", "Initialize", "Initialiser"))) return;
-                banner.Child = P.Note(L.T("正在初始化仓库…", "Initializing repository…", "Initialisation du dépôt…"));
+                Say(L.T("正在初始化仓库…", "Initializing repository…", "Initialisation du dépôt…"), true);
                 if (!(await Fetch()).Repo) await api.Send("POST", url + "init", new { });
                 if (Changed != null) Changed();
             } catch (Exception ex) {
@@ -551,7 +579,7 @@ namespace SuperCodex {
                         "{0}\nLa version partiellement indexée sera remplacée. Le fichier de travail restera intact.", file.Title),
                     stage ? L.T("暂存", "Stage", "Indexer") : L.T("取消暂存", "Unstage", "Désindexer"))) return;
                 ++diffVersion;
-                banner.Child = P.Note(stage ? L.T("正在暂存…", "Staging…", "Indexation…") : L.T("正在取消暂存…", "Unstaging…", "Désindexation…"));
+                Say(stage ? L.T("正在暂存…", "Staging…", "Indexation…") : L.T("正在取消暂存…", "Unstaging…", "Désindexation…"), true);
                 var next = await Fetch();
                 if (!SameRepo(next) || !next.Files.Any(file.Same))
                     throw new IOException(L.T("文件状态已变化，请重新确认。", "File status changed. Review the file again.", "L’état du fichier a changé. Vérifiez-le à nouveau."));
@@ -594,7 +622,7 @@ namespace SuperCodex {
             UpdateControls();
             string error = null;
             try {
-                banner.Child = P.Note(L.T("正在生成提交说明…", "Generating commit message…", "Génération du message de commit…"));
+                Say(L.T("正在生成提交说明…", "Generating commit message…", "Génération du message de commit…"), true);
                 var files = await VerifiedPaths(chosen);
                 var result = await api.Send("POST", url + "message", new { files = files });
                 string generated = (J.Get(result, "message") as string ?? "").Trim();
@@ -642,8 +670,8 @@ namespace SuperCodex {
                         "Valider le contenu intégral de ces fichiers de travail sans pousser les commits.");
                 detail += "\n\n" + String.Join("\n", chosen.Select(f => f.Title)) + "\n\n" + text;
                 if (!P.Confirm(this, title, detail, withPush ? L.T("提交并推送", "Commit and push", "Commit et push") : L.T("提交", "Commit", "Commit"))) return;
-                banner.Child = P.Note(withPush ? L.T("正在提交并推送…", "Committing and pushing…", "Commit et push en cours…")
-                    : L.T("正在提交…", "Committing…", "Commit en cours…"));
+                Say(withPush ? L.T("正在提交并推送…", "Committing and pushing…", "Commit et push en cours…")
+                    : L.T("正在提交…", "Committing…", "Commit en cours…"), true);
                 var files = await VerifiedPaths(chosen);
                 var result = await api.Send("POST", url + "commit", new { message = text, files = files, push = withPush });
                 string hash = J.Get(result, "hash") as string;

@@ -12,6 +12,7 @@ namespace SuperCodex {
         readonly DispatcherTimer ringHover=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(140) };
         readonly DispatcherTimer ringLeave=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(180) };
         bool ringPinned;
+        Ring ring;
         string ringKey, cardKey;
         int ringPercent;
         long contextUsed, contextLimit;
@@ -41,16 +42,9 @@ namespace SuperCodex {
             string key=ThreadId+":"+contextUsed+":"+contextLimit+":"+running+":"+L.Locale+":"+U.Light;
             if (key!=ringKey) {
                 ringKey=key;
-                var ring=new Grid { Width=16,Height=16 };
-                ring.Children.Add(new Ellipse { Stroke=U.Brush("#858582"),Opacity=.40,StrokeThickness=2.1 });
-                if(percent>0 || running) {
-                    double fraction=Math.Max(percent,running ? .18 : 0);
-                    const double length=Math.PI*(16-2.1)/2.1;
-                    ring.Children.Add(new Ellipse { Stroke=U.Brush(percent>.8?"#E89D68":"#3486E0"),StrokeThickness=2.1,StrokeDashCap=PenLineCap.Round,
-                        StrokeDashArray=new DoubleCollection { Math.Max(.05,length*fraction-.68),length+1 },RenderTransform=new RotateTransform(-90,8,8) });
-                }
-                if(running) Motion.Rotate(ring);
-                meterButton.Content=ring;
+                if(ring==null) { ring=new Ring(16); meterButton.Content=ring; }
+                // While the model works the ring turns, showing at least a short arc.
+                ring.Set(Math.Max(percent,running ? .18 : 0),percent>.8?"#E89D68":"#3486E0",running);
                 AutomationProperties.SetName(meterButton,ContextTitle+(contextLimit==0?"":" · "+ringPercent+"%"));
             }
             if(flyoutKind=="context" && cardKey!=key+J.Json(stats)+Busy) ShowContext(ringPinned);
@@ -90,7 +84,7 @@ namespace SuperCodex {
                 if(sum>0) { for(int i=0;i<keys.Length;i++) segment(layers[i]/sum*pct,colors[i]); }
                 else segment(pct,ringPercent>80?"#D59058":"#529BE8");
                 segment(1-pct,"#494948"); box.Children.Add(U.Space(bar,0,11,0,3));
-                if (opening && Motion.Enabled) { var tx=new ScaleTransform(1,1); bar.RenderTransform=tx; tx.BeginAnimation(ScaleTransform.ScaleXProperty,Motion.Curve(.05,1,360)); }
+                if (opening) { var grow=new ScaleTransform(1,1); bar.RenderTransform=grow; Motion.Play(grow,ScaleTransform.ScaleXProperty,0,1,520,Motion.Out); }
             }
             if(sum>0 && contextUsed>0) {
                 double cumulative=0; long assigned=0;
@@ -121,11 +115,54 @@ namespace SuperCodex {
                 var label=L.T("压缩上下文","Compact context","Compresser le contexte"); AutomationProperties.SetName(compact,label);
                 compact.Content=U.Row(U.Space(U.Icon("fold",15),0,0,7),U.Text(label,13)); compact.Background=U.Brush("#414140"); box.Children.Add(U.Space(compact,0,11));
             }
-            U.Visible(fly,true); PositionFlyout();
+            U.Visible(flyCard,true); PositionFlyout();
             if(opening) {
-                menuScroll.ScrollToTop(); Motion.In(fly,"menu",true,true);
+                menuScroll.ScrollToTop(); Motion.In(flyCard,Motion.Pop(flyAbove,flyRight));
                 Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(PositionFlyout));
             }
+        }
+    }
+
+    // How full the context window is: a track and an arc from twelve o'clock. The arc
+    // glides to a new share; the whole ring turns while the model is at work.
+    internal sealed class Ring : FrameworkElement {
+        internal static readonly DependencyProperty ShareProperty=DependencyProperty.Register("Share",typeof(double),typeof(Ring),
+            new FrameworkPropertyMetadata(0d,FrameworkPropertyMetadataOptions.AffectsRender));
+        readonly RotateTransform turn=new RotateTransform();
+        string lit="#3486E0";
+        bool busy;
+        internal Ring(double side) {
+            Width=Height=side; IsHitTestVisible=false; RenderTransformOrigin=new Point(.5,.5); RenderTransform=turn;
+            Unloaded+=delegate { turn.BeginAnimation(RotateTransform.AngleProperty,null); busy=false; };
+        }
+        internal void Set(double share,string color,bool working) {
+            if(color!=lit) { lit=color; InvalidateVisual(); }
+            if(IsLoaded) Motion.To(this,ShareProperty,share,500,Motion.Out); else Motion.Settle(this,ShareProperty,share);
+            if(working==busy || !IsLoaded && working) return;
+            busy=working;
+            if(working && Motion.Enabled) turn.BeginAnimation(RotateTransform.AngleProperty,new System.Windows.Media.Animation.DoubleAnimation(0,360,TimeSpan.FromMilliseconds(1100)) { RepeatBehavior=System.Windows.Media.Animation.RepeatBehavior.Forever });
+            else {
+                // Finish the turn it is on instead of snapping back to the top.
+                double at=turn.Angle%360;
+                Motion.Play(turn,RotateTransform.AngleProperty,at,360,(int)(420*(360-at)/360),Motion.Out,0,delegate { if(!busy) Motion.Settle(turn,RotateTransform.AngleProperty,0); });
+            }
+        }
+        protected override void OnRender(DrawingContext dc) {
+            const double weight=2.1;
+            double r=(Math.Min(ActualWidth,ActualHeight)-weight)/2; var c=new Point(ActualWidth/2,ActualHeight/2);
+            if(r<=0) return;
+            dc.PushOpacity(.4); dc.DrawEllipse(null,new Pen(U.Brush("#858582"),weight),c,r,r); dc.Pop();
+            double share=Math.Max(0,Math.Min(1,(double)GetValue(ShareProperty)));
+            if(share<.004) return;
+            var pen=new Pen(U.Brush(lit),weight) { StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round };
+            if(share>.996) { dc.DrawEllipse(null,pen,c,r,r); return; }
+            double a=share*2*Math.PI;
+            var arc=new StreamGeometry();
+            using(var g=arc.Open()) {
+                g.BeginFigure(new Point(c.X,c.Y-r),false,false);
+                g.ArcTo(new Point(c.X+r*Math.Sin(a),c.Y-r*Math.Cos(a)),new Size(r,r),0,share>.5,SweepDirection.Clockwise,true,false);
+            }
+            arc.Freeze(); dc.DrawGeometry(null,pen,arc);
         }
     }
 }

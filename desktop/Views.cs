@@ -26,6 +26,7 @@ namespace SuperCodex {
             AutomationProperties.SetName(box,(string)box.ToolTip);
             var counter=Paragraph(L.T("最近的会话","Recent sessions","Sessions récentes")); body.Children.Add(box); body.Children.Add(U.Space(counter,6,12,6,5));
             var list=new StackPanel(); body.Children.Add(list);
+            bool opening=true;
             int generation=0; Action lookup=delegate {
                 int now=++generation; string query=box.Text.Trim();
                 Run(async delegate {
@@ -47,6 +48,7 @@ namespace SuperCodex {
                         var more=U.Add(row,U.Tool("more",L.T("会话选项","Session options","Options de la session"),null),1); more.Click+=delegate { SessionMenu(more,se); };
                         list.Children.Add(row); if(++count==100) break;
                     }
+                    if(opening) { opening=false; Cascade(list); }
                     counter.Text=count==0 ? L.T("没有找到匹配的会话","No matching sessions","Aucune session correspondante")
                         : query=="" ? L.T("按最近更新时间排列 · 输入关键词可搜索对话内容","Most recently updated first · Type to search messages","Tri par dernière mise à jour · Saisissez un mot pour rechercher dans les messages")
                         : L.F("找到 {0} 条结果","Results: {0}","Résultats : {0}",count);
@@ -74,6 +76,7 @@ namespace SuperCodex {
             shortcut(L.T("换行","Insert a line break","Insérer un saut de ligne"),L.T("Shift + Enter","Shift + Enter","Maj + Entrée"));
             shortcut(L.T("停止任务或退出菜单","Stop task or close menu","Arrêter la tâche ou fermer le menu"),L.T("Esc","Esc","Échap"));
             shortcut(L.T("设置","Settings","Paramètres"),"Ctrl + ,");
+            Cascade(pane);
         }
         void Usage() {
             var pane=Dialog(L.T("用量","Usage","Utilisation"),510); var usage=J.Get(state,"usage");
@@ -83,6 +86,7 @@ namespace SuperCodex {
             foreach(var m in J.A(usage,"byModel").Take(60)) {
                 var row=U.Grid("* a"); U.Add(row,U.Label(J.S(m,"model")+(J.S(m,"provider")==""?"":"  ·  "+J.S(m,"provider")),13.2)); U.Add(row,U.Text(J.N(m,"tokens").ToString("N0",culture),13,"#B8B7B3"),1); pane.Children.Add(U.Space(row,5,8,5,8));
             }
+            Cascade(pane);
         }
         void ImportSources() {
             var pane=Dialog(L.T("导入会话","Import sessions","Importer des sessions"),530);
@@ -91,7 +95,9 @@ namespace SuperCodex {
                 var sources=J.A(await api.Get("/api/import/sources")).Where(s=>J.B(s,"available")).ToArray();
                 note.Text=sources.Length==0 ? L.T("没有发现可导入的本地会话。","No local sessions are available to import.","Aucune session locale à importer.")
                     : L.T("选择来源后可导入单条会话。原始文件不会被修改。","Choose a source to import individual sessions. The original files will not be changed.","Choisissez une source pour importer les sessions une par une. Les fichiers d’origine resteront intacts.");
+                int shown=pane.Children.Count;
                 foreach(var source in sources) pane.Children.Add(Listing("chat",J.S(source,"label"),J.S(source,"count"),()=>ImportList(source)));
+                Cascade(pane,shown,true);
             });
         }
         void ImportList(object source,int offset=0) {
@@ -101,6 +107,7 @@ namespace SuperCodex {
             Run(async delegate {
                 var page=await api.Get("/api/import/sessions?source="+J.Q(Id(source))+"&limit=40&offset="+offset);
                 note.Text=L.F("共 {0} 条会话 · 按原项目路径导入","Sessions: {0} · Imported using the original project paths","Sessions : {0} · Import avec les chemins d’origine des projets",J.N(page,"total"));
+                int shown=pane.Children.Count;
                 foreach (var item in J.A(page,"sessions")) {
                     var existing=Find("sessions",J.S(item,"importedAs")); Button row=null;
                     row=Listing("chat",TitleOf(item),existing==null ? L.T("导入","Import","Importer") : L.T("打开","Open","Ouvrir"),delegate {
@@ -119,6 +126,7 @@ namespace SuperCodex {
                 }
                 if(offset>0) pane.Children.Add(U.Button(L.T("上一页","Previous page","Page précédente"),()=>ImportList(source,offset-40)));
                 if(offset+40<J.N(page,"total")) pane.Children.Add(U.Button(L.T("下一页","Next page","Page suivante"),()=>ImportList(source,offset+40)));
+                Cascade(pane,shown,true);
             });
         }
     }

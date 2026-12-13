@@ -46,7 +46,6 @@ namespace SuperCodex {
             using (var theme=Assembly.GetExecutingAssembly().GetManifestResourceStream("Theme.xaml"))
             using (var reader=new StreamReader(theme)) {
                 var markup=U.ThemeMarkup(reader.ReadToEnd());
-                if(!Motion.Enabled) markup=markup.Replace("0:0:0.09","0:0:0").Replace("0:0:0.12","0:0:0");
                 var next=(ResourceDictionary)XamlReader.Parse(markup);
                 if(appearanceStyles!=null) resources.Remove(appearanceStyles);
                 resources.Add(next); appearanceStyles=next;
@@ -101,7 +100,7 @@ namespace SuperCodex {
         }
         void FoldAll(bool hide) {
             folded.Clear(); if(hide) foreach(var ws in Projects) folded.Add(Id(ws));
-            recentSignature=""; RenderRecent();
+            RenderRecent();
         }
         string modeKey;
         void RefreshMode(bool animate) {
@@ -113,7 +112,7 @@ namespace SuperCodex {
                 modeKey=key;
             }
             int old=Grid.GetColumn(segment); Grid.SetColumn(segment,on?0:1);
-            if(animate && old!=Grid.GetColumn(segment)) Motion.Slide(segment,(on?1:-1)*segment.ActualWidth,120);
+            if(animate && old!=Grid.GetColumn(segment)) Motion.From(segment,(on?1:-1)*segment.ActualWidth,0,Motion.Snap,Motion.Snappy);
             if (header!=null) header.Text=on?L.T("有什么可以帮你的？","How can I help you today?","Comment puis-je vous aider ?"):L.T("今天想做点什么？","What should we work on?","Sur quoi travaillons-nous ?");
         }
         void StartMode(bool chatOnly,object ws) {
@@ -171,7 +170,7 @@ namespace SuperCodex {
             Tip(topRight.Children[3],L.T("最小化","Minimize","Réduire")); Tip(maximize,L.T("最大化 / 还原","Maximize / Restore","Agrandir / Restaurer"));
             Tip(topRight.Children[5],L.T("关闭","Close","Fermer"));
             AutomationProperties.SetName(input,L.T("消息","Message","Message"));
-            ringKey=null; sendStop=micStop=null;
+            ringKey=null; sendMode=-1; micOn=null; toolbarKey=null;
             starters.Children.Clear();
             Starter("book",L.T("讲解这个代码库","Explain codebase","Expliquer le code"),L.T("请解释这个代码库的结构和运行方式。","Explain the structure of this codebase and how to run it.","Explique la structure du projet et comment l’exécuter."));
             Starter("bug",L.T("查找并修复问题","Fix a bug","Corriger un bug"),L.T("找出并修复一个 bug，再验证修复。","Find and fix a bug, then verify the fix.","Trouve et corrige un bug, puis vérifie la correction."));

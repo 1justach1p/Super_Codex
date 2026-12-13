@@ -22,6 +22,9 @@ namespace SuperCodex {
         readonly string url, root, name;
         readonly Action<string> notify;
         readonly Border body = new Border();
+        // A picture of the view that is leaving goes under the one arriving, or over it.
+        readonly Canvas under = new Canvas { IsHitTestVisible = false }, over = new Canvas { IsHitTestVisible = false };
+        const int Still = 0, Fade = 1, Push = 2, Pop = 3;
         readonly Button filesTab, changesTab;
         readonly GitPanel git;
         readonly DockPanel tree = new DockPanel();
@@ -34,7 +37,7 @@ namespace SuperCodex {
         readonly DispatcherTimer compareTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         Page page;
         int treeVersion, searchVersion, fileVersion;
-        bool saving, asking, returnToGit, refreshTree, suspended;
+        bool saving, asking, returnToGit, refreshTree, suspended, searching;
         string path, baseline, reveal;
         Document document;
         TextBox editor;
@@ -63,11 +66,15 @@ namespace SuperCodex {
             top.Children.Add(tabs);
             var layout = new DockPanel();
             P.Dock(layout, P.Rule(top), Dock.Top);
-            layout.Children.Add(body);
+            body.Background = U.Brush(P.Base);
+            var stage = new Grid { ClipToBounds = true };
+            stage.Children.Add(under); stage.Children.Add(body); stage.Children.Add(over);
+            layout.Children.Add(stage);
             Children.Add(new Border { BorderThickness = new Thickness(1, 0, 0, 0), BorderBrush = U.Brush(P.Line), Child = layout });
 
             git = new GitPanel(api, url, root, delegate(string file) { Open(file, true); }, this.notify);
             git.Changed += delegate { refreshTree = true; };
+            git.Turn = Slide;
             rows = new ProjectList(EntryRow, false);
             rows.KeyDown += TreeKey;
             search = U.Input();
@@ -111,7 +118,7 @@ namespace SuperCodex {
             };
             search.PreviewKeyDown += delegate(object s, KeyEventArgs e) {
                 if (e.Key == Key.Escape) { search.Clear(); e.Handled = true; }
-                if ((e.Key == Key.Down || e.Key == Key.Enter) && treeBody.Child == rows && rows.Items.Count > 0) {
+                if ((e.Key == Key.Down || e.Key == Key.Enter) && !searching && treeBody.Child == rows && rows.Items.Count > 0) {
                     e.Handled = true;
                     if (e.Key == Key.Enter) Activate((Entry)rows.Items[0]);
                     else rows.FocusAt(0);
@@ -148,8 +155,24 @@ namespace SuperCodex {
         internal void ShowChanges() {
             if (!LeaveFile()) return;
             SelectPage(Page.Changes);
-            body.Child = git;
+            Present(git, Fade);
             git.ShowStatus();
+        }
+
+        // A deeper view (a file, a diff) comes in from the right over the list it was
+        // opened from, and leaves the same way; the list itself never moves.
+        void Slide(bool deeper) {
+            if (!IsLoaded || body.ActualWidth < 1 || !Motion.Enabled) return;
+            if (deeper) {
+                Motion.Ghost(body, under, new Look { Ms = Motion.Slow, Ease = Motion.InOut });
+                Motion.From(body, body.ActualWidth, 0, Motion.Slow, Motion.Out);
+            } else Motion.Ghost(body, over, new Look { X = body.ActualWidth, Ms = 230, Ease = Motion.InOut });
+        }
+        void Present(FrameworkElement view, int way) {
+            if (body.Child == view) return;
+            if (way == Push || way == Pop) Slide(way == Push);
+            body.Child = view;
+            if (way == Fade && IsLoaded) Motion.In(view, Motion.Soft); else Motion.Rest(view);
         }
 
         // The shell can rebuild for language/font changes without invoking either
@@ -183,19 +206,20 @@ namespace SuperCodex {
             P.Active(changesTab, page == Page.Changes);
         }
 
-        void ShowTree() {
+        void ShowTree() { ShowTree(Fade); }
+        void ShowTree(int way) {
             if (!LeaveFile()) return;
             SelectPage(Page.Tree);
-            body.Child = tree;
+            Present(tree, way);
             if (refreshTree) { folders.Clear(); ++treeVersion; refreshTree = false; }
             Search();
         }
 
         void Back() {
-            if (!returnToGit) { ShowTree(); return; }
+            if (!returnToGit) { ShowTree(Pop); return; }
             if (!LeaveFile()) return;
             SelectPage(Page.Changes);
-            body.Child = git;
+            Present(git, Pop);
             git.Refresh();
         }
 
@@ -319,20 +343,29 @@ namespace SuperCodex {
         async void Search() {
             int version = ++searchVersion;
             string query = search.Text.Trim();
-            if (query.Length == 0) { DrawTree(); return; }
+            if (query.Length == 0) { searching = false; DrawTree(); return; }
             reveal = null;
-            treeBody.Child = P.Empty("search", L.T("正在查找…", "Searching…", "Recherche…"));
+            // What is on screen stays until the answer arrives, instead of blinking to a
+            // notice at every key; only a search that takes a while says it is searching.
+            searching = true;
             try {
                 await Task.Delay(220);
                 if (version != searchVersion) return;
-                var result = await api.Get(url + "/files?q=" + J.Q(query));
+                var asked = api.Get(url + "/files?q=" + J.Q(query));
+                if (await Task.WhenAny(asked, Task.Delay(400)) != asked && version == searchVersion)
+                    treeBody.Child = P.Empty("search", L.T("正在查找…", "Searching…", "Recherche…"));
+                var result = await asked;
                 if (version != searchVersion) return;
                 var hits = J.A(result).Select(o => new Entry { Path = J.S(o, "path"), Name = P.Leaf(J.S(o, "path")),
                     Directory = J.B(o, "dir"), Result = true }).ToList();
+                searching = false;
                 if (hits.Count == 0) treeBody.Child = P.Empty("search", L.T("没有匹配的文件", "No matching files", "Aucun fichier correspondant"));
-                else { treeBody.Child = rows; rows.Replace(hits, false); }
+                else {
+                    treeBody.Child = rows; rows.Replace(hits, false);
+                    Motion.Play(rows, OpacityProperty, .45, 1, Motion.Med, Motion.Out);
+                }
             } catch (Exception ex) {
-                if (version == searchVersion) treeBody.Child = P.Empty("search", L.T("搜索失败", "Search failed", "Échec de la recherche"), ex.Message, Search);
+                if (version == searchVersion) { searching = false; treeBody.Child = P.Empty("search", L.T("搜索失败", "Search failed", "Échec de la recherche"), ex.Message, Search); }
             }
         }
 
@@ -650,6 +683,7 @@ namespace SuperCodex {
         }
 
         async void LoadFile(string file, bool fromGit) {
+            int way = page != Page.File ? Push : path == file ? Still : Fade;
             SelectPage(Page.File);
             int version = fileVersion;
             path = file;
@@ -658,7 +692,7 @@ namespace SuperCodex {
             P.Dock(view, P.Rule(P.FileHeader(file, Back)), Dock.Top);
             var preview = new Border { Child = P.Empty("file", L.T("正在读取…", "Loading…", "Chargement…")) };
             view.Children.Add(preview);
-            body.Child = view;
+            Present(view, way);
             try {
                 object result = await api.Get(url + "/file?path=" + J.Q(file));
                 if (version != fileVersion) return;
@@ -719,6 +753,9 @@ namespace SuperCodex {
                 view.Children.Add(P.Empty("file", title, doc.ReadOnlyReason));
             }
             body.Child = view;
+            // The frame is the one already on screen; only what it holds arrives.
+            var held = view.Children[view.Children.Count - 1] as FrameworkElement;
+            if (held != null && !(held is StackPanel)) Motion.In(held, Motion.Fade);
         }
 
         void StartEdit() {
@@ -833,7 +870,7 @@ namespace SuperCodex {
                 saving = false;
                 editor.IsReadOnly = false;
                 SetDirty(dirty);
-                if (!dirty) { state.Text = L.T("已保存", "Saved", "Enregistré"); state.Foreground = U.Brush(P.Green); }
+                if (!dirty) { state.Text = L.T("已保存", "Saved", "Enregistré"); state.Foreground = U.Brush(P.Green); Motion.In(state, Motion.Soft); }
             }
         }
     }
@@ -1001,23 +1038,45 @@ namespace SuperCodex {
             VirtualizingPanel.SetVirtualizationMode(this, VirtualizationMode.Recycling);
             VirtualizingPanel.SetScrollUnit(this, ScrollUnit.Pixel);
             VirtualizingPanel.SetCacheLength(this, new VirtualizationCacheLength(0.25));
-            var border = new FrameworkElementFactory(typeof(Border));
-            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(code ? 0 : 6));
-            border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(BackgroundProperty));
-            border.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
-            var style = new Style(typeof(ListBoxItem));
-            style.Setters.Add(new Setter(TemplateProperty, new ControlTemplate(typeof(ListBoxItem)) { VisualTree = border }));
-            style.Setters.Add(new Setter(BackgroundProperty, Brushes.Transparent));
-            style.Setters.Add(new Setter(FocusVisualStyleProperty, null));
-            if (passive) style.Setters.Add(new Setter(IsHitTestVisibleProperty, false));
-            else if (!code) style.Setters.Add(new Setter(CursorProperty, Cursors.Hand));
-            var hover = new Trigger { Property = IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(BackgroundProperty, U.Brush(code ? "#262626" : "#303030")));
-            var select = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            select.Setters.Add(new Setter(BackgroundProperty, U.Brush(code ? "#384456" : "#3B3532")));
-            style.Triggers.Add(hover); style.Triggers.Add(select);
-            ItemContainerStyle = style;
+            // Lines of code light up at once under the pointer (a fading trail down a file
+            // would only smear); rows of a list fade like every other row in the app.
+            ItemContainerStyle = (Style)System.Windows.Markup.XamlReader.Parse(U.ThemeMarkup(RowStyle
+                .Replace("{corner}", code ? "0" : "6").Replace("{hover}", code ? "#262626" : "#303030").Replace("{chosen}", code ? "#384456" : "#3B3532")
+                .Replace("{in}", code ? "0" : "0.11").Replace("{out}", code ? "0" : "0.19")
+                .Replace("{more}", passive ? "<Setter Property='IsHitTestVisible' Value='False'/>" : code ? "" : "<Setter Property='Cursor' Value='Hand'/>")));
+            Loaded += delegate {
+                if (gliding) return;
+                var view = Scroller(this);
+                if (view != null) { gliding = true; Glide.Attach(view); }
+            };
         }
+        bool gliding;
+        static ScrollViewer Scroller(DependencyObject root) {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++) {
+                var child = VisualTreeHelper.GetChild(root, i); var view = child as ScrollViewer;
+                if (view != null) return view;
+                view = Scroller(child);
+                if (view != null) return view;
+            }
+            return null;
+        }
+        const string RowStyle = @"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ListBoxItem'>
+ <Setter Property='Background' Value='Transparent'/><Setter Property='FocusVisualStyle' Value='{x:Null}'/>{more}
+ <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ListBoxItem'>
+  <Grid Background='{TemplateBinding Background}'>
+   <Border x:Name='hover' CornerRadius='{corner}' Background='{hover}' Opacity='0'/>
+   <Border x:Name='chosen' CornerRadius='{corner}' Background='{chosen}' Opacity='0'/>
+   <ContentPresenter/>
+  </Grid>
+  <ControlTemplate.Triggers>
+   <Trigger Property='IsMouseOver' Value='True'>
+    <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName='hover' Storyboard.TargetProperty='Opacity' To='1' Duration='0:0:{in}'/></Storyboard></BeginStoryboard></Trigger.EnterActions>
+    <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName='hover' Storyboard.TargetProperty='Opacity' To='0' Duration='0:0:{out}'/></Storyboard></BeginStoryboard></Trigger.ExitActions>
+   </Trigger>
+   <Trigger Property='IsSelected' Value='True'><Setter TargetName='chosen' Property='Opacity' Value='1'/></Trigger>
+  </ControlTemplate.Triggers>
+ </ControlTemplate></Setter.Value></Setter>
+</Style>";
 
         protected override void PrepareContainerForItemOverride(DependencyObject element, object item) {
             base.PrepareContainerForItemOverride(element, item);
@@ -1123,7 +1182,7 @@ namespace SuperCodex {
         }
         internal static void Active(Button b, bool active) {
             b.Background = active ? U.Brush("#373433") : Brushes.Transparent;
-            b.Opacity = active ? 1 : 0.78;
+            Motion.To(b, UIElement.OpacityProperty, active ? 1 : 0.78, b.IsLoaded ? Motion.Fast : 0, Motion.Plain);
         }
         internal static void Dock(DockPanel parent, UIElement child, Dock side) {
             DockPanel.SetDock(child, side); parent.Children.Add(child);
@@ -1150,18 +1209,30 @@ namespace SuperCodex {
         static TextBlock Tip(string text) {
             return new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontFamily = U.Font, MaxWidth = 400 };
         }
-        internal static Border Note(string text) {
+        // A line across the panel; one that reports work in progress turns a spinner.
+        internal static Border Note(string text, bool working = false) {
             var t = U.Text(text, 12, "#E1AD94");
             t.TextWrapping = TextWrapping.Wrap;
             t.MaxHeight = 68;
             t.TextTrimming = TextTrimming.CharacterEllipsis;
             t.ToolTip = Tip(text);
-            return new Border { Background = U.Brush("#332A26"), Child = t, Padding = new Thickness(14, 7, 14, 7) };
+            UIElement line = t;
+            if (working) {
+                var row = new DockPanel(); var turning = Motion.Spinner(13, "#E1AD94");
+                turning.Margin = new Thickness(0, 0, 9, 0); Dock(row, turning, System.Windows.Controls.Dock.Left); row.Children.Add(t);
+                line = row;
+            }
+            return new Border { Background = U.Brush("#332A26"), Child = line, Padding = new Thickness(14, 7, 14, 7) };
         }
         internal static FrameworkElement Empty(string icon, string title, string detail = null, Action retry = null) {
             var box = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
                 MaxWidth = 330, Margin = new Thickness(24) };
-            box.Children.Add(U.Icon(icon, 25, icon == "check" ? Green : Muted));
+            // A title that ends in an ellipsis is a wait: it turns, and it says nothing at
+            // all when the wait is over within a moment. Anything else rises into place.
+            bool waiting = retry == null && detail == null && title.EndsWith("…", StringComparison.Ordinal);
+            if (waiting) { var turning = Motion.Spinner(22, Muted); turning.Margin = new Thickness(0, 2, 0, 1); box.Children.Add(turning); }
+            else box.Children.Add(U.Icon(icon, 25, icon == "check" ? Green : Muted));
+            if (waiting) Motion.In(box, Motion.Fade, 140); else Motion.In(box, Motion.Swap);
             var t = Label(title, 14, Ink, true);
             t.TextWrapping = TextWrapping.Wrap;
             t.TextAlignment = TextAlignment.Center;

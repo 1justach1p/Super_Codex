@@ -10,10 +10,13 @@ namespace SuperCodex {
             var goal=J.Get(thread,"goal");
             string key=J.Json(new object[]{ThreadId,L.Locale,U.InterfaceSize,J.S(thread,"status"),Plan,Fast,J.Get(thread,"queued"),goal});
             if(key==ribbonKey) return;
-            ribbonKey=key; ribbon.Children.Clear();
+            ribbonKey=key;
+            // The strip opens and closes in height; what it showed stays until it has closed.
+            if(goal==null && !Busy && !Plan && !Fast && J.A(thread,"queued").Length==0) { ribbonSlot.Set(false,true,delegate { ribbon.Children.Clear(); }); return; }
+            ribbon.Children.Clear();
             if (goal!=null) {
                 var g=U.Grid("a * a"); var status=J.S(goal,"status");
-                var dot=U.Icon("meter",14,status=="active"?"#D98B6D":"#A3A29F"); if(status=="active" && Busy) Motion.Pulse(dot);
+                var dot=U.Icon("meter",14,status=="active"?"#D98B6D":"#A3A29F"); if(status=="active" && Busy) Motion.Breathe(dot,.45,1,1600);
                 U.Add(g,U.Space(dot,0,0,7));
                 U.Add(g,U.Label(GoalStatus(status)+"   ·   "+J.S(goal,"objective"),13.1,"#D2D1CD"),1);
                 var hint=TokenLabel(J.N(goal,"tokensUsed")); if(J.N(goal,"tokenBudget")>0) hint+=" / "+TokenLabel(J.N(goal,"tokenBudget"));
@@ -26,7 +29,9 @@ namespace SuperCodex {
                 if (Busy) {
                     bool waiting=J.S(thread,"status")=="waiting";
                     if (!waiting) flags.Children.Add(Motion.QuietDots());
-                    flags.Children.Add(U.Space(U.Text(waiting?L.T("等待确认","Waiting for approval","En attente d’autorisation"):L.T("正在处理…","Working…","En cours…"),13,"#C9C6BF"),7,0,12));
+                    var doing=U.Text(waiting?L.T("等待确认","Waiting for approval","En attente d’autorisation"):L.T("正在处理…","Working…","En cours…"),13,waiting?"#E1A364":"#C9C6BF");
+                    if(!waiting) Motion.Shimmer(doing,true);
+                    flags.Children.Add(U.Space(doing,7,0,12));
                 }
                 if (Plan) flags.Children.Add(U.Space(U.Text(L.T("计划模式  ·  Shift + Tab 退出","Plan mode  ·  Shift+Tab to exit","Mode plan  ·  Maj+Tab pour quitter"),12.5,"#9BB9E9"),0,0,8));
                 if (Fast) flags.Children.Add(U.Text(L.T("快速模式","Fast mode","Mode rapide"),12.5,"#DAB280"));
@@ -44,6 +49,7 @@ namespace SuperCodex {
                 }
                 var scroll=U.Scroll(pending); scroll.MaxHeight=96; ribbon.Children.Add(scroll);
             }
+            ribbonSlot.Set(true);
         }
         static string GoalStatus(string status) {
             switch(status) {

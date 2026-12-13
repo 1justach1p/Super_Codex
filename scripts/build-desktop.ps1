@@ -4,6 +4,7 @@
 param(
   [Alias('OutputDir')][string]$OutDir = $env:SUPER_CODEX_DESKTOP_OUTDIR,
   [switch]$FlowTest,
+  [switch]$MotionTest,
   [string]$SourceHash
 )
 $ErrorActionPreference = 'Stop'
@@ -14,6 +15,7 @@ if (-not [IO.Path]::IsPathRooted($OutDir)) { $OutDir = Join-Path $root $OutDir }
 $out = [IO.Path]::GetFullPath($OutDir)
 $exe = Join-Path $out 'Super Codex.exe'
 if ($FlowTest) { $exe = Join-Path $out 'DesktopFlowTest.exe' }
+if ($MotionTest) { $exe = Join-Path $out 'DesktopMotionTest.exe' }
 $arch = if ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
 $framework = if ($arch -eq 'x64') { 'Framework64' } else { 'Framework' }
 $fx = Join-Path $env:WINDIR "Microsoft.NET\$framework\v4.0.30319"
@@ -50,9 +52,10 @@ $flags = @(
 $flags += foreach ($dll in $references) { "/reference:$fx\$dll" }
 $flags += $sources.FullName
 if ($FlowTest) { $flags += @('/main:SuperCodex.FlowTest', (Join-Path $root 'tests\desktop-flow.cs')) }
+if ($MotionTest) { $flags += @('/main:SuperCodex.MotionTest', (Join-Path $root 'tests\desktop-motion.cs')) }
 [IO.Directory]::CreateDirectory($out) | Out-Null
 & $compiler @flags
 if ($LASTEXITCODE -ne 0) { throw 'WPF build failed. If the EXE is in use, choose a different -OutDir.' }
 
-if (-not $FlowTest) { [IO.File]::WriteAllText((Join-Path $out '.build'), $SourceHash, [Text.Encoding]::ASCII) }
+if (-not $FlowTest -and -not $MotionTest) { [IO.File]::WriteAllText((Join-Path $out '.build'), $SourceHash, [Text.Encoding]::ASCII) }
 Write-Host "Built $exe (WPF $arch, .NET Framework 4.8)"

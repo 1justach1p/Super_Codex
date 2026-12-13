@@ -166,6 +166,7 @@ namespace SuperCodex {
                 U.Add(row,U.Tool("edit",L.T("编辑计划任务","Edit scheduled task","Modifier la tâche planifiée"),()=>EditSchedule(id)),1);
                 pane.Children.Add(row);
             }
+            Cascade(pane);
         }
         void ScheduleMissing() {
             Schedules(); Notify(L.T("这项计划任务已不存在。","This scheduled task no longer exists.","Cette tâche planifiée n’existe plus."));
@@ -310,7 +311,7 @@ namespace SuperCodex {
                 foreach(int day in ScheduleWeek()) {
                     bool on=initial=="weekly" ? J.A(trigger,"days").Contains(day) : (int)DateTime.Today.DayOfWeek==day;
                     string label=ScheduleDay(day);
-                    var check=new CheckBox { Content=U.Text(label,12.5), IsChecked=on, ToolTip=CultureInfo.GetCultureInfo(L.Locale).DateTimeFormat.GetDayName((DayOfWeek)day) };
+                    var check=new CheckBox { Content=U.Text(label,12.5), IsChecked=on, ToolTip=CultureInfo.GetCultureInfo(L.Locale).DateTimeFormat.GetDayName((DayOfWeek)day) }; Motion.Switch(check);
                     AutomationProperties.SetName(check,(string)check.ToolTip); weekdays[day]=check;
                     days.Children.Add(U.Space(check,2,2,12,2)); check.Click+=delegate { Update(); };
                 }
@@ -435,7 +436,7 @@ namespace SuperCodex {
             pane.Children.Add(effortField);
             var timing=new ScheduleTiming(saved,ScheduleZone); pane.Children.Add(timing.Panel);
             string enabledLabel=L.T("启用计划","Enable schedule","Activer la planification");
-            var enabled=new CheckBox { IsChecked=J.B(saved,"enabled",true), Content=U.Text(enabledLabel,13), VerticalAlignment=VerticalAlignment.Center };
+            var enabled=new CheckBox { IsChecked=J.B(saved,"enabled",true), Content=U.Text(enabledLabel,13), VerticalAlignment=VerticalAlignment.Center }; Motion.Switch(enabled);
             AutomationProperties.SetName(enabled,enabledLabel);
             var actions=U.Grid("* a a"); U.Add(actions,enabled);
             U.Add(actions,U.Space(U.Button(L.T("取消","Cancel","Annuler"),Schedules),8,0,8),1);

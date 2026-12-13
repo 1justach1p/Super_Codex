@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Automation;
 
@@ -29,7 +30,7 @@ namespace SuperCodex {
             var b=new Button { Content=label, FontSize=LabelSize(13.5), Height=30, Padding=new Thickness(9,0,9,0), ToolTip=tip };
             if (!String.IsNullOrEmpty(tip??label)) AutomationProperties.SetName(b, tip??label);
             if (click != null) b.Click += delegate { click(); };
-            b.IsMouseCaptureWithinChanged+=Motion.Press;
+            Motion.Feel(b);
             return b;
         }
         internal static Button Tool(string name, string tip, Action click, double size=17, string color="#BBBBB8") {
@@ -56,10 +57,22 @@ namespace SuperCodex {
         }
         internal static T Space<T>(T e, double l, double t=0, double r=0, double b=0) where T:FrameworkElement { e.Margin=new Thickness(l,t,r,b); return e; }
         internal static Border Divider() { return new Border { Height=1, Background=Brush("#383837"), Margin=new Thickness(8,5,8,5) }; }
-        internal static ScrollViewer Scroll(UIElement child) { return new ScrollViewer { Content=child, HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled, VerticalScrollBarVisibility=ScrollBarVisibility.Auto, Focusable=false, PanningMode=PanningMode.VerticalOnly }; }
+        internal static ScrollViewer Scroll(UIElement child) {
+            var view=new ScrollViewer { Content=child, HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled, VerticalScrollBarVisibility=ScrollBarVisibility.Auto, Focusable=false, PanningMode=PanningMode.VerticalOnly };
+            Glide.Attach(view); return view;
+        }
         internal static void Visible(UIElement e, bool show) { e.Visibility=show ? Visibility.Visible : Visibility.Collapsed; }
         internal static Border Box(UIElement child,string bg,double corner=10,string stroke=null) {
             return new Border { Child=child, Background=Brush(bg), CornerRadius=new CornerRadius(corner), BorderBrush=stroke==null ? null : Brush(stroke), BorderThickness=new Thickness(stroke==null?0:1) };
+        }
+        // A shadow under a surface, on a layer of its own so the surface's text is drawn
+        // straight to the window instead of through the shadow's bitmap.
+        internal static Grid Lift(Border surface,double blur=22,double depth=5,double opacity=.3) {
+            var shade=new Border { Background=surface.Background,CornerRadius=surface.CornerRadius,IsHitTestVisible=false,Effect=Shadow(blur,depth,opacity) };
+            var layers=new Grid(); layers.Children.Add(shade); layers.Children.Add(surface); return layers;
+        }
+        internal static DropShadowEffect Shadow(double blur,double depth,double opacity) {
+            return new DropShadowEffect { BlurRadius=blur,ShadowDepth=depth,Direction=270,Opacity=opacity,RenderingBias=RenderingBias.Performance };
         }
         static readonly Dictionary<string,string> lines=new Dictionary<string,string> {
             {"plus","M5,12 H19 M12,5 V19"}, {"minus","M5,12 H19"}, {"close","M6,6 L18,18 M6,18 L18,6"},
@@ -103,14 +116,16 @@ namespace SuperCodex {
             {"activity","M3,10 V14 M7.5,6 V18 M12,3 V21 M16.5,7 V17 M21,10 V14"},
             {"appClose","M5,5 L19,19 M19,5 L5,19"}, {"upload","M3,15 V20 H21 V15 M12,15 V3 M6,9 L12,3 18,9"}
         };
-        internal static FrameworkElement Icon(string name,double size=16,string color="#C3C3C1") {
+        // A button that is only its content: the content draws every state itself.
+        internal static Style Bare { get { return (Style)Application.Current.FindResource("Bare"); } }
+        internal static FrameworkElement Icon(string name,double size=16,string color="#C3C3C1",double weight=0) {
             Geometry data;
             if (!paths.TryGetValue(name,out data)) {
                 string path; if (!lines.TryGetValue(name,out path)) path=lines["box"];
                 data=Geometry.Parse(path); data.Freeze(); paths[name]=data;
             }
             var c = new Canvas { Width=24, Height=24 };
-            c.Children.Add(new Path { Data=data, Stroke=Brush(color), StrokeThickness=name=="more"?3.2:size<14?2.1:1.75, StrokeLineJoin=PenLineJoin.Round, StrokeStartLineCap=PenLineCap.Round, StrokeEndLineCap=PenLineCap.Round, SnapsToDevicePixels=false });
+            c.Children.Add(new Path { Data=data, Stroke=Brush(color), StrokeThickness=weight>0?weight:name=="more"?3.2:size<14?2.1:1.75, StrokeLineJoin=PenLineJoin.Round, StrokeStartLineCap=PenLineCap.Round, StrokeEndLineCap=PenLineCap.Round, SnapsToDevicePixels=false });
             return new Viewbox { Width=size, Height=size, Child=c, VerticalAlignment=VerticalAlignment.Center, SnapsToDevicePixels=false, IsHitTestVisible=false };
         }
         // A pair of folded chevrons make an S in the negative space.

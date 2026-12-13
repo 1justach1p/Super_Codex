@@ -71,18 +71,24 @@ namespace SuperCodex {
             internal Rows(Func<IEnumerable<object>> source, Func<object,string> index, Func<object,FrameworkElement> render,
                 string prompt, string empty, int size = 10) {
                 this.source = source; this.index = index; this.render = render; this.empty = empty; pageSize = size;
+                View.Tag = rows.Tag = List;
                 if (prompt != null) View.Children.Add(Space(Search(prompt, text => { query = text; Reset(); }), 0, 0, 0, 12));
                 View.Children.Add(rows); Draw();
             }
             internal void Reset() { page = 0; Draw(); }
+            // Another page of the list comes in row by row; a list drawn again stays put.
+            void Turn(int by) {
+                page += by; Draw();
+                Motion.Stagger(rows.Children.OfType<FrameworkElement>(), Motion.Item, 24, 12);
+            }
             internal void Draw() {
                 rows.Children.Clear();
                 object[] matches = source().Where(x => query == "" || Match(index(x), query)).ToArray();
                 int pages = (matches.Length + pageSize - 1) / pageSize;
                 page = Math.Max(0, Math.Min(pages - 1, page));
                 if (pages > 1) {
-                    var prev = Btn(L.T("上一页", "Previous", "Précédent"), delegate { page--; Draw(); }); prev.IsEnabled = page > 0;
-                    var next = Btn(L.T("下一页", "Next", "Suivant"), delegate { page++; Draw(); }); next.IsEnabled = page + 1 < pages;
+                    var prev = Btn(L.T("上一页", "Previous", "Précédent"), delegate { Turn(-1); }); prev.IsEnabled = page > 0;
+                    var next = Btn(L.T("下一页", "Next", "Suivant"), delegate { Turn(1); }); next.IsEnabled = page + 1 < pages;
                     var summary = L.F("{0} 项   ·   第 {1} / {2} 页", "{0} items   ·   Page {1} of {2}", "{0} éléments   ·   Page {1} sur {2}",
                         matches.Length, page + 1, pages);
                     rows.Children.Add(Space(ProviderSplit(Text(summary, 12, Muted), Actions(prev, next), 270, 410), 1, 0, 0, 6));
@@ -300,7 +306,7 @@ namespace SuperCodex {
                 int page = version, ok = 0;
                 for (int i = 0; i < providers.Length; i += 3) {
                     if (!Current(page)) return;
-                    Note(L.F("正在验证 {0} / {1}…", "Verifying {0} of {1}…", "Vérification en cours : {0} sur {1}…", Math.Min(i+3, providers.Length), providers.Length), Accent);
+                    Note(L.F("正在验证 {0} / {1}…", "Verifying {0} of {1}…", "Vérification en cours : {0} sur {1}…", Math.Min(i+3, providers.Length), providers.Length), Accent, null, true);
                     var tested = await Task.WhenAll(providers.Skip(i).Take(3).Select(async p => {
                         try { return await Check(Id(p), null, DefaultId(p)); } catch { return new CheckResult(); }
                     }));
@@ -343,6 +349,7 @@ namespace SuperCodex {
                 shortcuts.Children.Add(Space(ProviderSplit(Text(L.T("常用预设", "Popular presets", "Préréglages courants"), 14, Ink, true),
                     Btn(L.T("全部预设", "All presets", "Tous les préréglages"), PresetPicker, "right"), 0, 360), 1, 10, 0, 4));
                 shortcuts.Children.Add(tiles);
+                Land(shortcuts); Land(tiles);
             }
         }
         void PresetPicker() {
@@ -357,7 +364,7 @@ namespace SuperCodex {
             LoadPresets(holder, version);
         }
         async void LoadPresets(StackPanel holder, int page) {
-            holder.Children.Add(Heading(L.T("正在加载预设…", "Loading presets…", "Chargement des préréglages…")));
+            holder.Children.Add(Space(Waiting(L.T("正在加载预设…", "Loading presets…", "Chargement des préréglages…")), 1, 20, 0, 10));
             try {
                 var list = (await Presets()).Where(p => !Id(p).StartsWith("custom-")).OrderBy(p => Native(J.S(p, "type")) ? 0 : 1).ToArray();
                 if (!Current(page)) return;
@@ -384,7 +391,7 @@ namespace SuperCodex {
                     }, L.T("搜索服务商、模型、拼音或域名", "Search by provider, model, pinyin or domain", "Rechercher par fournisseur, modèle, pinyin ou domaine"),
                     L.T("此分类下没有预设。", "No presets in this category.", "Aucun préréglage dans cette catégorie."), 12);
                 categories.SelectionChanged += delegate { rows.Reset(); }; formats.SelectionChanged += delegate { rows.Reset(); };
-                holder.Children.Add(rows.View);
+                holder.Children.Add(rows.View); Land(holder);
             } catch {
                 if (!Current(page)) return;
                 holder.Children.Clear();
@@ -1080,6 +1087,7 @@ namespace SuperCodex {
                 else if (J.A(response, "warnings").Length > 0) preview.Children.Add(Text(L.T("此链接的部分设置无法识别，导入后请检查连接。",
                     "Some settings in the link weren’t recognized. Check the connection after importing.",
                     "Certains réglages du lien n’ont pas été reconnus. Vérifiez la connexion après l’importation."), 12, Accent));
+                Motion.Stagger(preview.Children.OfType<FrameworkElement>(), Motion.Item, 24, 12);
             }, false, L.T("无法解析分享链接，请检查格式和内容。", "Could not parse the share link. Check its format and contents.",
                 "Impossible d’analyser le lien de partage. Vérifiez son format et son contenu.")), "link");
             var linkInput = Prompt(link, L.T("粘贴 ccswitch:// 链接", "Paste a ccswitch:// link", "Collez un lien ccswitch://"));
@@ -1096,6 +1104,7 @@ namespace SuperCodex {
                     : L.T("未找到本机 CC Switch 配置。", "No CC Switch profiles found on this computer.", "Aucun profil CC Switch trouvé sur cet ordinateur."));
                 holder.Children.Clear();
                 ImportChoices(holder, candidates, false);
+                Motion.Stagger(holder.Children.OfType<FrameworkElement>(), Motion.Item, 24, 12);
             }), "search");
             holder.Children.Add(Card(ProviderSplit(Labelled(L.T("查找已有服务", "Find existing providers", "Rechercher des fournisseurs existants"),
                 L.T("预览后选择需要导入的配置。", "Review the profiles and select which ones to import.", "Consultez les profils et choisissez ceux à importer.")), scan, 360, 495)));

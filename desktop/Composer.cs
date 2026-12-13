@@ -20,6 +20,12 @@ namespace SuperCodex {
         readonly WrapPanel attachments=new WrapPanel(), starters=new WrapPanel { HorizontalAlignment=HorizontalAlignment.Center };
         readonly StackPanel ribbon=new StackPanel();
         readonly Border field=U.Box(null,"#303030",14,"#464645");
+        // Colours that change with state are the composer's own brushes, so they can glide.
+        readonly SolidColorBrush fieldEdge=new SolidColorBrush();
+        FrameworkElement sendArrow, sendSquare, micFace, micStopFace, micHalo;
+        Reveal ribbonSlot;
+        readonly HashSet<string> drawnFiles=new HashSet<string>();
+        int sendMode=-1;
         readonly StackPanel toolsLeft=U.Row(), toolsRight=U.Row();
         Button attach, send, voice, worktreeButton, folderButton, modelButton, permissionButton, effortButton, meterButton;
         string draftPermission,draftEffort,baseBranch="";
@@ -40,7 +46,8 @@ namespace SuperCodex {
             U.Add(welcome,U.Space(heading,0,0,0,29));
             U.Add(welcome,starters,0,2); starters.Margin=new Thickness(0,20,0,0);
             composer.MaxWidth=1000; composer.VerticalAlignment=VerticalAlignment.Bottom;
-            U.Add(composer,ribbon);
+            ribbonSlot=new Reveal(ribbon,false); U.Add(composer,ribbonSlot);
+            field.BorderBrush=fieldEdge;
             var shade=U.Box(null,"#191919",15); shade.IsHitTestVisible=false; shade.Effect=fieldShadow;
             U.Add(composer,shade,0,1); U.Add(composer,field,0,1); U.Add(composer,toolbar,0,2);
             var stack=U.Grid("*","a a"); field.Child=stack; field.SnapsToDevicePixels=true;
@@ -65,10 +72,22 @@ namespace SuperCodex {
             input.PreviewDragOver+=DragFiles; input.PreviewDrop+=DropFiles;
             AllowDrop=true; PreviewDragOver+=DragFiles; PreviewDrop+=DropFiles;
             DataObject.AddPastingHandler(input,PasteFiles);
-            send=U.Tool("return",L.T("发送消息","Send message","Envoyer le message"),delegate { if (Busy && input.Text.Trim()=="" && attachedFiles.Count==0) PostThread("/interrupt"); else Submit(); },19,"#E8E8E6");
-            voice=U.Tool("mic",L.T("语音输入","Dictate","Dicter"),Dictate,19,"#E8E8E6");
-            U.Add(entry,send,2); U.Add(entry,voice,3); send.VerticalAlignment=voice.VerticalAlignment=VerticalAlignment.Bottom;
-            send.Margin=voice.Margin=new Thickness(1,0,0,2);
+            // One slot, two faces, as Claude Code has them: a return arrow sends, a plain
+            // square stops. The faces turn into each other; neither has a colour of its own,
+            // and the microphone stays last in the row.
+            send=U.Button(null,delegate { if (Busy && input.Text.Trim()=="" && attachedFiles.Count==0) PostThread("/interrupt"); else Submit(); },L.T("发送消息","Send message","Envoyer le message"));
+            send.Width=send.Height=32; send.Padding=new Thickness(0);
+            sendArrow=U.Icon("return",19,"#E8E8E6");
+            sendSquare=new Border { Width=14,Height=14,CornerRadius=new CornerRadius(2.8),Background=U.Brush("#F1F1EF"),HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,Opacity=0 };
+            var faces=new Grid(); faces.Children.Add(sendArrow); faces.Children.Add(sendSquare); send.Content=faces;
+            Motion.Feel(send,1,.9);
+            voice=U.Button(null,Dictate,L.T("语音输入","Dictate","Dicter")); voice.Width=voice.Height=32; voice.Padding=new Thickness(0);
+            micFace=U.Icon("mic",19,"#E1E0DE"); micStopFace=U.Icon("stop",16,"#E09079"); micStopFace.Opacity=0;
+            var micFaces=new Grid(); micFaces.Children.Add(micFace); micFaces.Children.Add(micStopFace); voice.Content=micFaces;
+            micHalo=Motion.Halo("#D98B6D",30); micHalo.Visibility=Visibility.Collapsed;
+            U.Add(entry,send,2); U.Add(entry,micHalo,3); U.Add(entry,voice,3);
+            send.VerticalAlignment=voice.VerticalAlignment=micHalo.VerticalAlignment=VerticalAlignment.Bottom;
+            send.Margin=voice.Margin=new Thickness(1,0,0,2); micHalo.Margin=new Thickness(2,0,1,3);
             toolbar.Margin=new Thickness(4,4,4,0); toolsLeft.ClipToBounds=true; U.Add(toolbar,toolsLeft); U.Add(toolbar,toolsRight,1);
             folderButton=ToolLabel(WorkspaceChoices,L.T("项目文件夹","Project folder","Dossier du projet")); toolsLeft.Children.Add(folderButton);
             worktreeButton=ToolLabel(WorktreeMenu,L.T("工作树","Worktree","Worktree")); toolsLeft.Children.Add(worktreeButton);
@@ -104,15 +123,23 @@ namespace SuperCodex {
             U.Visible(permissionButton,!IsChat);
             U.Visible(folderButton,true);
             U.Visible(worktreeButton,w>=(L.Locale=="fr"?730:650) && !IsChat && workspace!=null);
-            if(tiny) { folderButton.Content=U.Icon("laptop",16); permissionButton.Content=U.Icon("shield",16,Plan?"#A5BDF6":"#C8C8C6"); }
-            else { FolderLabel(w); PermissionLabel(); }
+            // The labels are built again only when what they say changes, not on every resize.
+            string said=tiny+"|"+NameOf(workspace,"")+"|"+Plan+"|"+Permission+"|"+L.Locale+"|"+U.InterfaceSize+"|"+U.Light;
+            if(said!=toolbarKey) {
+                toolbarKey=said;
+                if(tiny) { folderName=null; folderButton.Content=U.Icon("laptop",16); permissionButton.Content=U.Icon("shield",16,Plan?"#A5BDF6":"#C8C8C6"); }
+                else { FolderLabel(w); PermissionLabel(); }
+            }
+            if(folderName!=null) folderName.MaxWidth=Math.Max(60,Math.Min(172,w*.20));
             if (modelButton.Content is TextBlock) ((TextBlock)modelButton.Content).MaxWidth=Math.Max(62,Math.Min(239,w*(tiny ? .33 : .265)));
             if (permissionButton.Content is TextBlock) { var p=(TextBlock)permissionButton.Content; p.TextTrimming=TextTrimming.CharacterEllipsis; p.MaxWidth=Math.Max(102,Math.Min(213,w*.24)); }
             U.Visible(meterButton,true); U.Visible(effortButton,w>385 && Current!=null && J.A(Current.Info,"efforts").Length>0);
         }
+        string toolbarKey;
+        TextBlock folderName;
         void FolderLabel(double width) {
-            var name=U.Label(NameOf(workspace,L.T("选择项目","Select project","Choisir un projet")),13.4,"#D9D8D5"); name.MaxWidth=Math.Max(60,Math.Min(172,width*.20));
-            folderButton.Content=U.Row(U.Icon("laptop",16,"#D5D5D2"),U.Space(name,7,0,6),U.Icon("down",12,"#A7A7A5"));
+            folderName=U.Label(NameOf(workspace,L.T("选择项目","Select project","Choisir un projet")),13.4,"#D9D8D5"); folderName.MaxWidth=Math.Max(60,Math.Min(172,width*.20));
+            folderButton.Content=U.Row(U.Icon("laptop",16,"#D5D5D2"),U.Space(folderName,7,0,6),U.Icon("down",12,"#A7A7A5"));
         }
         void PermissionLabel() {
             permissionButton.Content=U.Text(Plan?L.T("计划模式","Plan mode","Mode plan"):PermissionName(Permission),13.3,Plan?"#A5BDF6":Permission=="full"?"#E6A18B":"#DEDDDA");
@@ -132,16 +159,16 @@ namespace SuperCodex {
             worktreeButton.Content=U.Row(checkbox,U.Space(U.Text(tree && baseBranch!=""?baseBranch:L.T("工作树","Worktree","Worktree"),13.3,tree?"#E0E0DD":"#A6A6A4"),7)); worktreeButton.MaxWidth=150;
             UpdateContext(picked);
             RenderRibbon();
-            PaintField(); RefreshInput(); UpdateGit(); SizeToolbar();
+            toolbarKey=null; PaintField(); RefreshInput(); UpdateGit(); SizeToolbar();
         }
         readonly System.Windows.Media.Effects.DropShadowEffect fieldShadow=new System.Windows.Media.Effects.DropShadowEffect { ShadowDepth=3,BlurRadius=19,Opacity=.095,RenderingBias=System.Windows.Media.Effects.RenderingBias.Performance };
         void PaintField() {
-            field.BorderBrush=U.Brush(Plan?"#6881AC":input.IsKeyboardFocused ? "#50504F":field.IsMouseOver?"#494948":"#414140");
+            Motion.Tint(fieldEdge,U.Ink(Plan?"#6881AC":input.IsKeyboardFocused ? "#5C5C5A":field.IsMouseOver?"#4E4E4D":"#414140"),field.IsLoaded?Motion.Med:0);
             double target=(input.IsKeyboardFocused ? .18 : field.IsMouseOver ? .135 : .085)*(U.Light ? .46 : 1);
-            double old=fieldShadow.Opacity; if (Math.Abs(target-old)<.001) return;
-            fieldShadow.Opacity=target; if (Motion.Enabled) fieldShadow.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,Motion.Curve(old,target,200));
+            if (Math.Abs(target-fieldShadow.Opacity)<.001) return;
+            Motion.To(fieldShadow,System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,target,220,Motion.Plain);
         }
-        bool? sendStop, micStop;
+        bool? micOn;
         void RefreshInput() {
             bool has=!String.IsNullOrWhiteSpace(input.Text) || attachedFiles.Count>0;
             U.Visible(placeholder,input.Text.Length==0);
@@ -149,10 +176,21 @@ namespace SuperCodex {
             if(IsChat && !Busy && recording==null) placeholder.Text=L.T("说点什么…","How can I help?","Comment puis-je vous aider ?");
             input.Foreground=U.Brush(input.Text.StartsWith("/") && input.Text.IndexOf(' ')==-1?"#69ACF1":"#F1F0EF");
             input.CaretBrush=input.Foreground;
-            bool stop=Busy && !has;
-            if (sendStop!=stop) { bool animate=sendStop.HasValue; sendStop=stop; send.Content=U.Icon(stop?"stop":"return",19,"#F1F1EF"); Tip(send,stop?L.T("停止  Esc","Stop  Esc","Arrêter  Échap"):L.T("发送消息","Send message","Envoyer le message")); if(animate) Motion.IconChange(send.Content as FrameworkElement); }
+            int mode=Busy && !has ? 1 : 0;   // the square that stops · the arrow that sends
+            if (sendMode!=mode) {
+                sendMode=mode;
+                Motion.Pose(sendArrow,mode==1?0:1,mode==1?.5:1,mode==1?-25:0,320,Motion.Overshoot,160,Motion.Plain);
+                Motion.Pose(sendSquare,mode==1?1:0,mode==1?1:.5,mode==1?0:25,320,Motion.Overshoot,160,Motion.Plain);
+                Tip(send,mode==1?L.T("停止  Esc","Stop  Esc","Arrêter  Échap"):L.T("发送消息","Send message","Envoyer le message"));
+            }
             send.IsEnabled=!sending && !savingSelection && uploads==0 && (has || Busy);
-            if (micStop!=(recording!=null)) { bool animate=micStop.HasValue; micStop=recording!=null; voice.Content=U.Icon(recording==null?"mic":"stop",19,recording==null?"#E1E0DE":"#E09079"); if(animate) Motion.IconChange(voice.Content as FrameworkElement); }
+            bool live=recording!=null;
+            if (micOn!=live) {
+                micOn=live;
+                Motion.Pose(micFace,live?0:1,live?.5:1,live?-25:0,320,Motion.Overshoot,160,Motion.Plain);
+                Motion.Pose(micStopFace,live?1:0,live?1:.5,live?0:25,320,Motion.Overshoot,160,Motion.Plain);
+                voice.Background=live?U.Brush("#26D98B6D"):Brushes.Transparent; U.Visible(micHalo,live);
+            }
             attach.IsEnabled=!sending; input.IsReadOnly=sending;
         }
         void SetInput(string text) {
@@ -202,7 +240,10 @@ namespace SuperCodex {
                 var b=U.Button(null,delegate { if(sending) return; attachedFiles.Remove(a); DrawAttachments(); ScheduleDraft(); },L.T("移除 ","Remove ","Retirer ")+J.S(a,"name"));
                 b.Content=U.Row(U.Icon("file",14),U.Space(f,5,0,7),U.Icon("close",13)); b.Background=U.Brush("#414140");
                 attachments.Children.Add(U.Space(b,0,1,5,2));
+                // Only a file that was not there a moment ago arrives; the others stay put.
+                if(drawnFiles.Add(Id(a)) && !restoring) Motion.In(b,Motion.Pill);
             }
+            drawnFiles.IntersectWith(attachedFiles.Select(Id));
             RefreshInput();
         }
         void AttachMenu() {

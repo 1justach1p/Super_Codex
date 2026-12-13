@@ -272,12 +272,26 @@ namespace SuperCodex {
             Title=(thread==null ? "":TitleOf(session)+"  ·  ")+"Super Codex";
             crumb.Text=attached && !connected ? L.T("正在重新连接…","Reconnecting…","Reconnexion…") : thread!=null ? TitleOf(session) : "";
             RenderRecent(); RenderTabs(); RenderToolbar(); UpdateGit(); RefreshMode(false);
-            if (thread==null && page.Child!=welcome) {
+            bool start=thread==null, was=page.Child==welcome, travels=start!=was && composer.IsLoaded && Motion.Enabled;
+            Point from=travels ? composer.TranslatePoint(new Point(),root) : new Point();
+            if (start && !was) {
                 chat.Children.Remove(composer); page.Child=welcome; U.Add(welcome,composer,0,1);
-            } else if (thread!=null && page.Child!=transcript) {
+            } else if (!start && was) {
                 welcome.Children.Remove(composer); page.Child=transcript; U.Add(chat,composer,0,2);
             }
             LayoutShell(); LayoutComposer();
+            if (travels) {
+                // The message box is the one thing both pages share: it travels from where it
+                // was on one to where it sits on the other.
+                root.UpdateLayout();
+                var to=composer.TranslatePoint(new Point(),root);
+                Motion.From(composer,from.X-to.X,from.Y-to.Y,Motion.Slow,Motion.Out);
+            }
+            if (start && !was) Greet();
+        }
+        void Greet() {
+            Motion.In((FrameworkElement)welcome.Children[0],Motion.Rise);
+            Motion.Stagger(starters.Children.Cast<FrameworkElement>(),Motion.Rise,40,6,80);
         }
         static string Ago(object o) {
             long stamp=J.N(o,"updatedAt",J.N(o,"ts"));
@@ -287,69 +301,152 @@ namespace SuperCodex {
         }
         readonly HashSet<string> folded=new HashSet<string>();
         string recentSignature="";
+
+        // The sidebar's list is kept, not rebuilt: a row that is still wanted stays the same
+        // element (its hover, its pulsing dot), one that moved glides to its new place, and
+        // only one that was not there before arrives.
+        sealed class SideRow {
+            internal Button Item; internal Border Mark; internal TextBlock Title, Time; internal FrameworkElement More;
+            internal object Session; internal string Kind;
+        }
+        sealed class SideGroup {
+            internal readonly StackPanel Root=new StackPanel(), Body=new StackPanel(), Tail=new StackPanel();
+            internal readonly Dictionary<string,SideRow> Rows=new Dictionary<string,SideRow>();
+            internal Reveal Fold; internal Button Add; internal object Workspace; internal string Said; internal double Rest;
+        }
+        readonly Dictionary<string,SideGroup> sideGroups=new Dictionary<string,SideGroup>();
+        FrameworkElement sideEmpty;
+        bool sidePainted;
+
+        SideGroup NewGroup(object ws) {
+            var g=new SideGroup { Workspace=ws,Said=J.S(ws,"name")+"\n"+J.S(ws,"path") }; string id=Id(ws);
+            var head=U.Grid("* a"); head.Margin=new Thickness(0,1,0,1);
+            Button folder=null;
+            folder=NavItem("folder",NameOf(ws,L.T("项目","Projects","Projets")),delegate {
+                if(!folded.Add(id)) folded.Remove(id);
+                g.Fold.Set(!folded.Contains(id));
+            });
+            folder.ToolTip=J.S(ws,"path"); folder.Height=32; U.Add(head,folder);
+            folder.PreviewMouseRightButtonUp+=delegate { WorkspaceMenu(folder,g.Workspace); };
+            g.Add=U.Add(head,U.Tool("plus",L.T("在此项目中新建会话","New session in this project","Nouvelle session dans ce projet"),()=>NewChat(g.Workspace),15),1);
+            head.MouseEnter+=delegate { Motion.To(g.Add,OpacityProperty,1,Motion.Fast,Motion.Plain); };
+            head.MouseLeave+=delegate { Motion.To(g.Add,OpacityProperty,g.Rest,Motion.Fast,Motion.Plain); };
+            var inner=new StackPanel(); inner.Children.Add(g.Body); inner.Children.Add(g.Tail);
+            g.Fold=new Reveal(inner,!folded.Contains(id));
+            g.Root.Children.Add(head); g.Root.Children.Add(g.Fold);
+            return g;
+        }
+        SideRow NewRow(object se) {
+            var r=new SideRow { Session=se }; var row=U.Grid("21 * a");
+            r.Item=U.Button(null,delegate { var open=r.Session; Run(()=>OpenSession(open)); });
+            r.Item.HorizontalContentAlignment=HorizontalAlignment.Stretch; r.Item.Height=33; r.Item.Padding=new Thickness(9,0,8,0);
+            r.Mark=new Border { HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center }; U.Add(row,r.Mark);
+            r.Title=U.Label("",14); U.Add(row,U.Space(r.Title,0,0,6),1);
+            r.Time=U.Add(row,U.Text("",12,"#898986"),2);
+            r.More=U.Add(row,U.Icon("more",16),2); r.More.Opacity=0;
+            // The age gives way to the menu's dots under the pointer.
+            r.Item.MouseEnter+=delegate { Motion.To(r.More,OpacityProperty,1,Motion.Fast,Motion.Plain); Motion.To(r.Time,OpacityProperty,0,Motion.Fast,Motion.Plain); };
+            r.Item.MouseLeave+=delegate { Motion.To(r.More,OpacityProperty,0,Motion.Fast,Motion.Plain); Motion.To(r.Time,OpacityProperty,1,Motion.Fast,Motion.Plain); };
+            r.Item.PreviewMouseRightButtonUp+=delegate { SessionMenu(r.Item,r.Session); };
+            r.Item.PreviewMouseLeftButtonDown+=(s,e)=>{ if(e.GetPosition(r.Item).X>=r.Item.ActualWidth-31) { e.Handled=true; SessionMenu(r.Item,r.Session); } };
+            r.Item.Content=row; return r;
+        }
+        void Paint(SideRow r,object se,string status) {
+            string name=TitleOf(se); bool active=Id(se)==Id(session);
+            r.Session=se; r.Title.Text=name; r.Title.Foreground=U.Brush(active?"#F3F2EF":"#BFBFBC"); r.Time.Text=Ago(se);
+            r.Item.ToolTip=name; System.Windows.Automation.AutomationProperties.SetName(r.Item,name);
+            r.Item.Background=active ? U.Brush("#383837") : Brushes.Transparent;
+            string kind=status=="running" || status=="waiting" ? status : J.B(se,"pinned") ? "pin" :
+                J.Get(Find("workspaces",J.S(se,"workspaceId")),"worktree")!=null ? "branch" : J.S(se,"kind")=="chat" ? "chat" : "terminal";
+            if(kind==r.Kind) return;
+            // The mark changes only when its meaning does, so a working session keeps its beat.
+            r.Kind=kind;
+            r.Mark.Child=kind=="running" ? Motion.Beat("#80ACC9") : kind=="waiting" ? new System.Windows.Shapes.Ellipse { Width=6,Height=6,Fill=U.Brush("#E1A364") } :
+                U.Icon(kind,13,kind=="chat" || kind=="terminal" ? "#858582" : "#C3C3C1");
+            if(sidePainted) Motion.In(r.Mark,Motion.Fade);
+        }
+        static void Place(Panel panel,UIElement child,int at) {
+            if(at<panel.Children.Count && panel.Children[at]==child) return;
+            if(panel.Children.Contains(child)) panel.Children.Remove(child);
+            panel.Children.Insert(Math.Min(at,panel.Children.Count),child);
+        }
         void RenderRecent() {
             var projects=Projects.ToList(); var list=Sessions.ToList();
-            string signature=Id(session)+"/"+WorkspaceId+"/"+String.Join(";",projects.Select(w=>Id(w)+J.S(w,"name")+J.S(w,"path")))+String.Join(";",list.Select(s=>Id(s)+J.S(s,"title")+J.S(s,"workspaceId")+J.S(s,"pinned")+J.S(s,"updatedAt")))+String.Join(";",J.A(state,"threads").Where(t=>J.S(t,"status")!="idle").Select(t=>Id(t)+J.S(t,"status")));
+            string signature=L.Locale+"/"+Id(session)+"/"+WorkspaceId+"/"+String.Join(";",projects.Select(w=>Id(w)+J.S(w,"name")+J.S(w,"path")))+String.Join(";",list.Select(s=>Id(s)+J.S(s,"title")+J.S(s,"workspaceId")+J.S(s,"pinned")+J.S(s,"updatedAt")+J.S(s,"kind")))+String.Join(";",J.A(state,"threads").Where(t=>J.S(t,"status")!="idle").Select(t=>Id(t)+J.S(t,"status")))+String.Join(",",folded);
             if(signature==recentSignature) return;
-            recentSignature=signature; recent.Children.Clear();
-            if(projects.Count==0) recent.Children.Add(U.Space(NavItem("folderPlus",L.T("打开文件夹","Open folder","Ouvrir un dossier"),PickFolder,"Ctrl+O"),0,1));
+            bool relabel=!recentSignature.StartsWith(L.Locale+"/");
+            recentSignature=signature;
+            if(relabel) { recent.Children.Clear(); sideGroups.Clear(); sideEmpty=null; }
+            bool moving=sidePainted && nav.IsVisible && Motion.Enabled;
+            // Where every row is now, to carry the ones that stay to where they go.
+            var was=new Dictionary<Button,double>();
+            if(moving) foreach(var g in sideGroups.Values) foreach(var r in g.Rows.Values) if(r.Item.IsVisible) was[r.Item]=r.Item.TranslatePoint(new Point(),recent).Y;
+
+            if(projects.Count==0) {
+                if(sideEmpty==null) sideEmpty=U.Space(NavItem("folderPlus",L.T("打开文件夹","Open folder","Ouvrir un dossier"),PickFolder,"Ctrl+O"),0,1);
+                Place(recent,sideEmpty,0);
+            } else if(sideEmpty!=null) { recent.Children.Remove(sideEmpty); sideEmpty=null; }
             var parent=J.A(state,"workspaces").ToDictionary(Id,o=>J.S(J.Get(o,"worktree"),"parentId",Id(o)));
             var groups=list.ToLookup(s=>{ string id; return parent.TryGetValue(J.S(s,"workspaceId"),out id)?id:""; });
             var byId=J.A(state,"threads").ToDictionary(Id);
+            var arrived=new List<FrameworkElement>();
+            int slot=0;
             foreach(var ws in projects) {
-                string id=Id(ws); bool hidden=folded.Contains(id);
-                var h=U.Grid("* a"); h.Margin=new Thickness(0,1,0,1);
-                var folder=NavItem("folder",NameOf(ws,L.T("项目","Projects","Projets")),delegate {
-                    if(!folded.Add(id)) folded.Remove(id); recentSignature=""; RenderRecent();
-                }); folder.ToolTip=J.S(ws,"path"); folder.Height=32; U.Add(h,folder);
-                folder.PreviewMouseRightButtonUp+=delegate { WorkspaceMenu(folder,ws); };
-                var add=U.Add(h,U.Tool("plus",L.T("在此项目中新建会话","New session in this project","Nouvelle session dans ce projet"),()=>NewChat(ws),15),1);
-                add.Opacity=id==Id(ParentWorkspace) ? .85 : .4;
-                h.MouseEnter+=delegate { add.Opacity=1; }; h.MouseLeave+=delegate { add.Opacity=id==Id(ParentWorkspace) ? .85 : .4; };
-                recent.Children.Add(h);
-                if (hidden) continue;
-                var children=groups[id].ToList();
-                if(children.Count==0) {
-                    var b=U.Button(L.T("开始新会话","Start a session","Commencer une session"),()=>NewChat(ws)); b.Foreground=U.Brush("#989895"); b.HorizontalAlignment=HorizontalAlignment.Left; recent.Children.Add(U.Space(b,27));
-                }
+                string id=Id(ws); SideGroup g;
+                if(sideGroups.TryGetValue(id,out g) && g.Said!=J.S(ws,"name")+"\n"+J.S(ws,"path")) { recent.Children.Remove(g.Root); sideGroups.Remove(id); g=null; }
+                if(g==null) { g=NewGroup(ws); sideGroups[id]=g; }
+                g.Workspace=ws; g.Rest=id==Id(ParentWorkspace) ? .85 : .4;
+                if(!g.Add.IsMouseOver) g.Add.Opacity=g.Rest;
+                Place(recent,g.Root,slot++);
+                var children=groups[id].ToList(); var wanted=new HashSet<string>(); int n=0;
                 foreach(var se in children.Take(10)) {
-                    bool active=Id(se)==Id(session);
-                    var row=U.Grid("21 * a"); var item=U.Button(null,delegate { Run(()=>OpenSession(se)); },TitleOf(se));
-                    item.HorizontalContentAlignment=HorizontalAlignment.Stretch; item.Height=33; item.Padding=new Thickness(9,0,8,0);
+                    string sid=Id(se); SideRow r; wanted.Add(sid);
+                    if(!g.Rows.TryGetValue(sid,out r)) { r=NewRow(se); g.Rows[sid]=r; arrived.Add(r.Item); }
                     object th; string chosen;
-                    if(!localTabs.TryGetValue(Id(se),out chosen)) chosen=J.S(se,"activeThreadId");
-                    byId.TryGetValue(chosen,out th); string st=J.S(th,"status");
-                    if(st=="running" || st=="waiting") {
-                        var dot=U.Add(row,new System.Windows.Shapes.Ellipse { Width=6,Height=6,Fill=U.Brush(st=="waiting"?"#E1A364":"#80ACC9") });
-                        if(st=="running") Motion.Pulse(dot);
-                    }
-                    else if(J.B(se,"pinned")) U.Add(row,U.Icon("pin",13));
-                    else if(J.Get(Find("workspaces",J.S(se,"workspaceId")),"worktree")!=null) U.Add(row,U.Icon("branch",13));
-                    else U.Add(row,U.Icon(J.S(se,"kind")=="chat"?"chat":"terminal",13,"#858582"));
-                    U.Add(row,U.Space(U.Label(TitleOf(se),14,active?"#F3F2EF":"#BFBFBC"),0,0,6),1);
-                    var time=U.Add(row,U.Text(Ago(se),12,"#898986"),2);
-                    var more=U.Add(row,U.Icon("more",16),2); U.Visible(more,false);
-                    item.MouseEnter+=delegate { U.Visible(more,true); time.Opacity=0; }; item.MouseLeave+=delegate { U.Visible(more,false); time.Opacity=1; };
-                    item.PreviewMouseRightButtonUp+=delegate { SessionMenu(item,se); };
-                    item.PreviewMouseLeftButtonDown+=(s,e)=>{ if(e.GetPosition(item).X>=item.ActualWidth-31) { e.Handled=true; SessionMenu(item,se); } };
-                    if(active) item.Background=U.Brush("#383837"); item.Content=row; recent.Children.Add(item);
+                    if(!localTabs.TryGetValue(sid,out chosen)) chosen=J.S(se,"activeThreadId");
+                    byId.TryGetValue(chosen,out th);
+                    Paint(r,se,J.S(th,"status")); Place(g.Body,r.Item,n++);
                 }
-                if(children.Count>10) recent.Children.Add(U.Space(U.Button(L.T("全部 ","All ","Voir les ")+children.Count+L.T(" 个会话"," sessions"," sessions"),delegate { History(false,id); }),22));
-                recent.Children.Add(new Border { Height=11 });
+                foreach(string gone in g.Rows.Keys.Where(k=>!wanted.Contains(k)).ToList()) { g.Body.Children.Remove(g.Rows[gone].Item); g.Rows.Remove(gone); }
+                g.Tail.Children.Clear();
+                if(children.Count==0) {
+                    var b=U.Button(L.T("开始新会话","Start a session","Commencer une session"),()=>NewChat(g.Workspace)); b.Foreground=U.Brush("#989895"); b.HorizontalAlignment=HorizontalAlignment.Left; g.Tail.Children.Add(U.Space(b,27));
+                }
+                if(children.Count>10) g.Tail.Children.Add(U.Space(U.Button(L.T("全部 ","All ","Voir les ")+children.Count+L.T(" 个会话"," sessions"," sessions"),delegate { History(false,id); }),22));
+                g.Tail.Children.Add(new Border { Height=11 });
+                if(g.Fold.IsOpen==folded.Contains(id)) g.Fold.Set(!folded.Contains(id),moving);
             }
-
+            foreach(string gone in sideGroups.Keys.Where(k=>!projects.Any(w=>Id(w)==k)).ToList()) { recent.Children.Remove(sideGroups[gone].Root); sideGroups.Remove(gone); }
+            if(moving && was.Count>0) {
+                recent.UpdateLayout();
+                foreach(var pair in was) if(pair.Key.IsVisible) {
+                    double dy=pair.Value-pair.Key.TranslatePoint(new Point(),recent).Y;
+                    if(Math.Abs(dy)>.5) Motion.From(pair.Key,0,dy,Motion.Slow,Motion.Out);
+                }
+            }
+            foreach(var item in arrived) Motion.In(item,Motion.Row);
+            sidePainted=true;
         }
+        string tabsSaid;
+        readonly HashSet<string> shownTabs=new HashSet<string>();
         void RenderTabs() {
-            tabRow.Children.Clear();
-            if (session==null) return;
+            // Built again only when the tabs themselves change, and a tab that was already
+            // there does not arrive a second time.
+            string said=session==null ? "" : L.Locale+"|"+Id(session)+"|"+ThreadId+"|"+String.Join(";",J.A(session,"threadIds").Select(id=>{ var t=Find("threads",id as string); return id+":"+J.S(t,"title")+":"+J.B(t,"closed"); }));
+            if (said==tabsSaid) return;
+            tabsSaid=said; tabRow.Children.Clear();
+            if (session==null) { shownTabs.Clear(); return; }
             var tabs=J.A(session,"threadIds").Select(id=>Find("threads",id as string)).Where(o=>o!=null && !J.B(o,"closed")).ToList();
-            if (tabs.Count<2 && J.A(session,"threadIds").Length<2) return;
+            if (tabs.Count<2 && J.A(session,"threadIds").Length<2) { shownTabs.Clear(); return; }
             foreach (var th in tabs) {
                 var row=U.Row(); var b=U.Button(null,delegate { Run(()=>OpenSession(session,th)); },TitleOf(th));
                 var txt=U.Label(TitleOf(th),12.5); txt.MaxWidth=150; b.Content=txt;
                 row.Children.Add(b); row.Children.Add(U.Tool("close",L.T("关闭标签页","Close tab","Fermer l’onglet"),()=>CloseTab(th),13));
-                tabRow.Children.Add(U.Space(U.Box(row,Id(th)==ThreadId?"#30302F":"Transparent",8),0,0,3,4));
+                var pill=U.Space(U.Box(row,Id(th)==ThreadId?"#30302F":"Transparent",8),0,0,3,4);
+                tabRow.Children.Add(pill);
+                if (shownTabs.Add(Id(th))) Motion.In(pill,Motion.Tab);
             }
+            shownTabs.IntersectWith(tabs.Select(Id));
             tabRow.Children.Add(U.Tool("plus",L.T("新建标签页  Ctrl+T","New tab  Ctrl+T","Nouvel onglet  Ctrl+T"),AddTab));
             var closed=J.A(session,"threadIds").Select(id=>Find("threads",id as string)).Where(o=>o!=null && J.B(o,"closed")).ToArray();
             if(closed.Length>0) {

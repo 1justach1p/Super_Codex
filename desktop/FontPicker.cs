@@ -107,9 +107,8 @@ namespace SuperCodex {
             var ok=Btn(L.T("使用此字体","Use font","Choisir"),delegate { if(result!=value.Text) value.Text=result; Dismiss(); },null,true);
             var buttons=U.Row(cancel,U.Space(ok,8)); buttons.HorizontalAlignment=HorizontalAlignment.Right; U.Add(panel,buttons,0,6);
             var frame=U.Box(panel,Surface,16,Line); frame.MaxWidth=805; frame.MaxHeight=640; frame.Padding=new Thickness(20);
-            dialog=U.Box(frame,"#7B000000",0); dialog.Padding=new Thickness(18);
-            KeyboardNavigation.SetTabNavigation(dialog,KeyboardNavigationMode.Cycle); SetRowSpan(dialog,2); SetColumnSpan(dialog,2);
-            Children.Add(dialog); main.IsEnabled=rail.IsEnabled=false; filter.Focus(); Motion.In(frame,"dialog");
+            var layer=U.Box(frame,"#7B000000",0); layer.Padding=new Thickness(18);
+            Present(layer,frame); filter.Focus();
         }
     }
 }

@@ -33,6 +33,19 @@ namespace SuperCodex {
         readonly Action close, changed;
         readonly Action<string> notify;
         readonly Border rail = new Border(), footer = new Border(), message = new Border();
+        readonly Reveal messageSlot;
+        // One mark under the section that is open; it travels when another is chosen.
+        readonly Border tabMark = new Border { CornerRadius = new CornerRadius(8), Background = U.Brush("#36312F"), Width = 0, Height = 0,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false };
+        readonly System.Windows.Media.TranslateTransform tabAt = new System.Windows.Media.TranslateTransform();
+        Rect tabRect;
+        int tabMoved;
+        bool tabPlaced;
+        // The page on screen: a move to another page is animated, the same page drawn again is not.
+        string pageSaid;
+        int pageDepth, runs;
+        bool arriving;
+        static readonly object List = new object();
         readonly StackPanel body = new StackPanel { MaxWidth = 850 };
         readonly ScrollViewer scroll;
         readonly Grid main = new Grid();
@@ -45,6 +58,8 @@ namespace SuperCodex {
         Section section;
         Action back, submit;
         Border dialog;
+        FrameworkElement dialogCard;
+        TextBlock progressText;
         bool compact, dirty, tracking, busy, committing, disposed;
         int version;
         // Each page owns its asynchronous work. Advancing version also retires any polls.
@@ -64,7 +79,8 @@ namespace SuperCodex {
             main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             scroll = Scroll(body); main.Children.Add(scroll);
-            SetRow(message, 1); main.Children.Add(message); SetRow(footer, 2); main.Children.Add(footer);
+            messageSlot = new Reveal(message, false); tabMark.RenderTransform = tabAt;
+            SetRow(messageSlot, 1); main.Children.Add(messageSlot); SetRow(footer, 2); main.Children.Add(footer);
             rail.Background = U.Brush("#1E1E1E"); rail.BorderBrush = U.Brush("#30302F");
             footer.BorderBrush = U.Brush(Line); footer.BorderThickness = new Thickness(0, 1, 0, 0);
             LayoutFor(1024);
@@ -167,15 +183,35 @@ namespace SuperCodex {
                 b.Height = Double.NaN; b.MinHeight = small ? 31 : 39; b.Padding = new Thickness(small ? 7 : 10, 5, small ? 7 : 10, 5);
                 b.HorizontalContentAlignment = HorizontalAlignment.Left;
                 b.Margin = new Thickness(0, 1, small ? 2 : 0, 1);
+                b.SizeChanged += delegate { PlaceTab(Environment.TickCount - tabMoved < Motion.Slow); };
                 tabs.Add(b); links.Children.Add(b);
             }
-            rail.Child = small ? (UIElement)nav : Scroll(nav);
+            var stage = new Grid(); var held = tabMark.Parent as Panel;
+            if (held != null) held.Children.Remove(tabMark);
+            stage.Children.Add(tabMark); stage.Children.Add(nav); tabPlaced = false;
+            rail.Child = small ? (UIElement)stage : Scroll(stage);
             SelectTab();
         }
+        // Put the mark under the open section, travelling there from the last one.
+        void PlaceTab(bool glide) {
+            var stage = tabMark.Parent as UIElement; int at = (int)section;
+            if (stage == null || at >= tabs.Count) return;
+            var tab = tabs[at];
+            if (!tab.IsLoaded || tab.ActualWidth < 1 || !tab.IsDescendantOf(stage)) return;
+            var corner = tab.TranslatePoint(new Point(), stage);
+            var to = new Rect(corner.X, corner.Y, tab.ActualWidth, tab.ActualHeight);
+            if (tabPlaced && to == tabRect) return;
+            int ms = glide && tabPlaced ? Motion.Slow : 0; tabPlaced = true; tabRect = to;
+            Motion.To(tabAt, System.Windows.Media.TranslateTransform.XProperty, to.X, ms, Motion.Out);
+            Motion.To(tabAt, System.Windows.Media.TranslateTransform.YProperty, to.Y, ms, Motion.Out);
+            Motion.To(tabMark, WidthProperty, to.Width, ms, Motion.Out); Motion.To(tabMark, HeightProperty, to.Height, ms, Motion.Out);
+        }
         void SelectTab() {
+            tabMoved = Environment.TickCount;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(delegate { PlaceTab(true); }));
             for (int i = 0; i < tabs.Count; i++) {
                 bool on = (int)section == i;
-                var b = tabs[i]; b.Background = U.Brush(on ? "#36312F" : "#00000000");
+                var b = tabs[i]; b.Background = U.Brush("#00000000");
                 Section target = (Section)i;
                 string label = target == Section.General && compact ? L.T("通用 · 外观", "General · Appearance", "Général · Apparence") : SectionTitle(target, true);
                 var text = Text(label, compact ? 13 : 14, on ? "#EDAD91" : "#CBCBC8", on);
@@ -186,11 +222,20 @@ namespace SuperCodex {
             }
         }
         void Begin(Section target, string title, string description, Action returnTo = null, params FrameworkElement[] actions) {
-            version++; Cleanup(); Dismiss(); section = target; SelectTab();
+            // Another section comes from the side of the list it is on; a page under the
+            // section's own comes from the right and goes back to the left.
+            string said = (int)target + "\n" + title; int depth = returnTo == null ? 0 : 1;
+            arriving = said != pageSaid;
+            Look enter = !arriving || pageSaid == null || !IsLoaded ? null
+                : target != section ? new Look { Y = target > section ? 10 : -10 }
+                : depth == 0 && pageDepth > 0 ? Motion.Shallower : Motion.Deeper;
+            pageSaid = said; pageDepth = depth;
+            version++; runs++; Cleanup(); Dismiss(); section = target; SelectTab();
             busy = committing = tracking = dirty = false; submit = null; back = returnTo;
             body.IsEnabled = footer.IsEnabled = rail.IsEnabled = true;
-            body.Children.Clear(); footer.Child = message.Child = null;
-            Show(footer, false); Show(message, false); scroll.ScrollToTop();
+            body.Children.Clear(); footer.Child = message.Child = null; progressText = null;
+            Show(footer, false); messageSlot.Set(false, false);
+            if (arriving) scroll.ScrollToTop();
             if (IsLoaded && !IsKeyboardFocusWithin) Focus();
             if (returnTo != null) {
                 var b = Btn(SectionTitle(target), () => Leave(returnTo), "back");
@@ -199,25 +244,66 @@ namespace SuperCodex {
             var titleBlock = Text(title, 24, Ink, true);
             body.Children.Add(actions.Length == 0 ? (FrameworkElement)titleBlock : Split(titleBlock, Actions(actions), L.Locale == "zh-CN" ? 520 : 640));
             if (description.Length != 0) body.Children.Add(Space(Text(description, 13, Muted), 0, 6, 0, 3));
+            if (enter != null) Motion.In(body, enter);
+            if (arriving) {
+                int page = version, from = body.Children.Count;
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(delegate { if (Current(page)) Land(body, from); }));
+            }
         }
+        // What a page that has just opened shows comes in one piece after another.
+        void Land(Panel host, int from = 0) {
+            if (arriving) Motion.Stagger(Parts(host, from), Motion.Item, 24, 12);
+        }
+        static IEnumerable<FrameworkElement> Parts(Panel host, int from) {
+            for (int i = from; i < host.Children.Count; i++) {
+                var part = host.Children[i] as FrameworkElement; var list = part as Panel;
+                if (part == null) continue;
+                if (list != null && list.Tag == List) foreach (var row in Parts(list, 0)) yield return row;
+                else yield return part;
+            }
+        }
+        // A line that stands for what is still being fetched.
+        static FrameworkElement Waiting(string text) { return WithIcon(Motion.Spinner(14, Muted), Text(text, 13, Muted), 9); }
         void Footer(string label, Action save, Action cancel) {
             var buttons = Actions(Btn(L.T("取消", "Cancel", "Annuler"), () => Leave(cancel)),
                 Btn(label, save, null, true, L.F("{0}（Ctrl+S）", "{0} (Ctrl+S)", "{0} (Ctrl+S)", label)));
             buttons.HorizontalAlignment = HorizontalAlignment.Right;
             var frame = new Grid { MaxWidth = 850, Margin = new Thickness(16, 10, 16, 10) };
             frame.Children.Add(buttons); footer.Child = frame; Show(footer, true);
+            if (arriving && IsLoaded) Motion.In(frame, Motion.Item, 60);
             submit = save; tracking = true;
         }
-        void Note(string text, string color = Muted, Action retry = null) {
-            var dismiss = IconButton("close", L.T("关闭提示", "Dismiss message", "Fermer le message"), () => Show(message, false));
-            var line = Split(Text(text, 13, color), retry == null ? (FrameworkElement)dismiss : Actions(Btn(L.T("重试", "Retry", "Réessayer"), retry), dismiss), 0);
+        // The strip above the footer: it opens for a message and closes when dismissed;
+        // while it is open one message takes the place of another.
+        void Note(string text, string color = Muted, Action retry = null, bool working = false) {
+            runs++;
+            // Progress that only counts up keeps its line (and its spinner mid-turn).
+            if (working && progressText != null && messageSlot.IsOpen) { progressText.Text = text; return; }
+            var dismiss = IconButton("close", L.T("关闭提示", "Dismiss message", "Fermer le message"), () => messageSlot.Set(false));
+            var words = Text(text, 13, color); progressText = working ? words : null;
+            FrameworkElement label = words;
+            if (working) label = WithIcon(Motion.Spinner(14, color), label, 9);
+            var line = Split(label, retry == null ? (FrameworkElement)dismiss : Actions(Btn(L.T("重试", "Retry", "Réessayer"), retry), dismiss), 0);
+            bool open = messageSlot.IsOpen;
             message.Background = U.Brush("#2C2C2B"); message.Child = Space(line, 18, 5, 14, 5);
-            Show(message, true);
+            messageSlot.Set(true);
+            if (open) Motion.In(line, Motion.Swap);
         }
         void Dismiss() {
             if (dialog == null) return;
-            Children.Remove(dialog); dialog = null; main.IsEnabled = rail.IsEnabled = true;
+            // The dialog is over at once; what is left on screen is only its way out.
+            var gone = dialog; var card = dialogCard; dialog = null; dialogCard = null; main.IsEnabled = rail.IsEnabled = true;
+            gone.IsHitTestVisible = false; KeyboardNavigation.SetTabNavigation(gone, KeyboardNavigationMode.None);
+            if (card != null) Motion.Leave(card, Motion.ModalOut, null);
+            Motion.Leave(gone, Motion.FadeOut, delegate { Children.Remove(gone); });
             if (IsLoaded) Focus();
+        }
+        void Present(Border layer, FrameworkElement card) {
+            dialog = layer; dialogCard = card;
+            KeyboardNavigation.SetTabNavigation(layer, KeyboardNavigationMode.Cycle);
+            SetRowSpan(layer, 2); SetColumnSpan(layer, 2); Children.Add(layer);
+            main.IsEnabled = rail.IsEnabled = false;
+            Motion.In(layer, Motion.Fade); Motion.In(card, Motion.Modal);
         }
         void Confirm(string title, string detail, string yes, Action action) {
             if (dialog != null) return;
@@ -227,10 +313,8 @@ namespace SuperCodex {
             var card = Box(Stack(Text(title, 17, Ink, true), Space(Text(detail, 13, Muted), 0, 10, 0, 20), buttons), Surface, 14, 20, Line);
             card.MaxWidth = L.Locale == "zh-CN" ? 410 : 460; card.VerticalAlignment = VerticalAlignment.Center;
             var content = Scroll(card); content.VerticalAlignment = VerticalAlignment.Center;
-            dialog = new Border { Child = content, Padding = new Thickness(18), Background = U.Brush("#AA101010") };
-            KeyboardNavigation.SetTabNavigation(dialog, KeyboardNavigationMode.Cycle);
-            SetRowSpan(dialog, 2); SetColumnSpan(dialog, 2); Children.Add(dialog);
-            main.IsEnabled = rail.IsEnabled = false; cancel.Focus(); Motion.In(card,"dialog");
+            Present(new Border { Child = content, Padding = new Thickness(18), Background = U.Brush("#AA101010") }, card);
+            cancel.Focus();
         }
 
         // Never pass an exception, upstream response or user-supplied URL through to the UI.
@@ -265,10 +349,12 @@ namespace SuperCodex {
             int page = version; busy = true; committing = write;
             body.IsEnabled = footer.IsEnabled = false; rail.IsEnabled = !write;
             if (IsLoaded && !IsKeyboardFocusWithin) Focus();
-            Note(progress, Accent);
+            // Work that is over almost as soon as it began does not announce itself.
+            int run = ++runs;
+            Motion.After(150, delegate { if (run == runs && busy && Current(page)) { Note(progress, Accent, null, true); runs = run; } });
             try {
                 await work();
-                if (Current(page)) Show(message, false);
+                if (Current(page)) { if (runs == run) runs++; messageSlot.Set(false); }
             } catch (Exception e) {
                 if (Current(page)) Note(Explain(e, failure), Bad);
             } finally {
@@ -318,9 +404,10 @@ namespace SuperCodex {
         }
         static void Show(UIElement el, bool visible) { el.Visibility = visible ? Visibility.Visible : Visibility.Collapsed; }
         static ScrollViewer Scroll(UIElement content) {
-            return new ScrollViewer { Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            var view = new ScrollViewer { Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false, PanningMode = PanningMode.VerticalOnly };
+            Glide.Attach(view); return view;
         }
         static StackPanel Stack(params UIElement[] children) {
             var p = new StackPanel(); foreach (var el in children) if (el != null) p.Children.Add(el); return p;
@@ -389,19 +476,20 @@ namespace SuperCodex {
             return Stack(Space(Text(label, 13, "#D6D6D3"), 0, 0, 0, 6), control, String.IsNullOrEmpty(hint) ? null : Space(Text(hint, 12, Muted), 0, 5));
         }
         static StackPanel Fold(string title, FrameworkElement content, bool open = false) {
-            Button button = null;
-            Action draw = delegate {
-                button.Content = WithIcon(U.Icon(open ? "down" : "right", 15), Text(title, 13, Ink, true));
-                Show(content, open);
-            };
-            button = U.Button(title, delegate { open = !open; draw(); });
+            var turn = new System.Windows.Media.RotateTransform(open ? 90 : 0); var slot = new Reveal(content, open);
+            var arrow = U.Icon("right", 15); arrow.RenderTransformOrigin = new Point(.5, .5); arrow.RenderTransform = turn;
+            var button = U.Button(title, delegate {
+                open = !open; slot.Set(open);
+                Motion.To(turn, System.Windows.Media.RotateTransform.AngleProperty, open ? 90 : 0, Motion.Med, Motion.Out);
+            });
+            button.Content = WithIcon(arrow, Text(title, 13, Ink, true));
             button.Height = Double.NaN; button.MinHeight = 30;
             button.HorizontalContentAlignment = HorizontalAlignment.Left; button.Padding = new Thickness(0);
-            draw(); return Stack(button, content);
+            return Stack(button, slot);
         }
         static CheckBox Toggle(string text, bool on) {
             var c = new CheckBox { Content = Text(text, 13), IsChecked = on, VerticalAlignment = VerticalAlignment.Center };
-            AutomationProperties.SetName(c, text); return c;
+            AutomationProperties.SetName(c, text); Motion.Switch(c); return c;
         }
         static bool On(CheckBox c) { return c.IsChecked == true; }
         static PasswordBox Secret(string label) {
@@ -646,10 +734,16 @@ namespace SuperCodex {
 <ResourceDictionary xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
  <Style TargetType='PasswordBox'>
   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='PasswordBox'>
-   <Border x:Name='line' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1' CornerRadius='7'>
-    <ScrollViewer x:Name='PART_ContentHost' Focusable='False'/>
-   </Border>
-   <ControlTemplate.Triggers><Trigger Property='IsKeyboardFocusWithin' Value='True'><Setter TargetName='line' Property='BorderBrush' Value='#8D827D'/></Trigger></ControlTemplate.Triggers>
+   <Grid>
+    <Border x:Name='line' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1' CornerRadius='7'>
+     <ScrollViewer x:Name='PART_ContentHost' Focusable='False'/>
+    </Border>
+    <Border x:Name='focus' CornerRadius='7' BorderBrush='#8D8D8A' BorderThickness='1' Opacity='0' IsHitTestVisible='False'/>
+   </Grid>
+   <ControlTemplate.Triggers><Trigger Property='IsKeyboardFocusWithin' Value='True'>
+    <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName='focus' Storyboard.TargetProperty='Opacity' To='1' Duration='0:0:0.19'/></Storyboard></BeginStoryboard></Trigger.EnterActions>
+    <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName='focus' Storyboard.TargetProperty='Opacity' To='0' Duration='0:0:0.19'/></Storyboard></BeginStoryboard></Trigger.ExitActions>
+   </Trigger></ControlTemplate.Triggers>
   </ControlTemplate></Setter.Value></Setter>
  </Style>
  <Style TargetType='CheckBox'>
@@ -657,12 +751,15 @@ namespace SuperCodex {
   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='CheckBox'>
    <Grid Background='Transparent'>
     <Border x:Name='track' Background='#494948' Width='30' Height='18' CornerRadius='9' HorizontalAlignment='Left' VerticalAlignment='Center'>
-     <Border x:Name='dot' CornerRadius='7' Width='12' Height='12' HorizontalAlignment='Left' Margin='3,0' Background='#DEDEDB'/>
+     <Grid>
+      <Border x:Name='fill' Background='#D98B6D' CornerRadius='9' Opacity='0'/>
+      <Border x:Name='dot' CornerRadius='6' Width='12' Height='12' HorizontalAlignment='Left' Margin='3,0' Background='#F2F2F0'/>
+     </Grid>
     </Border>
     <ContentPresenter VerticalAlignment='Center' Margin='39,0,0,0'/>
    </Grid>
    <ControlTemplate.Triggers>
-    <Trigger Property='IsChecked' Value='True'><Setter TargetName='track' Property='Background' Value='#D98B6D'/><Setter TargetName='dot' Property='HorizontalAlignment' Value='Right'/><Setter TargetName='dot' Property='Background' Value='#251812'/></Trigger>
+    <Trigger Property='IsChecked' Value='True'><Setter TargetName='fill' Property='Opacity' Value='1'/><Setter TargetName='dot' Property='HorizontalAlignment' Value='Right'/></Trigger>
     <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='track' Property='Opacity' Value='.83'/></Trigger>
     <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='.48'/></Trigger>
    </ControlTemplate.Triggers>
@@ -694,7 +791,7 @@ namespace SuperCodex {
      </ControlTemplate></ToggleButton.Template>
     </ToggleButton>
     <TextBlock IsHitTestVisible='False' Text='{Binding SelectedItem, RelativeSource={RelativeSource TemplatedParent}}' TextTrimming='CharacterEllipsis' VerticalAlignment='Center' Margin='10,0,30,0'/>
-    <Popup x:Name='PART_Popup' Placement='Bottom' AllowsTransparency='True' IsOpen='{TemplateBinding IsDropDownOpen}' Focusable='False'>
+    <Popup x:Name='PART_Popup' Placement='Bottom' AllowsTransparency='True' PopupAnimation='Fade' IsOpen='{TemplateBinding IsDropDownOpen}' Focusable='False'>
      <Border Background='#2B2B2B' BorderBrush='#494948' BorderThickness='1' CornerRadius='8' Margin='0,3' Padding='4' Width='{Binding ActualWidth, ElementName=root}' MaxHeight='{TemplateBinding MaxDropDownHeight}'>
       <ScrollViewer VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled' CanContentScroll='True'><ItemsPresenter/></ScrollViewer>
      </Border>

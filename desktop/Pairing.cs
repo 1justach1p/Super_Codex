@@ -31,7 +31,7 @@ namespace SuperCodex {
                 string value=code.Text.Trim();
                 if(value.Length!=6 || value.Any(c=>c<'0' || c>'9')) {
                     warning.Text=L.T("请输入六位数字配对码。","Enter a six-digit pairing code.","Saisissez un code de jumelage à six chiffres.");
-                    code.Focus(); code.SelectAll(); return;
+                    Motion.Shake(code); code.Focus(); code.SelectAll(); return;
                 }
                 button.IsEnabled=false; warning.Text="";
                 try {
@@ -42,11 +42,11 @@ namespace SuperCodex {
                     if(error!=null && error.Code=="BAD_CODE") warning.Text=L.T("配对码无效或已过期。","The pairing code is invalid or has expired.","Le code de jumelage est incorrect ou a expiré.");
                     else if(error!=null && error.Code=="RATE_LIMITED") warning.Text=L.T("尝试次数过多，请几分钟后重试。","Too many attempts. Try again in a few minutes.","Trop de tentatives. Réessayez dans quelques minutes.");
                     else warning.Text=ex.Message;
-                    button.IsEnabled=true; code.Focus(); code.SelectAll();
+                    Motion.Shake(code); button.IsEnabled=true; code.Focus(); code.SelectAll();
                 }
             };
             code.KeyDown+=(s,e)=>{ if(e.Key==Key.Enter && button.IsEnabled) { e.Handled=true; button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); } };
-            loading.Child=pane; code.Focus(); return result.Task;
+            loading.Child=pane; Motion.In(pane,Motion.Rise); code.Focus(); return result.Task;
         }
         void Remote() {
             var pane=Dialog(L.T("远程访问","Remote access","Accès à distance"),515);
@@ -54,7 +54,7 @@ namespace SuperCodex {
             Run(async delegate {
                 object info=await api.Get("/api/remote");
                 if(!pane.IsLoaded) return;
-                bool enabled=J.B(info,"enabled"), pinned=J.B(info,"pinned");
+                bool enabled=J.B(info,"enabled"), pinned=J.B(info,"pinned"); int shown=pane.Children.Count;
                 note.Text=enabled ? L.T("局域网访问已开启。只向可信设备提供配对码。","Local network access is on. Only share the pairing code with trusted devices.","L’accès au réseau local est activé. Ne communiquez le code de jumelage qu’aux appareils de confiance.")
                     : L.T("局域网访问已关闭。","Local network access is off.","L’accès au réseau local est désactivé.");
                 if(pinned) note.Text+="\n"+L.T("当前监听地址由启动参数指定。","Startup options set the listening address.","L’adresse d’écoute est définie par les options de démarrage.");
@@ -86,6 +86,7 @@ namespace SuperCodex {
                         Run(async delegate { await api.Send("DELETE","/api/remote/devices/"+J.Q(Id(d))); if(pane.IsLoaded) Remote(); });
                     }));
                 }
+                Cascade(pane,shown,true);
             });
         }
     }

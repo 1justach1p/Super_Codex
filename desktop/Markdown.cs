@@ -369,9 +369,9 @@ namespace SuperCodex {
         internal static void OnHover(FrameworkElement owner, FrameworkElement actions) {
             Action update = delegate {
                 bool show = owner.IsMouseOver || owner.IsKeyboardFocusWithin;
-                double from=actions.Opacity, to=show?1:0;
-                actions.Opacity=to;
-                if (Motion.Enabled && actions.IsLoaded) actions.BeginAnimation(UIElement.OpacityProperty,Motion.Curve(from,to,120));
+                // In after a breath, out at once: passing over a row does not flash its buttons.
+                if(actions.IsLoaded) Motion.To(actions,UIElement.OpacityProperty,show?1:0,show?Motion.Snap:Motion.Press,Motion.Plain,show?60:0);
+                else actions.Opacity=show?1:0;
                 actions.IsHitTestVisible = show;
             };
             owner.MouseEnter += delegate { update(); };

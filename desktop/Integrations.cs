@@ -33,7 +33,7 @@ namespace SuperCodex {
                 IconButton("refresh", L.T("刷新 MCP 状态", "Refresh MCP status", "Actualiser l’état des serveurs MCP"), ShowMcp),
                 Btn(L.T("发现与导入", "Discover and import", "Détecter et importer"), DiscoverMcp), add);
             body.Children.Add(Space(holder, 0, 20));
-            holder.Children.Add(Text(L.T("正在读取 MCP 配置…", "Loading MCP configuration…", "Chargement de la configuration MCP…"), 13, Muted));
+            holder.Children.Add(Waiting(L.T("正在读取 MCP 配置…", "Loading MCP configuration…", "Chargement de la configuration MCP…")));
             LoadMcp(version, holder, list => { servers = list; add.IsEnabled = true; });
         }
         async void LoadMcp(int page, StackPanel holder, Action<object[]> loaded) {
@@ -50,12 +50,14 @@ namespace SuperCodex {
                     string signature = J.Json(list.Select(x => new { name = J.S(x, "name"), enabled = J.B(x, "enabled"),
                         status = J.S(x, "state"), tools = J.A(x, "tools").Length, disabled = Strings(x, "disabledTools") }).ToArray());
                     if (signature == last) continue;
+                    bool first = last == null;
                     last = signature; loaded(list); holder.Children.Clear();
                     if (list.Length == 0) {
                         holder.Children.Add(Card(Identity(L.T("尚未添加 MCP 服务", "No MCP servers yet", "Aucun serveur MCP"),
                             L.T("支持 stdio、Streamable HTTP 和 SSE，也可发现其他客户端中的配置。",
                                 "Use stdio, Streamable HTTP or SSE, or discover configurations from other clients.",
                                 "Utilisez stdio, Streamable HTTP ou SSE, ou recherchez les configurations d’autres clients."), "code")));
+                        if (first) Land(holder);
                         return;
                     }
                     int ready = list.Count(x => J.S(x, "state") == "ready");
@@ -64,11 +66,12 @@ namespace SuperCodex {
                         L.F("{0} / {1} 已连接", "Connected: {0} of {1}", "Connectés : {0} sur {1}", ready, list.Length),
                         L.F("{0} 个可用工具", "Available tools: {0}", "Outils disponibles : {0}", tools)), 13, Muted), 0, 0, 0, 10));
                     foreach (var server in list) holder.Children.Add(McpCard(server, list));
+                    if (first) Land(holder);
                     if (!list.Any(x => J.B(x, "enabled") && (J.S(x, "state") == "connecting" || J.S(x, "state") == "idle"))) return;
                 }
             } catch {
                 if (!Current(page)) return;
-                if (holder.Children.Count == 1 && holder.Children[0] is TextBlock) holder.Children.Clear();
+                if (holder.Children.Count == 1 && !(holder.Children[0] is Border)) holder.Children.Clear();
                 Note(L.T("未能读取 MCP 服务状态，请检查本机服务。", "Couldn’t load MCP server status. Check the local service.",
                     "Impossible de lire l’état des serveurs MCP. Vérifiez le service local."), Bad, ShowMcp);
             }
@@ -230,7 +233,7 @@ namespace SuperCodex {
             int page = version;
             Run(L.T("正在查找 MCP 服务…", "Looking for MCP servers…", "Recherche de serveurs MCP…"), async delegate {
                 object[] candidates = J.A(await api.Get(McpPath + "/discover"));
-                if (Current(page)) { var holder = new StackPanel(); body.Children.Add(Space(holder, 0, 20)); ImportChoices(holder, candidates, true); }
+                if (Current(page)) { var holder = new StackPanel(); body.Children.Add(Space(holder, 0, 20)); ImportChoices(holder, candidates, true); Land(holder); }
             });
         }
 
@@ -243,6 +246,7 @@ namespace SuperCodex {
             Run(L.T("正在读取账号状态…", "Loading account status…", "Chargement de l’état des comptes…"), async delegate {
                 var data = await api.Get(AccountsPath);
                 if (!Current(page)) return;
+                int shown = body.Children.Count;
                 bool local = J.B(data, "local"); object[] channels = J.A(data, "channels");
                 if (!local) body.Children.Add(Space(Text(L.T("请从服务所在的电脑连接或管理官方账号。",
                     "Connect or manage official accounts on the computer running the service.",
@@ -289,6 +293,7 @@ namespace SuperCodex {
                     keys.Children.Add(Space(button, 0, 0, 8, 8));
                 }
                 if (keys.Children.Count != 0) { body.Children.Add(Heading(L.T("使用 API 密钥", "Use an API key", "Utiliser une clé API"))); body.Children.Add(keys); }
+                Land(body, shown);
             }, false, L.T("无法读取账号状态，请稍后刷新。", "Couldn’t load account status. Refresh later.", "Impossible de lire l’état des comptes. Actualisez la page plus tard."));
         }
         void AccountPreset(string[] ids, string label) {
