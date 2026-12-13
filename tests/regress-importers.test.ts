@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
 import { after, before, test } from 'node:test';
 import type { ToolItem } from '../shared/types.ts';
@@ -20,14 +21,15 @@ import { Store } from '../server/store.ts';
 import { UsageLog } from '../server/usage.ts';
 import { ConvBuilder } from '../server/importers/builder.ts';
 import { checkHistory, toHistory, toItems } from '../server/importers/convert.ts';
-import { parseUpload } from '../server/importers/files.ts';
+import { parseUpload, parseUploadFile } from '../server/importers/files.ts';
 import { registerImportRoutes } from '../server/importers/routes.ts';
-import { ImportService } from '../server/importers/service.ts';
+import { ImportService, cwdKey } from '../server/importers/service.ts';
 import { claudeMeta, parseClaudeLines } from '../server/importers/sources/claude.ts';
 import { codexSegments, parseCodexLines } from '../server/importers/sources/codex.ts';
 import { genericCall, genericResult } from '../server/importers/sources/common.ts';
 import { parseKimiLines } from '../server/importers/sources/kimi.ts';
 import type { ImportEnv, ParsedConversation } from '../server/importers/types.ts';
+import { MAX_UPLOAD, unpackUpload, withUpload } from '../server/importers/upload.ts';
 import { DecompressedTooLargeError, envDir, isWrappedInTag, zstdDecompressAll } from '../server/importers/util.ts';
 
 let tmp: string;
@@ -87,6 +89,66 @@ test('#1 zstd: output is bounded while decompressing, uploads get a clear 413', 
   // Legitimate multi-frame data still decompresses in full.
   const a = Buffer.from('{"a":1}\n');
   assert.equal(zstdDecompressAll(Buffer.concat([zlib.zstdCompressSync(a), zlib.zstdCompressSync(a)])).toString(), '{"a":1}\n{"a":1}\n');
+  const over = Buffer.concat([zlib.zstdCompressSync(a), zlib.zstdCompressSync('x')]);
+  assert.throws(() => zstdDecompressAll(over, a.length), DecompressedTooLargeError);
+  for (const [bytes, limit] of [[bomb, 1024 * 1024], [over, a.length]] as const) {
+    let scratch = '';
+    await assert.rejects(withUpload(bytes, undefined, async (file) => {
+      scratch = path.dirname(file);
+      await unpackUpload(file, limit);
+    }), (e: unknown) => e instanceof HttpError && e.status === 413);
+    assert.ok(scratch && !fs.existsSync(scratch), 'scratch files removed even after a decoder error');
+  }
+});
+
+test('file route: stream a multi-frame upload, including a large frame and a final record beyond the sample', async () => {
+  const r = new Router();
+  const svc = registerImportRoutes(r, { runtime, env: { home, env: {} } });
+  const { route } = r.match('POST', '/api/import/file')!;
+  const call = async (chunks: Buffer[], length?: number) => {
+    const headers = length === undefined ? {} : { 'content-length': String(length) };
+    const req = Object.assign(Readable.from(chunks), { headers });
+    const res = Object.assign(new EventEmitter(), { destroyed: false, writableEnded: false });
+    return await route.handler({ req, res, query: new URLSearchParams({ name: '../../rollout.jsonl.zst' }) } as never) as Awaited<ReturnType<typeof svc.importFile>>;
+  };
+  await assert.rejects(call([], MAX_UPLOAD + 1), (e: unknown) => e instanceof HttpError && e.status === 413);
+  await assert.rejects(call([]), (e: unknown) => e instanceof HttpError && e.status === 400);
+  const records = [
+    { type: 'session_meta', payload: { id: 'streamed' } },
+    { type: 'world_state', payload: 'x'.repeat(1200 * 1024) },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'last frame' }] } },
+  ];
+  const body = Buffer.concat(records.map((record) => zlib.zstdCompressSync(jsonl([record]))));
+  const result = await call([body.subarray(0, 2), body.subarray(2, 18), body.subarray(18)]);
+  assert.equal(result.imported.length, 1, JSON.stringify(result));
+  assert.equal(result.imported[0].id, 'file:streamed');
+  assert.ok((await store.getItems(result.imported[0].threadId)).some((i) => i.type === 'user' && i.text === 'last frame'));
+});
+
+test('file worker: stream an export with escaped delimiters, stop between conversations, and dedupe on retry', async () => {
+  const svc = new ImportService(runtime, { env: { home, env: {} } });
+  const record = (id: string) => ({ uuid: id, name: `Title ${id}`, chat_messages: [{ sender: 'human', text: `brace } and comma , and \\" and " and [ { ${id} 你好` }], padding: 'x'.repeat(600_000) });
+  const data = Buffer.from(JSON.stringify({ conversations: [record('batch-a'), record('batch-b')] }), 'utf16le');
+  const ctl = new AbortController();
+  const off = store.bus.on((ev) => {
+    if (ev.t === 'session' && ev.op === 'put') ctl.abort();
+  });
+  try {
+    const cut = await svc.importFile('export.json', data, { signal: ctl.signal });
+    assert.deepEqual(cut.imported.map((r) => r.id), ['file:batch-a']);
+  } finally {
+    off();
+  }
+  const retry = await svc.importFile('export.json', data);
+  assert.deepEqual(retry.skipped.map((r) => r.id), ['file:batch-a']);
+  assert.deepEqual(retry.imported.map((r) => r.id), ['file:batch-b']);
+  const rows = await store.getItems(retry.imported[0].threadId);
+  assert.ok(rows.some((i) => i.type === 'user' && i.text === record('batch-b').chat_messages[0].text));
+  const malformed = path.join(tmp, 'bad-export.json');
+  write(malformed, data.subarray(0, data.length - 4));
+  await assert.rejects(async () => {
+    for await (const item of parseUploadFile('bad-export.json', malformed)) await item.conv();
+  }, (e: unknown) => e instanceof HttpError && e.status === 400);
 });
 
 test('#2 a Qwen Code record log upload is not taken for a Claude Code transcript', async () => {
@@ -182,6 +244,147 @@ test('#7 Codex: a multi-frame .jsonl.zst earlier segment is found by its total s
   write(newer, JSON.stringify({ timestamp: T(10), type: 'session_meta', payload: { id: TH, cwd: '/p', history_base: { thread_id: TH, end_byte_offset: Buffer.byteLength(older.join('')) } } }) + '\n');
   const segs = await codexSegments(newer, [olderFile, newer]);
   assert.deepEqual(segs.map((s) => s.file), [olderFile, newer]);
+});
+
+test('B29: resumed Codex rollouts retain earlier turns but list, preview and import into the new cwd', async () => {
+  const root = path.join(tmp, 'resume-home');
+  const dir = path.join(root, '.codex', 'sessions');
+  const id = '01a00000-0000-7000-8000-00000000ab29';
+  const oldCwd = path.join(root, 'before');
+  const newCwd = path.join(root, 'after');
+  for (const cwd of [oldCwd, newCwd]) fs.mkdirSync(cwd, { recursive: true });
+  const older = jsonl([
+    { timestamp: T(1), type: 'session_meta', payload: { id, cwd: oldCwd } },
+    { timestamp: T(2), type: 'turn_context', payload: { cwd: oldCwd } },
+    { timestamp: T(3), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first folder' }] } },
+  ]);
+  const file = path.join(dir, `rollout-old-${id}.jsonl.zst`);
+  write(file, zlib.zstdCompressSync(older));
+  fs.utimesSync(file, 1, 1);
+  write(path.join(dir, `rollout-new-${id}.jsonl`), jsonl([
+    { timestamp: T(4), type: 'session_meta', payload: { id, cwd: newCwd, history_base: { thread_id: id, end_byte_offset: Buffer.byteLength(older) } } },
+    { timestamp: T(5), type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'second folder' }] } },
+  ]));
+  const svc = new ImportService(runtime, { env: { home: root, env: {} } });
+  const page = await svc.listSessions({ source: 'codex' });
+  assert.equal(page.total, 1);
+  const [entry] = page.sessions;
+  assert.equal(entry.cwd, newCwd);
+  const preview = await svc.preview('codex', entry.id);
+  assert.equal(preview.session.cwd, newCwd);
+  assert.equal(preview.session.createdAt, Date.parse(T(1)));
+  assert.ok(preview.items.some((i) => i.type === 'user' && i.text === 'first folder'));
+  assert.ok(preview.items.some((i) => i.type === 'assistant' && i.text === 'second folder'));
+  const r = await svc.importSessions({ sessions: [entry] });
+  assert.equal(store.workspaces.get(r.imported[0].workspaceId)?.path, newCwd);
+  assert.equal((store.threads.get(r.imported[0].threadId)?.engineState?.imported as { cwd: string }).cwd, newCwd);
+  await svc.flush();
+});
+
+test('Codex: a late in-place turn_context changes the folder used for listing and preview', async () => {
+  const root = path.join(tmp, 'long-rollout');
+  const id = 'long-rollout';
+  write(path.join(root, '.codex', 'sessions', `rollout-${id}.jsonl`), jsonl([
+    { type: 'session_meta', payload: { id, cwd: '/first' } },
+    { type: 'turn_context', payload: { cwd: '/first', model: 'example' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] } },
+    ...Array(100).fill({ type: 'event_msg', payload: {} }),
+    { type: 'turn_context', payload: { cwd: '/second' } },
+  ]));
+  const svc = new ImportService(runtime, { env: { home: root, env: {} } });
+  const [entry] = (await svc.listSessions({ source: 'codex', cwd: '/second' })).sessions;
+  assert.equal(entry.cwd, '/second');
+  assert.equal((await svc.preview('codex', entry.id)).session.cwd, entry.cwd);
+  await svc.flush();
+});
+
+test('B30: Codex titles and opencode scans/loads never create SQLite sidecars, including a WAL-only update', async () => {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const root = path.join(tmp, 'sqlite # 只读');
+  const base = path.join(root, '.codex');
+  const file = path.join(base, 'state_7.sqlite');
+  const id = 'db-thread';
+  write(path.join(base, 'sessions', 'rollout-test.jsonl'), jsonl([{ type: 'session_meta', payload: { id, cwd: root } }]));
+  const db = new DatabaseSync(file);
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE threads (id TEXT, title TEXT, first_user_message TEXT);
+    INSERT INTO threads VALUES ('db-thread', 'Codex original', NULL);
+    CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, parent_id TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+    CREATE TABLE session_message (session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+    INSERT INTO session_v2 VALUES ('oc', 'opencode original', '/project', NULL, 100, 101, NULL);
+    INSERT INTO session_message VALUES ('oc', 'user', 1, 100, 101, '{"text":"old text"}');`);
+  db.close();
+  const svc = new ImportService(runtime, { env: { home: root, env: { OPENCODE_DB: file } } });
+  const check = async (version: string, text: string) => {
+    const before = fs.readdirSync(base).sort();
+    const wal = fs.existsSync(`${file}-wal`) ? fs.readFileSync(`${file}-wal`) : undefined;
+    const main = fs.readFileSync(file);
+    if (process.platform !== 'win32') fs.chmodSync(base, 0o555);
+    try {
+      for (const source of ['opencode', 'codex']) {
+        await svc.scan(svc.importer(source), true);
+        const [entry] = (await svc.listSessions({ source })).sessions;
+        assert.equal(entry.title, `${source === 'codex' ? 'Codex' : 'opencode'} ${version}`);
+        if (source === 'opencode') {
+          assert.equal(entry.messages, 1);
+          const preview = await svc.preview(source, entry.id);
+          assert.equal(preview.session.title, entry.title);
+          assert.ok(preview.items.some((i) => i.type === 'user' && i.text === text));
+        }
+      }
+      assert.deepEqual(fs.readdirSync(base).sort(), before);
+      assert.deepEqual(fs.readFileSync(file), main);
+      if (wal) assert.deepEqual(fs.readFileSync(`${file}-wal`), wal);
+    } finally {
+      if (process.platform !== 'win32') fs.chmodSync(base, 0o755);
+    }
+  };
+  assert.deepEqual(fs.readdirSync(base).sort(), ['sessions', 'state_7.sqlite']);
+  await check('original', 'old text');
+
+  // Simulate an uncheckpointed database without a shared-memory index. Creating -shm
+  // in this directory is forbidden; ignoring -wal would silently show the wrong titles.
+  const live = path.join(root, 'writer.db');
+  fs.copyFileSync(file, live);
+  const writer = new DatabaseSync(live);
+  try {
+    writer.exec(`PRAGMA wal_autocheckpoint=0;
+      UPDATE threads SET title='Codex changed';
+      UPDATE session_v2 SET title='opencode changed';
+      UPDATE session_message SET data='{"text":"new text"}';`);
+    fs.copyFileSync(`${live}-wal`, `${file}-wal`);
+    await check('changed', 'new text');
+  } finally {
+    writer.close();
+    await svc.flush();
+  }
+});
+
+test('folder filtering matches workspace case rules and keeps roots distinct from no filter', () => {
+  assert.equal(cwdKey('/Users/Case/Repo/', 'darwin'), cwdKey('/users/case/repo', 'darwin'));
+  assert.notEqual(cwdKey('/Case', 'linux'), cwdKey('/case', 'linux'));
+  assert.equal(cwdKey('C:/Users/Me/', 'linux'), cwdKey('c:\\users\\me', 'win32'));
+  assert.equal(cwdKey('D:/', 'linux'), cwdKey('d:\\', 'win32'));
+  assert.equal(cwdKey('/', 'darwin'), '/');
+  assert.notEqual(cwdKey('/', 'linux'), cwdKey('', 'linux'));
+});
+
+test('Copilot listing notices workspace.yaml creation, renaming and removal without events changes', async () => {
+  const root = path.join(tmp, 'copilot-home');
+  const dir = path.join(root, '.copilot', 'session-state', 'test');
+  const file = path.join(dir, 'workspace.yaml');
+  write(path.join(dir, 'events.jsonl'), jsonl([{ type: 'user.message', data: { content: 'first prompt' } }]));
+  const svc = new ImportService(runtime, { env: { home: root, env: {} } });
+  const title = async () => (await svc.scan(svc.importer('copilot-cli'), true)).entries[0].meta.title;
+  assert.equal(await title(), 'first prompt');
+  write(file, 'name: original\n');
+  assert.equal(await title(), 'original');
+  write(file, 'name: modified\n');
+  fs.utimesSync(file, 1, 1);
+  assert.equal(await title(), 'modified');
+  fs.unlinkSync(file);
+  assert.equal(await title(), 'first prompt');
+  await svc.flush();
 });
 
 test('#8 only compound tag names count as injected context', () => {

@@ -111,10 +111,10 @@ export function writeFileAtomicSync(file: string, data: string): void {
   fs.closeSync(fd);
   try {
     fs.renameSync(tmp, file);
-  } catch {
-    // Fall back to a direct write if the rename is blocked (e.g. an antivirus holding the file).
-    fs.writeFileSync(file, data);
-    fs.rmSync(tmp, { force: true });
+  } catch (e) {
+    // Never truncate the only good copy when a sharing violation prevents replacement.
+    try { fs.unlinkSync(tmp); } catch { /* keep the rename error */ }
+    throw e;
   }
 }
 
@@ -124,6 +124,7 @@ export async function readJson<T>(file: string, fallback: T): Promise<T> {
     return JSON.parse(txt.replace(/^﻿/, '')) as T;
   } catch (e) {
     if (e instanceof SyntaxError) setAside(file, e);
+    else if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     return fallback;
   }
 }
@@ -134,12 +135,9 @@ export async function readJson<T>(file: string, fallback: T): Promise<T> {
  */
 function setAside(file: string, e: unknown): void {
   const to = `${file}.corrupt-${Date.now()}`;
-  try {
-    fs.renameSync(file, to);
-    console.warn(`[data] ${file} is not valid JSON (${errMessage(e)}); kept as ${to}`);
-  } catch (err) {
-    console.warn(`[data] ${file} is not valid JSON (${errMessage(e)}) and could not be moved aside: ${errMessage(err)}`);
-  }
+  // A failed backup must stop the load, just like a failed read.
+  fs.renameSync(file, to);
+  console.warn(`[data] ${file} is not valid JSON (${errMessage(e)}); kept as ${to}`);
 }
 
 export function readJsonSync<T>(file: string, fallback: T): T {
@@ -147,28 +145,26 @@ export function readJsonSync<T>(file: string, fallback: T): T {
     return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')) as T;
   } catch (e) {
     if (e instanceof SyntaxError) setAside(file, e);
+    else if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     return fallback;
   }
 }
 
-/** Coalesce bursts of calls into one trailing invocation. `flush()` runs a pending call now. */
+/** Timer failures are logged. An explicit flush waits for its write and reports failure to its caller. */
 export function debounce(fn: () => void | Promise<void>, ms: number): { (): void; flush(): Promise<void>; pending(): boolean } {
   let timer: NodeJS.Timeout | null = null;
   let running: Promise<void> | null = null;
   const run = async () => {
     timer = null;
-    if (running) await running.catch(() => {});
-    running = Promise.resolve()
-      .then(fn)
-      .catch((e) => console.error('[debounce]', errMessage(e)))
-      .finally(() => {
-        running = null;
-      });
-    await running;
+    // Publish the new tail before awaiting anything: concurrent flushes must queue behind it.
+    const task = (running?.catch(() => {}) ?? Promise.resolve()).then(fn);
+    running = task;
+    try { await task; }
+    finally { if (running === task) running = null; }
   };
   const d = () => {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(run, ms);
+    timer = setTimeout(() => void run().catch((e) => console.error('[debounce]', errMessage(e))), ms);
     timer.unref?.();
   };
   d.flush = async () => {
@@ -210,9 +206,29 @@ export function normPath(p: string): string {
   return isWindows ? r.toLowerCase() : r;
 }
 
+function within(base: string, target: string): boolean {
+  const rel = path.relative(normPath(base), normPath(target));
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
+/** Resolve existing ancestors (including junctions) even for files yet to be created. */
+function physicalPath(value: string): string {
+  const target = path.resolve(value);
+  let dir = target;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(dir), path.relative(dir, target));
+    } catch (e) {
+      // A dangling link exists but has no realpath. It isn't a missing directory.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || dir === path.dirname(dir) || fs.lstatSync(dir, { throwIfNoEntry: false })) throw e;
+      dir = path.dirname(dir);
+    }
+  }
+}
+
 export function isInside(parent: string, child: string): boolean {
-  const rel = path.relative(normPath(parent), normPath(child));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  if (!within(parent, child)) return false;
+  try { return within(physicalPath(parent), physicalPath(child)); } catch { return false; }
 }
 
 export function toPosix(p: string): string {

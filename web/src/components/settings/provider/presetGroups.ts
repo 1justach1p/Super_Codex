@@ -173,6 +173,16 @@ export function sortByName<T>(items: T[], nameOf: (x: T) => string): T[] {
     .map((x) => x.item);
 }
 
+/** Keyboard selection and drawing must use the same category order. */
+export function vendorSections(rows: VendorRow[], query: string, t: Translate) {
+  const found = rows.flatMap((row) => {
+    const match = matchRow(row, query, t);
+    return match ? [{ row, hits: match.hits }] : [];
+  });
+  const sorted = sortByName(found, (x) => x.row.name);
+  return CATEGORY_ORDER.map((c) => ({ c, items: sorted.filter((v) => v.row.category === c) })).filter((s) => s.items.length);
+}
+
 // ───────────── editions ─────────────
 
 export type Dim = 'protocol' | 'plan' | 'region';

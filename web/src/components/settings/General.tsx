@@ -14,6 +14,7 @@ import { FontPicker, familiesOf } from './FontPicker.tsx';
 import '../../i18n/worktree.ts';
 import { CommitInput, CommitTextarea, Pane, Row, Section, Stepper, isApiType, runtimeOf } from './shared.tsx';
 import { confirmOnTop } from './stack.ts';
+import { hasProxyMask, proxyPreview, proxyProblem } from './proxy.ts';
 
 const MODES: PermissionMode[] = ['readonly', 'ask', 'auto', 'full'];
 const DEFAULT_UI_FONT = '"Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
@@ -97,7 +98,7 @@ function ProxyInUseLine({ mode, url }: { mode: Settings['proxy']['mode']; url?: 
   if (!route || mode !== 'env') return null;
   return (
     <div className="hint st-proxy-inuse">
-      {route.source === 'none' ? t('settings.proxy.inUse.none') : t(`settings.proxy.inUse.${route.source}`, { url: route.url ?? '' })}
+      {route.source === 'none' ? t('settings.proxy.inUse.none') : t(`settings.proxy.inUse.${route.source}`, { url: proxyPreview(route.url ?? '') })}
     </div>
   );
 }
@@ -121,7 +122,6 @@ export function GeneralTab() {
   const utilityChoices = allModels(providers).filter((m) => isApiType(m.provider.type) && !runtimesOn.includes(runtimeOf(m.provider) ?? ''));
   const utilityValue = settings.utilityModel ? `${settings.utilityModel.providerId}\n${settings.utilityModel.modelId}` : '';
   const utilityMissing = !!settings.utilityModel && !utilityChoices.some((m) => `${m.provider.id}\n${m.model.id}` === utilityValue);
-  const desktop = window.scDesktop;
   // Providers that expose the OpenAI-style `/audio/transcriptions` endpoint.
   const voice = settings.voice ?? { providerId: null, model: '' };
   const worktrees = settings.worktrees ?? { root: '', keep: 15, autoDelete: true };
@@ -257,7 +257,7 @@ export function GeneralTab() {
         <Row label={t('settings.proxy')} desc={t(`settings.proxy.${settings.proxy.mode}Desc`)}>
           <Segmented
             value={settings.proxy.mode}
-            onChange={(mode) => set({ proxy: { ...settings.proxy, mode } })}
+            onChange={(mode) => set({ proxy: { mode } })}
             options={[
               { value: 'env', label: t('settings.proxy.env') },
               { value: 'none', label: t('settings.proxy.none') },
@@ -268,7 +268,23 @@ export function GeneralTab() {
         <ProxyInUseLine mode={settings.proxy.mode} url={settings.proxy.url} />
         <Collapse open={settings.proxy.mode === 'custom'}>
           <Row label={t('settings.proxy.url')} desc={t('settings.proxy.urlDesc')} wide>
-            <CommitInput value={settings.proxy.url ?? ''} placeholder="http://127.0.0.1:7890" mono type="url" inputMode="url" onCommit={(url) => set({ proxy: { mode: 'custom', url: url.trim() } })} ariaLabel={t('settings.proxy.url')} />
+            <CommitInput
+              value={settings.proxy.url ?? ''}
+              mono
+              type="proxy"
+              ariaLabel={t('settings.proxy.url')}
+              onCommit={(input) => {
+                const url = input.trim();
+                // Erasing a replacement goes back to the stored secret; Remove clears it.
+                if (!url && hasProxyMask(settings.proxy.url ?? '')) return;
+                const problem = url && proxyProblem(url, settings.proxy.url);
+                if (problem) return toast(t(problem), 'warn');
+                set({ proxy: { mode: 'custom', url } });
+              }}
+            />
+            {hasProxyMask(settings.proxy.url ?? '') ? (
+              <Button size="sm" variant="ghost" onClick={() => set({ proxy: { mode: 'custom', url: '' } })}>{t('common.remove')}</Button>
+            ) : null}
           </Row>
         </Collapse>
       </Section>
@@ -309,65 +325,6 @@ export function GeneralTab() {
         </Row>
       </Section>
 
-      {desktop ? (
-        <Section title={t('settings.desktop')} card>
-          <Row label={t('settings.desktop.controls')} desc={t('settings.desktop.controls.desc')}>
-            <Segmented
-              value={settings.desktop.controls}
-              onChange={(controls) => {
-                set({ desktop: { ...settings.desktop, controls } });
-                desktop.setControls(controls);
-              }}
-              options={[
-                { value: 'mac', label: t('settings.desktop.controls.mac') },
-                { value: 'native', label: t('settings.desktop.controls.native') },
-              ]}
-            />
-          </Row>
-          <Row label={t('settings.desktop.tray')} desc={t('settings.desktop.tray.desc')}>
-            <Switch checked={settings.desktop.closeToTray} onChange={(closeToTray) => set({ desktop: { ...settings.desktop, closeToTray } })} label={t('settings.desktop.tray')} />
-          </Row>
-          {desktop.restartServer ? <RestartServerRow /> : null}
-        </Section>
-      ) : null}
     </Pane>
-  );
-}
-
-/**
- * Restart the server the desktop app started (rebuilt first when its sources or the web UI's
- * changed). A server started elsewhere (a terminal) is not the app's to restart: the button is
- * off then, and the row says why.
- */
-function RestartServerRow() {
-  const t = useT();
-  const desktop = window.scDesktop!;
-  const running = useStore((s) => Object.values(s.threads).filter((th) => th.status === 'running' || th.status === 'waiting').length);
-  const [owned, setOwned] = useState<boolean | null>(null);
-  useEffect(() => {
-    let alive = true;
-    void desktop.serverInfo?.().then((info) => alive && setOwned(!!info?.owned && !info.override), () => alive && setOwned(false));
-    return () => {
-      alive = false;
-    };
-  }, [desktop]);
-  const restart = async () => {
-    const r = await desktop.restartServer!();
-    if (!r.ok && r.reason !== 'busy') toast(t('settings.desktop.restart.external'), 'warn');
-  };
-  const ask = () =>
-    confirmOnTop({
-      title: t('settings.desktop.restart.confirmTitle'),
-      message: running ? t('settings.desktop.restart.confirmRunning', { n: running }) : t('settings.desktop.restart.confirm'),
-      confirmLabel: t('settings.desktop.restart'),
-      danger: running > 0,
-      onConfirm: () => void restart(),
-    });
-  return (
-    <Row label={t('settings.desktop.server')} desc={owned === false ? t('settings.desktop.restart.external') : t('settings.desktop.server.desc')}>
-      <Button size="sm" onClick={ask} disabled={!owned}>
-        {t('settings.desktop.restart')}
-      </Button>
-    </Row>
   );
 }

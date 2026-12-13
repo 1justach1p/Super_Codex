@@ -2,8 +2,8 @@
 // Super Codex launcher.
 //
 //   super-codex [server options]   run the server in this terminal (see --help)
-//   super-codex --desktop          open the desktop window (Electron shell)
-//   super-codex --app              server + an Edge/Chrome app window (no Electron needed)
+//   super-codex --desktop          open the desktop window (alias for --app)
+//   super-codex --app              independent Windows application
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -41,27 +41,16 @@ if (!nativeTs && !flaggedTs && !runsBuild) {
 const has = (flag) => argv.includes(flag);
 const without = (...flags) => argv.filter((a) => !flags.includes(a));
 
-function electronBinary() {
-  const dir = path.join(ROOT, 'node_modules', 'electron');
-  try {
-    const rel = fs.readFileSync(path.join(dir, 'path.txt'), 'utf8').trim();
-    const file = path.join(dir, 'dist', rel);
-    if (fs.existsSync(file)) return file;
-  } catch {
-    /* not downloaded yet */
-  }
-  const guess = path.join(dir, 'dist', process.platform === 'win32' ? 'electron.exe' : process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : 'electron');
-  return fs.existsSync(guess) ? guess : undefined;
-}
-
-function openInBrowser(url) {
-  try {
-    const p = process.platform === 'win32' ? spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
-    p.on('error', () => {});
-    p.unref();
-  } catch {
-    /* the address is printed */
-  }
+async function openWindow(args) {
+  const { ensureDesktop } = require('./desktop-entry.cjs');
+  const exe = ensureDesktop();
+  const env = { ...process.env, SUPER_CODEX_NODE: process.env.SUPER_CODEX_NODE || process.execPath };
+  // The .exe owns its own window, the server's stdin and shutdown. No browser fallback.
+  await new Promise((resolve, reject) => {
+    const child = spawn(exe, args, { cwd: process.cwd(), env, stdio: 'inherit' });
+    child.once('error', reject);
+    child.once('exit', (code) => { process.exitCode = code ?? 1; resolve(); });
+  });
 }
 
 async function runServer(args) {
@@ -72,7 +61,6 @@ async function runServer(args) {
     const running = await runningServer(serverHome(args));
     if (running) {
       console.log(`Super Codex is already running at ${running.advertised} (pid ${running.pid})`);
-      if (args.includes('--open')) openInBrowser(running.url);
       process.exit(ALREADY_RUNNING);
     }
   }
@@ -80,8 +68,8 @@ async function runServer(args) {
   // sources otherwise. `--help` and the like never trigger a build.
   const entry = serverEntry(ROOT, { rebuild: !help });
   if (entry.note) console.error(`[super-codex] ${entry.note}`);
-  // The web UI too: an edit to it shows up after a restart, as one to the server does.
-  const web = help ? { built: false } : ensureWeb(ROOT);
+  // A native desktop launch needs only the API. Web builds are for standalone/mobile use.
+  const web = help || process.env.SUPER_CODEX_NATIVE === '1' ? { built: false } : ensureWeb(ROOT);
   if (web.note) console.error(`[super-codex] ${web.note}`);
   if (entry.built) {
     process.argv = [process.argv[0], entry.file, ...args];
@@ -113,15 +101,14 @@ if (has('--help') || has('-h')) {
   console.log(`Super Codex launcher
 
   super-codex [options]     Run the server here and print the addresses to open
-  super-codex --desktop     Open the desktop window (Electron); falls back to --app
-  super-codex --app         Run the server and show it in an Edge/Chrome app window
+  super-codex --desktop     Alias for --app (also --open)
+  super-codex --app         Open the Windows desktop application (native WPF)
   super-codex --version     Print the version
 
 Environment:
   SUPER_CODEX_HOME          Data directory (default: ~/.super-codex)
-  SUPER_CODEX_PORT          Port the desktop window looks for / starts the server on
-  SUPER_CODEX_NODE          Node binary the desktop window uses to run the server
-  SUPER_CODEX_NO_MACTYPE=1  Do not pass the MacType-related Chromium switch (see docs/desktop.md)
+  SUPER_CODEX_PORT          Port for a new --app server
+  SUPER_CODEX_NODE          Node binary used by --app
 
 Windows: double-click start.cmd, or run "npm run shortcut" once for a desktop shortcut.
 
@@ -129,29 +116,13 @@ Server options:`);
   await runServer(['--help']);
 } else if (has('--version') || has('-v')) {
   console.log(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version);
-} else if (has('--desktop')) {
-  const electron = electronBinary();
-  if (electron) {
-    const env = { ...process.env };
-    // A Node-mode flag inherited from a parent Electron would stop the shell from starting as an app.
-    delete env.ELECTRON_RUN_AS_NODE;
-    const shell = spawn(electron, [path.join(ROOT, 'desktop'), ...without('--desktop')], { cwd: ROOT, env, detached: true, stdio: 'ignore' });
-    // Reported as an event, not thrown: fall back to the browser window as when it is missing.
-    shell.on('error', async (e) => {
-      console.error(`Could not start the Electron shell (${e.message}); opening a browser app window instead.`);
-      const { runBrowserApp } = await import(pathToFileURL(path.join(ROOT, 'desktop', 'browser-app.mjs')).href);
-      await runBrowserApp();
-    });
-    shell.unref();
-  } else {
-    // The electron package used here has no postinstall step: `npm install` does not fetch the binary.
-    console.error('The Electron binary is not installed (run "npm run desktop:install" once); opening a browser app window instead.');
-    const { runBrowserApp } = await import(pathToFileURL(path.join(ROOT, 'desktop', 'browser-app.mjs')).href);
-    await runBrowserApp();
+} else if (has('--desktop') || has('--app') || has('--open') || (has('--start') && process.platform === 'win32')) {
+  try {
+    await openWindow(without('--desktop', '--app', '--open', '--start'));
+  } catch (error) {
+    console.error(`[super-codex] ${error.message}`);
+    process.exitCode = 1;
   }
-} else if (has('--app')) {
-  const { runBrowserApp } = await import(pathToFileURL(path.join(ROOT, 'desktop', 'browser-app.mjs')).href);
-  await runBrowserApp();
 } else {
-  await runServer(argv);
+  await runServer(without('--start'));
 }

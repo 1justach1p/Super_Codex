@@ -19,7 +19,6 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { GitStatus, Workspace } from '../../../../shared/types.ts';
 import { intlLocale } from '../../i18n/index.ts';
 import { cx, extOf } from '../../util.ts';
 
@@ -164,28 +163,7 @@ export function absPath(root: string, rel: string): string {
   return (base.endsWith(sep) ? base : base + sep) + rel.split('/').join(sep);
 }
 
-const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
-
-/**
- * Git reports paths relative to the repository root; when the workspace is a sub-folder of
- * the repository this is the prefix to strip (with a trailing slash), else ''.
- */
-export function repoPrefix(ws: Workspace | undefined, git: GitStatus | undefined): string {
-  if (!ws || !git?.root) return '';
-  const a = norm(git.root);
-  const b = norm(ws.path);
-  const win = /^[a-z]:/i.test(b);
-  const A = win ? a.toLowerCase() : a;
-  const B = win ? b.toLowerCase() : b;
-  if (A === B || !B.startsWith(A + '/')) return '';
-  return b.slice(a.length + 1) + '/';
-}
-
-/** Repository-relative → workspace-relative (null when outside the workspace). */
-export function repoToWs(p: string, prefix: string): string | null {
-  if (!prefix) return p;
-  return p.startsWith(prefix) ? p.slice(prefix.length) : null;
-}
+export { repoPrefix, repoToWs } from './files.ts';
 
 export function splitName(p: string): { name: string; dir: string } {
   const i = p.lastIndexOf('/');

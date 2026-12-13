@@ -66,6 +66,7 @@ export class Scheduler implements SchedulerControl {
   private schedules: Schedule[] = [];
   private readonly runtime: Runtime;
   private timer: NodeJS.Timeout | undefined;
+  private unsubscribe?: () => void;
   private watching = new Map<ID, ID>(); // threadId → scheduleId
   private save = debounce(() => writeFileAtomic(dataDir('schedules.json'), JSON.stringify({ schedules: this.schedules }, null, 1)), 200);
 
@@ -83,7 +84,7 @@ export class Scheduler implements SchedulerControl {
       const missed = s.enabled && !!s.nextRunAt && s.nextRunAt <= t && t - s.nextRunAt < MISSED_RUN_WINDOW;
       if (!missed) s.nextRunAt = s.enabled ? nextRun(s) : undefined;
     }
-    this.runtime.store.bus.on((ev) => {
+    this.unsubscribe = this.runtime.store.bus.on((ev) => {
       // A run's conversation deleted while it ran never reports back: without this the task
       // would stay "running", and a running task is never started again.
       const gone = ev.t === 'thread' && ev.op === 'del' ? { ids: [ev.thread.id], session: ev.thread.sessionId } : ev.t === 'session' && ev.op === 'del' ? { ids: ev.session.threadIds, session: ev.session.id } : undefined;
@@ -101,10 +102,14 @@ export class Scheduler implements SchedulerControl {
       if (ev.t !== 'thread' || ev.op !== 'put') return;
       const sid = this.watching.get(ev.thread.id);
       if (!sid || ev.thread.status === 'running' || ev.thread.status === 'waiting') return;
+      // /goal publishes an idle thread at creation and between continuations. These
+      // are still the same run, not permission for an interval to start another one.
+      const goal = ev.thread.goal;
+      if (goal?.status === 'active' && ev.thread.status !== 'error') return;
       this.watching.delete(ev.thread.id);
       const s = this.schedules.find((x) => x.id === sid);
-      if (s) {
-        s.lastStatus = ev.thread.status === 'error' ? 'failed' : 'completed';
+      if (s && s.lastSessionId === ev.thread.sessionId) {
+        s.lastStatus = ev.thread.status === 'error' || (goal && goal.status !== 'complete') ? 'failed' : 'completed';
         this.changed();
       }
     });
@@ -112,8 +117,11 @@ export class Scheduler implements SchedulerControl {
     this.timer.unref();
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
+    this.unsubscribe?.();
+    this.watching.clear();
+    return this.save.flush();
   }
 
   private changed(): void {
@@ -129,21 +137,35 @@ export class Scheduler implements SchedulerControl {
     }
   }
 
-  private async fire(s: Schedule): Promise<void> {
+  private async fire(s: Schedule, manual = false): Promise<void> {
     const store = this.runtime.store;
-    s.lastRunAt = now();
-    s.nextRunAt = s.enabled ? nextRun(s) : undefined;
+    const at = now();
+    // lastRunAt also disarms a one-shot. A manual preview must leave a pending
+    // occurrence intact, including one that fell due just before the next tick.
+    if (!(manual && s.trigger.type === 'once' && (s.nextRunAt !== undefined || s.trigger.at > at))) {
+      s.lastRunAt = at;
+      s.nextRunAt = s.enabled ? nextRun(s, at) : undefined;
+    }
     if (!store.workspaces.has(s.workspaceId)) {
       s.lastStatus = 'failed';
       this.changed();
       return;
     }
-    const { session, thread } = this.runtime.createSession(s.workspaceId, { title: s.name, model: s.model, effort: s.effort, permissionMode: s.permissionMode, scheduleId: s.id });
-    s.lastSessionId = session.id;
-    s.lastStatus = 'running';
-    this.watching.set(thread.id, s.id);
-    this.changed();
-    await this.runtime.sendMessage(thread.id, { text: s.prompt });
+    let threadId: ID | undefined;
+    try {
+      const { session, thread } = this.runtime.createSession(s.workspaceId, { title: s.name, model: s.model, effort: s.effort, permissionMode: s.permissionMode, scheduleId: s.id });
+      threadId = thread.id;
+      s.lastSessionId = session.id;
+      s.lastStatus = 'running';
+      this.watching.set(thread.id, s.id);
+      this.changed();
+      await this.runtime.sendMessage(thread.id, { text: s.prompt });
+    } catch (e) {
+      if (threadId) this.watching.delete(threadId);
+      s.lastStatus = 'failed';
+      this.changed();
+      throw e;
+    }
   }
 
   list(): Schedule[] {
@@ -201,6 +223,7 @@ export class Scheduler implements SchedulerControl {
   async runNow(id: string): Promise<void> {
     const s = this.schedules.find((x) => x.id === id);
     if (!s) throw new HttpError(404, 'Schedule not found');
-    await this.fire(s);
+    if (s.lastStatus === 'running') throw new HttpError(409, 'Schedule already running');
+    await this.fire(s, true);
   }
 }

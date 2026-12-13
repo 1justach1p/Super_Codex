@@ -10,7 +10,7 @@
 // the sources whenever building is not possible — editing a file and starting the app always
 // runs what is in the file.
 //
-// Shared by bin/super-codex.mjs, the desktop shell and the build script.
+// Shared by bin/super-codex.mjs, the desktop launcher and the build script.
 
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -93,7 +93,7 @@ function canBuild(root) {
  * The file to start, building first when that is needed and possible.
  *
  *   node     the Node binary to build with (default: this process)
- *   env      extra environment for it (Electron needs ELECTRON_RUN_AS_NODE to act as Node)
+ *   env      extra environment for it
  *   rebuild  false = never build here, just say what is there
  *
  * Returns { file, built, note? } — `built` tells whether `file` is plain JavaScript.
@@ -107,8 +107,7 @@ function serverEntry(root, opts = {}) {
 }
 
 /**
- * serverEntry without blocking the calling thread while the build runs (the desktop shell's
- * main process draws the window: it must not freeze for the length of a build).
+ * serverEntry without blocking the calling thread while the build runs.
  */
 function serverEntryAsync(root, opts = {}) {
   let p;

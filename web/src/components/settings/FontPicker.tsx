@@ -131,7 +131,16 @@ export function FontPicker({ title, value, generic, onSave, onClose }: { title: 
           </div>
           <label className="fp-search">
             <Search size={15} strokeWidth={1.8} />
-            <input value={filter} placeholder={t('fontPicker.filter')} onChange={(e) => setFilter(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && shown[0] && add(pick && shown.includes(pick) ? pick : shown[0])} />
+            <input
+              value={filter}
+              placeholder={t('fontPicker.filter')}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229 || !shown[0]) return;
+                e.preventDefault();
+                add(pick && shown.includes(pick) ? pick : shown[0]);
+              }}
+            />
           </label>
           <Button block disabled={!pick || family.includes(pick)} onClick={() => add(pick)}>
             {t('fontPicker.add')}

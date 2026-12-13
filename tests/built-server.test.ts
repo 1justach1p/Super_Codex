@@ -63,6 +63,11 @@ async function until<T>(fn: () => Promise<T | undefined | false>, what: string, 
 
 before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-built-'));
+  // A clean checkout has no web/dist. Exercise the same build path as the launcher
+  // instead of requiring a separate manual build before `npm test`.
+  const { ensureWeb } = createRequire(import.meta.url)('../bin/web-entry.cjs');
+  const web = ensureWeb(ROOT);
+  assert.ok(fs.existsSync(path.join(ROOT, 'web/dist/index.html')), web.note ?? 'web build missing');
   // Beside `server/`, as the real build is: the server finds the app's folder from where it runs.
   outdir = path.join(ROOT, `.server-dist-test-${process.pid}`);
   const b = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'build-server.mjs'), '--outdir', outdir, '--quiet'], { cwd: ROOT, encoding: 'utf8' });
@@ -163,6 +168,51 @@ test('conversations through each protocol: tools, files, diffs', async () => {
   // The Anthropic SDK is one of the parts the build loads on first use.
   expectDemo(await converse('anthropic', 'claude-fable-5-2'), 'Anthropic Messages');
   expectDemo(await converse('gemini', 'gemini-4-hydrogen'), 'Gemini');
+});
+
+test('the service controller reuses only the server advertised in its selected data directory', async () => {
+  const { runningServer, serverHome, ensureServer } = createRequire(import.meta.url)('../desktop/server-control.cjs');
+  const home = path.join(tmp, 'data');
+  const args = ['--data-dir', tmp, `--data-dir=${home}`];
+  assert.equal(serverHome(args), home);
+  assert.equal(await runningServer(tmp), null);
+  const attached = await ensureServer({ args });
+  assert.equal(attached.owned, false);
+  assert.equal(attached.pid, server.pid);
+  assert.equal(attached.url, base);
+  await attached.stop();
+  assert.equal((await fetch(`${base}/`)).status, 200, 'detaching leaves the pre-existing server alive');
+});
+
+test('the shipped import worker reads a conversation upload', async () => {
+  const r = await api<{ imported: { sessionId: string }[]; failed: unknown[] }>('POST', '/api/import/file?name=chat.json', [
+    { role: 'user', content: 'worker test' }, { role: 'assistant', content: 'received' },
+  ]);
+  assert.deepEqual(r.failed, []);
+  assert.equal(r.imported.length, 1);
+  assert.ok(r.imported[0].sessionId);
+});
+
+test('one conversation can change native protocols without losing earlier turns', async () => {
+  const ws = await api<{ id: string }>('POST', '/api/workspaces', { path: fs.mkdtempSync(path.join(tmp, 'switch-')) });
+  const { thread } = await api<{ thread: { id: string } }>('POST', '/api/sessions', { workspaceId: ws.id });
+  const url = `/api/threads/${thread.id}`;
+  const choices = [
+    ['anthropic', 'claude-fable-5-2'], ['openai-responses', 'gpt-6.2-sol'], ['gemini', 'gemini-4-hydrogen'], ['openai-chat', 'deepseek-v4-pro'],
+  ] as const;
+  for (const [i, [type, modelId]] of choices.entries()) {
+    const provider = await api<Provider>('POST', '/api/providers', { type, name: `switch-${type}`, baseUrl: mock.url + (type === 'openai-responses' ? '/v1' : ''), apiKey: 'demo', proxy: 'direct', models: [{ id: modelId }] });
+    await api('PATCH', url, { model: { providerId: provider.id, modelId } });
+    const before = mock.requests.length;
+    await api('POST', `${url}/messages`, { text: `[plain] protocol-round-${i}` });
+    const snapshot = await until(async () => {
+      const snap = await api<ThreadSnapshot>('GET', url);
+      return snap.items.filter((it) => it.type === 'turn_end').length > i && snap.thread.status !== 'running' && snap;
+    }, `the ${type} hand-off`);
+    assert.ok(snapshot.items.some((it) => it.type === 'assistant' && it.text.includes(`protocol-round-${i}`)), type);
+    const requests = mock.requests.slice(before).map((r) => JSON.stringify(r.body));
+    assert.ok(requests.some((body) => body.includes('protocol-round-0') && body.includes(`protocol-round-${i}`)), `${type} received both earlier and current messages`);
+  }
 });
 
 test('a conversation is one of two kinds, whatever a client sends', async () => {

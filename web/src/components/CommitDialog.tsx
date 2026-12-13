@@ -56,7 +56,7 @@ function DiffPreview({ workspaceId, file, cache }: { workspaceId: string; file: 
   return <DiffView key={key} diff={diff} file={file.path} className="cm-diffview" />;
 }
 
-function CommitDialog({ workspaceId }: { workspaceId: string }) {
+function CommitDialog({ workspaceId, pushFirst }: { workspaceId: string; pushFirst: boolean }) {
   const t = useT();
   const isMobile = useStore((s) => s.isMobile);
   const ws = useStore((s) => s.workspaces.find((w) => w.id === workspaceId));
@@ -105,9 +105,7 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
   const summary = message.split('\n')[0] ?? '';
   const canCommit = !!message.trim() && checked.length > 0 && !busy && !generating;
 
-  /** Paths to pass to git: undefined = everything; renames also need their old path. */
-  const scope = (): string[] | undefined => {
-    if (allChecked) return undefined;
+  const scope = (): string[] => {
     const out: string[] = [];
     for (const f of checked) {
       out.push(f.path);
@@ -159,7 +157,7 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
         e.preventDefault();
-        void commitRef.current(false);
+        void commitRef.current(pushFirst);
       }
     };
     window.addEventListener('keydown', h);
@@ -329,10 +327,10 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
       </Button>
       {!empty && status ? (
         <div className="cm-split">
-          <Button variant="primary" icon={GitCommitHorizontal} busy={!!busy} disabled={!canCommit} onClick={() => void commit(false)}>
-            {busy === 'push' ? t('git.commitPush') : t('git.commit')}
+          <Button variant="primary" icon={GitCommitHorizontal} busy={!!busy} disabled={!canCommit} onClick={() => void commit(pushFirst)}>
+            {(busy ? busy === 'push' : pushFirst) ? t('git.commitPush') : t('git.commit')}
           </Button>
-          <Dropdown placement="top-end" width={220} items={[{ label: t('git.commitPush'), icon: CloudUpload, onClick: () => void commit(true), disabled: !canCommit }]}>
+          <Dropdown placement="top-end" width={220} items={[{ label: t(pushFirst ? 'git.commit' : 'git.commitPush'), icon: pushFirst ? GitCommitHorizontal : CloudUpload, onClick: () => void commit(!pushFirst), disabled: !canCommit }]}>
             {({ ref, open, toggle }) => (
               <button ref={ref} type="button" className={cx('btn primary cm-caret', open && 'open')} disabled={!canCommit} onClick={toggle} aria-label={t('commit.moreOptions')} title={t('commit.moreOptions')}>
                 <ChevronDown size={14} strokeWidth={2} />
@@ -368,5 +366,5 @@ function CommitDialog({ workspaceId }: { workspaceId: string }) {
 export function CommitModal() {
   const modal = useStore((s) => s.modal);
   if (modal?.type !== 'commit') return null;
-  return <CommitDialog key={modal.workspaceId} workspaceId={modal.workspaceId} />;
+  return <CommitDialog key={modal.workspaceId} workspaceId={modal.workspaceId} pushFirst={!!modal.push} />;
 }

@@ -1,3 +1,4 @@
+import { maskProxy, unmaskProxy } from '../proxy-url.ts';
 import type { ID, ModelInfo, ModelRef, OfficialAccountVendor, Provider, ProviderType } from '../../shared/types.ts';
 import { dataDir } from '../paths.ts';
 import type { Store } from '../store.ts';
@@ -169,6 +170,7 @@ export class ProviderRegistry {
     if (source && !cleared('headers')) headers = addMissingSecrets(headers, source.headers, isSecretHeader);
     if (source && !cleared('env')) env = addMissingSecrets(env, source.env, isSecretEnv);
     const ownKey = typeof input.apiKey === 'string' && input.apiKey.trim() !== MASK ? input.apiKey.trim() : '';
+    if (ownKey.includes(MASK)) throw new HttpError(400, 'Enter the replacement key without the placeholder.');
     const p: Provider = {
       id: newId('pv'),
       name: (input.name ?? preset?.name ?? 'Provider').trim() || 'Provider',
@@ -195,7 +197,7 @@ export class ProviderRegistry {
       createdAt: now(),
       endpoints: input.endpoints === undefined ? (fromPreset.length ? fromPreset : undefined) : sanitizeEndpoints(input.endpoints, undefined),
       modelsUrl: cleanOptionalUrl(filled.modelsUrl, 'modelsUrl'),
-      keyUrl: cleanOptionalUrl(input.keyUrl ?? preset?.keyUrl, 'keyUrl'),
+      keyUrl: cleanOptionalUrl(given(input.keyUrl, preset?.keyUrl), 'keyUrl'),
     };
     for (const k of ['endpoints', 'modelsUrl', 'keyUrl', 'defaultModel', 'options', 'headers', 'env', 'color', 'icon', 'website', 'acp'] as const) if (p[k] === undefined) delete p[k];
     this.providers.push(p);
@@ -203,38 +205,47 @@ export class ProviderRegistry {
     return p;
   }
 
-  update(id: ID, patch: Partial<Provider>): Provider {
-    const p = this.get(id);
-    if (!p) throw new HttpError(404, 'Provider not found');
+  update(id: ID, patch: Partial<Provider>, options: { imported?: boolean } = {}): Provider {
+    const current = this.get(id);
+    if (!current) throw new HttpError(404, 'Provider not found');
+    const p = structuredClone(current);
     if (p.officialAccount) {
       const editable = new Set(['name', 'enabled', 'order', 'notes', 'defaultModel']);
       if (Object.keys(patch).some((key) => !editable.has(key))) throw new HttpError(400, 'Official account transport is managed by Super Codex.');
       if (patch.defaultModel && !p.models.some((model) => model.id === patch.defaultModel)) throw new HttpError(400, 'Choose a model from the official account catalog.');
     }
-    const allowed: (keyof Provider)[] = ['name', 'enabled', 'runner', 'baseUrl', 'proxy', 'models', 'defaultModel', 'acp', 'options', 'icon', 'color', 'notes', 'website', 'order', 'type', 'sourceRef'];
-    // Validate everything before touching the record.
-    const headers = 'headers' in patch ? mergeHeaders(patch.headers, p.headers) : p.headers;
-    const env = 'env' in patch ? mergeEnv(patch.env, p.env) : p.env;
-    const endpoints = 'endpoints' in patch ? sanitizeEndpoints(patch.endpoints, p.endpoints) : p.endpoints;
-    const modelsUrl = 'modelsUrl' in patch ? cleanOptionalUrl(patch.modelsUrl, 'modelsUrl') : p.modelsUrl;
-    const keyUrl = 'keyUrl' in patch ? cleanOptionalUrl(patch.keyUrl, 'keyUrl') : p.keyUrl;
-    const acp = 'acp' in patch ? mergeAcp(patch.acp, p.acp) : p.acp;
-    const storedProxy = p.proxy;
-    const prevModels = new Map(p.models.map((m) => [m.id, m]));
-    for (const k of allowed) {
-      if (!(k in patch)) continue;
-      (p as unknown as Record<string, unknown>)[k] = k === 'models' ? (patch.models ?? []).map((m) => enrichModel(markEdited(m, prevModels.get(m.id)))) : k === 'proxy' ? unmaskProxy(patch.proxy, storedProxy) : k === 'acp' ? acp : patch[k];
-    }
+    // Stage even nested changes (including endpoint stamps) before publishing anything.
+    const allowed = ['name', 'enabled', 'runner', 'baseUrl', 'defaultModel', 'icon', 'color', 'notes', 'website', 'order', 'type', 'sourceRef'] as const;
     const rec = p as unknown as Record<string, unknown>;
-    for (const [k, v] of Object.entries({ headers, env, endpoints, modelsUrl, keyUrl })) {
-      if (v === undefined) delete rec[k];
-      else rec[k] = v;
+    for (const k of allowed) if (k in patch) rec[k] = patch[k] ?? undefined;
+    if ('headers' in patch) p.headers = mergeHeaders(patch.headers, p.headers);
+    if ('env' in patch) p.env = mergeEnv(patch.env, p.env);
+    if ('endpoints' in patch) p.endpoints = sanitizeEndpoints(patch.endpoints, p.endpoints);
+    if ('modelsUrl' in patch) p.modelsUrl = cleanOptionalUrl(patch.modelsUrl, 'modelsUrl');
+    if ('keyUrl' in patch) p.keyUrl = cleanOptionalUrl(patch.keyUrl, 'keyUrl');
+    if ('acp' in patch) p.acp = mergeAcp(patch.acp, p.acp);
+    if ('proxy' in patch) p.proxy = unmaskProxy(patch.proxy, p.proxy);
+    if ('options' in patch) p.options = mergeOptions(undefined, patch.options);
+    if ('models' in patch) {
+      const models = patch.models ?? [];
+      if (options.imported) p.models = mergeDiscoveredModels(models, p.models);
+      else {
+        const prev = new Map(p.models.map((m) => [m.id, m]));
+        p.models = models.map((m) => enrichModel(markEdited(m, prev.get(m.id))));
+      }
     }
     if ('baseUrl' in patch) stampEndpoint(p.endpoints, p.baseUrl);
     // An empty string clears the key; `undefined` leaves it untouched.
-    if (typeof patch.apiKey === 'string') p.apiKey = patch.apiKey.trim() || undefined;
+    if (typeof patch.apiKey === 'string') {
+      if (patch.apiKey.includes(MASK)) throw new HttpError(400, 'Enter the replacement key without the placeholder.');
+      p.apiKey = patch.apiKey.trim() || undefined;
+    }
+    // Keep the identity held by running engines, but also remove fields cleared by this edit.
+    for (const k of Object.keys(rec)) if (rec[k] === undefined) delete rec[k];
+    for (const key of Object.keys(current) as (keyof Provider)[]) if (!(key in p)) delete current[key];
+    Object.assign(current, p);
     this.changed();
-    return p;
+    return current;
   }
 
   /** Add an alternative endpoint (CC Switch "custom endpoint"); a duplicate is a no-op. */
@@ -294,21 +305,11 @@ export class ProviderRegistry {
     if (!this.lister) throw new HttpError(500, 'Model listing is not available');
     // `modelsUrl` and CC Switch's fallback URLs on top of the protocol adapter's own lister.
     const listed = (await listProviderModels(p, this.store.settings, this.lister)).filter((m) => isChatModel(m.id));
-    const prev = new Map(p.models.map((m) => [m.id, m]));
-    const merged: ModelInfo[] = [];
-    const seen = new Set<string>();
-    for (const m of listed) {
-      const old = prev.get(m.id);
-      // Keep user edits (name, efforts, hidden…) on top of freshly discovered facts.
-      merged.push(enrichModel({ ...m, ...(old ? pickUserFields(old) : {}) }));
-      seen.add(m.id);
-    }
-    for (const m of p.models) if (!seen.has(m.id) && m.custom) merged.push(m);
     // An empty list from a configurable gateway keeps the existing models. Managed
     // accounts use the official catalog even when it has no accessible models.
     if (listed.length || p.officialAccount) {
-      p.models = merged;
-      if (p.officialAccount && !merged.some((m) => m.id === p.defaultModel)) delete p.defaultModel;
+      p.models = mergeDiscoveredModels(listed, p.models);
+      if (p.officialAccount && !p.models.some((m) => m.id === p.defaultModel)) delete p.defaultModel;
     }
     p.modelsFetchedAt = now();
     this.changed();
@@ -352,8 +353,7 @@ export class ProviderRegistry {
       const preset = PRESETS.find((x) => x.id === type)!;
       p = this.create({ presetId: preset.id, source: 'builtin', models });
     } else if (models.length) {
-      const prev = new Map(p.models.map((m) => [m.id, m]));
-      p.models = models.map((m) => enrichModel({ ...m, ...(prev.get(m.id) ? pickUserFields(prev.get(m.id)!) : {}) }));
+      p.models = mergeDiscoveredModels(models, p.models);
       this.changed();
     }
     return p;
@@ -403,6 +403,18 @@ function pickUserFields(m: ModelInfo): Partial<ModelInfo> {
   return out;
 }
 
+/** A catalogue refresh is not an editor save. Keep actual overrides and local-only models. */
+export function mergeDiscoveredModels(listed: ModelInfo[], previous: ModelInfo[]): ModelInfo[] {
+  const prev = new Map(previous.map((m) => [m.id, m]));
+  const merged = listed.map((m) => {
+    const old = prev.get(m.id);
+    return enrichModel(old ? { ...m, ...pickUserFields(old) } : m);
+  });
+  const seen = new Set(listed.map((m) => m.id));
+  for (const m of previous) if (m.custom && !seen.has(m.id)) merged.push(m);
+  return merged;
+}
+
 /** The client's value; `undefined` falls back to `fallback`, `null` (cleared by the user) stays empty. */
 function given<T>(value: T | null | undefined, fallback: T | undefined): T | undefined {
   return value === undefined ? fallback : (value ?? undefined);
@@ -443,38 +455,7 @@ export function publicProvider(p: Provider): Provider {
   };
 }
 
-const PROXY_MASK = '••••••';
-
-/** A proxy URL may carry a password: clients get it masked. */
-export function maskProxy(proxy: Provider['proxy']): Provider['proxy'] {
-  if (!proxy || proxy === 'auto' || proxy === 'direct') return proxy;
-  try {
-    const u = new URL(proxy);
-    if (!u.password) return proxy;
-    // Rebuilt by hand: assigning the mask to `u.password` would percent-encode it.
-    return `${u.protocol}//${u.username}:${PROXY_MASK}@${u.host}${u.pathname === '/' ? '' : u.pathname}${u.search}`;
-  } catch {
-    return proxy;
-  }
-}
-
-/**
- * A masked password coming back from a client means "keep the stored one" — for the same proxy
- * (scheme, host and user) only, so a stored password is never handed to another address.
- */
-export function unmaskProxy(next: Provider['proxy'], stored: Provider['proxy']): Provider['proxy'] {
-  if (!next || !next.includes(PROXY_MASK) || !stored) return next;
-  try {
-    const s = new URL(stored);
-    if (!s.password) return next;
-    const n = new URL(next.replace(PROXY_MASK, 'x'));
-    if (n.protocol !== s.protocol || n.host !== s.host || n.username !== s.username) return next;
-    // A function: a string replacement would expand `$$`, `$&`… in the password.
-    return next.replace(PROXY_MASK, () => s.password);
-  } catch {
-    return next;
-  }
-}
+export { maskProxy, unmaskProxy } from '../proxy-url.ts';
 
 export function isLocalUrl(url?: string): boolean {
   if (!url) return false;

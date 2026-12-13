@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { FileDiff, ModelInfo, RateLimitInfo, Thread, TodoEntry } from '../../../shared/types.ts';
-import { makeDiff } from '../native/tools/core.ts';
+import { countDiffLines, makeDiff } from '../native/tools/core.ts';
 import type { TurnInput } from '../types.ts';
 import type { CatalogModel } from './binary.ts';
 import type { AskForApproval, FileUpdateChange, LegacyFileChange, Model, RateLimitSnapshot, SandboxMode, SandboxPolicy, TurnError, TurnPlanStep, UserInput } from './protocol.ts';
@@ -115,27 +115,24 @@ export function rateLimitWindows(snapshots: RateLimitSnapshot[]): RateLimitInfo[
 // ───────────── diffs ─────────────
 
 const MAX_DIFF_CHARS = 200_000;
+const fileHeader = /^--- [^\n]*\n\+\+\+ /;
 
-function countLines(diff: string): { added: number; removed: number } {
-  let added = 0;
-  let removed = 0;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+++') || line.startsWith('---')) continue;
-    if (line.startsWith('+')) added++;
-    else if (line.startsWith('-')) removed++;
-  }
-  return { added, removed };
+export { countDiffLines };
+
+function wholeFileDiff(file: string, content: string, kind: 'add' | 'delete'): FileDiff {
+  return kind === 'add' ? makeDiff(file, null, content, kind) : makeDiff(file, content, null, kind);
 }
 
 function looksUnified(s: string): boolean {
-  return /^@@ |\n@@ /.test(s) || /^--- /.test(s);
+  // An add/delete may be the whole file, including two lines resembling diff headers.
+  return /^@@ |\n@@ /.test(s);
 }
 
 function unifiedDiff(file: string, diff: string, kind: FileDiff['kind'], movedFrom?: string): FileDiff {
   let text = diff;
-  if (!/^--- /.test(text)) text = `--- ${movedFrom ?? (kind === 'add' ? '/dev/null' : file)}\n+++ ${kind === 'delete' ? '/dev/null' : file}\n${text}`;
+  if (!fileHeader.test(text)) text = `--- ${movedFrom ?? (kind === 'add' ? '/dev/null' : file)}\n+++ ${kind === 'delete' ? '/dev/null' : file}\n${text}`;
   if (!text.endsWith('\n')) text += '\n';
-  const { added, removed } = countLines(text);
+  const { added, removed } = countDiffLines(text);
   if (text.length > MAX_DIFF_CHARS) text = text.slice(0, MAX_DIFF_CHARS) + '\n…(diff truncated)';
   return { path: file, kind, movedFrom, diff: text, added, removed };
 }
@@ -149,7 +146,7 @@ export function fileDiffs(changes: FileUpdateChange[]): FileDiff[] {
       return moved ? unifiedDiff(moved, c.diff ?? '', 'move', c.path) : unifiedDiff(c.path, c.diff ?? '', 'update');
     }
     if (looksUnified(c.diff ?? '')) return unifiedDiff(c.path, c.diff, kind);
-    return kind === 'add' ? makeDiff(c.path, null, c.diff ?? '', 'add') : makeDiff(c.path, c.diff ?? '', null, 'delete');
+    return wholeFileDiff(c.path, c.diff ?? '', kind);
   });
 }
 
@@ -157,8 +154,7 @@ export function legacyFileDiffs(changes: Record<string, LegacyFileChange | undef
   const out: FileDiff[] = [];
   for (const [file, c] of Object.entries(changes)) {
     if (!c) continue;
-    if (c.type === 'add') out.push(makeDiff(file, null, c.content, 'add'));
-    else if (c.type === 'delete') out.push(makeDiff(file, c.content, null, 'delete'));
+    if (c.type === 'add' || c.type === 'delete') out.push(wholeFileDiff(file, c.content, c.type));
     else out.push(c.move_path ? unifiedDiff(c.move_path, c.unified_diff, 'move', file) : unifiedDiff(file, c.unified_diff, 'update'));
   }
   return out;

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ApprovalDecision, ApprovalRequest, ToolItem } from '../../../shared/types.ts';
 import { useT } from '../i18n/index.ts';
 import { Button } from '../ui.tsx';
+import { questionAnswers } from '../questionAnswers.ts';
 import { cx } from '../util.ts';
 
 // The agent asking the user something (Claude Code's AskUserQuestion, Codex's
@@ -194,11 +195,7 @@ export function QuestionCard({ questions, busy, decide }: { questions: Question[
 export function QuestionSummary({ item }: { item: ToolItem }) {
   const t = useT();
   const qs = item.approval?.questions ?? [];
-  const blocks = (item.output ?? '').split(/\n\n(?=[^\n→])/);
-  const said = blocks.map((b) => {
-    const at = b.lastIndexOf('\n→ ');
-    return at < 0 ? { question: b, answer: '' } : { question: b.slice(0, at), answer: b.slice(at + 3) };
-  });
+  const said = questionAnswers(item.output ?? '', qs);
   if (!said.length || !said.some((s) => s.answer)) return null;
   return (
     <div className="qc-summary">

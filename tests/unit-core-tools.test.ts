@@ -9,6 +9,7 @@ import {
   editFile,
   globToRegExp,
   listDir,
+  makeDiff,
   readFile,
   resolvePath,
   todoWrite,
@@ -429,4 +430,11 @@ test('todoWrite: counts completed items, normalises status and drops blanks', ()
   ]);
   assert.equal(res.explanation, 'why');
   assert.throws(() => todoWrite(env, { todos: 'x' as never }), ToolError);
+});
+
+test('diff counts include content that looks like a patch header and ignore a trailing newline', () => {
+  const patch = makeDiff('example.md', '--- title\n-- text\n', '+++ title\n++ text\n', 'update');
+  assert.equal(patch.added, 2);
+  assert.equal(patch.removed, 2);
+  assert.equal(makeDiff('large.txt', null, 'x'.repeat(4_000_001) + '\n', 'add').added, 1);
 });

@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { ID, Workspace } from '../shared/types.ts';
 import { git } from './git.ts';
 import { dataDir } from './paths.ts';
-import { HttpError, errMessage, isInside, isWindows, toPosix } from './util.ts';
+import { HttpError, errMessage, isInside, isWindows, toPosix, writeFileAtomic } from './util.ts';
 
 // Workspace snapshots, so the files an agent turn changed can be put back.
 //
@@ -131,16 +131,33 @@ async function oversize(root: string, files: string[], limit: number, budgetMs: 
   return late ? undefined : big.sort();
 }
 
-/** Whether `rel` runs through a link inside `root`: putting a file back there would write outside the folder. */
-async function viaLink(root: string, rel: string): Promise<boolean> {
+/** Checkout can replace a directory (or a file in the way of a directory). Neither
+ * that nor traversing a link is a safe way of restoring a single regular file. */
+async function safeTarget(root: string, rel: string): Promise<boolean> {
+  const parts = rel.split('/');
+  if (path.isAbsolute(rel) || rel !== toPosix(rel) || parts.some((s) => !s || s === '.' || s === '..' || s.toLowerCase() === '.git')) return false;
   let cur = root;
-  for (const part of rel.split('/')) {
-    cur = path.join(cur, part);
-    const st = await fsp.lstat(cur).catch(() => undefined);
-    if (!st) return false;
-    if (st.isSymbolicLink()) return true;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    try {
+      const st = await fsp.lstat(cur);
+      if (i === parts.length - 1) return st.isFile();
+      if (!st.isDirectory()) return false;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT';
+    }
   }
   return false;
+}
+
+interface RestoreOptions {
+  repo?: ID;
+  /** A tree alone does not identify the ignored/oversized files at the start of a turn. */
+  turnId?: ID;
+}
+
+function exclusionsFile(repo: ID, tree: string, turnId?: ID): string {
+  return dataDir('snapshots', repo, 'info', `${tree}${turnId ? '.' + turnId : ''}.excluded`);
 }
 
 export class Snapshots {
@@ -149,7 +166,6 @@ export class Snapshots {
   private slow = new Set<ID>();
   private ready = new Set<ID>();
   private chains = new Map<ID, Promise<unknown>>();
-  private gitMissing = false;
   /** Git before 2.25 has no `--pathspec-from-file`: big files cannot be left out one by one there. */
   private noPathspecFile = false;
   /** What each repository's ignore file holds, and which links it names (the file is only written when they change). */
@@ -187,11 +203,10 @@ export class Snapshots {
 
   /** Why snapshots are off for this workspace, if they are. */
   reason(ws: Workspace): string | undefined {
-    return this.gitMissing ? 'git is not installed' : this.disabled.get(ws.id);
+    return this.disabled.get(ws.id);
   }
 
   private async init(ws: Workspace, after = false): Promise<boolean> {
-    if (this.gitMissing) return false;
     if (this.disabled.has(ws.id) && !(after && this.slow.has(ws.id) && this.ready.has(ws.id))) return false;
     if (this.ready.has(ws.id)) return true;
     const dir = this.dir(ws);
@@ -199,10 +214,7 @@ export class Snapshots {
       if (!fs.existsSync(path.join(dir, 'HEAD'))) {
         await fsp.mkdir(dir, { recursive: true });
         const r = await git(ws.path, ['init', '--quiet', '--bare', dir], { timeoutMs: 15_000 });
-        if (r.code === 127) {
-          this.gitMissing = true;
-          return false;
-        }
+        if (r.code === 127 || r.code === 126) return false;
         if (r.code !== 0) throw new Error(r.err.trim() || 'git init failed');
         // Settings go straight into the config file: one write instead of a process per key.
         // Bytes are stored exactly as they are on disk (no line-ending conversion).
@@ -253,7 +265,7 @@ export class Snapshots {
    * repository's ignore file, and the files over the size limit among those that are new or
    * changed are returned. Undefined when finding out took too long (the workspace is too big).
    */
-  private async leaveOut(ws: Workspace): Promise<string[] | undefined> {
+  private async leaveOut(ws: Workspace): Promise<string[] | undefined | null> {
     if (isWindows) {
       const links = await findLinks(ws.path, LINK_WALK_MS);
       if (!links) return undefined;
@@ -261,8 +273,7 @@ export class Snapshots {
     }
     const listed = await this.run(ws, ['ls-files', '-z', '--others', '--modified', '--exclude-standard'], { timeoutMs: LIST_MS, maxBytes: 64_000_000 });
     if (listed.code === null) return undefined;
-    // Cannot tell: everything is snapshotted, as it was before the limit existed.
-    if (listed.code !== 0) return [];
+    if (listed.code !== 0) return null; // A transient Git failure is not a workspace size limit.
     const big = await oversize(ws.path, listed.out.split('\0').filter(Boolean), this.limits.maxFileBytes, SIZE_SCAN_MS);
     if (big?.length) this.tell(ws, 'big', `${big.length} file(s) over ${Math.round(this.limits.maxFileBytes / MB)} MB are left out of snapshots (first: ${big[0]})`);
     return big;
@@ -278,7 +289,8 @@ export class Snapshots {
     const fresh = links.filter((l) => !known?.has(l));
     // What an earlier snapshot took through a link is let go too (ignore rules do not touch tracked files).
     for (let i = 0; i < fresh.length; i += 100) {
-      await this.run(ws, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...fresh.slice(i, i + 100).map((l) => `:(literal)${l}`)], { timeoutMs: 20_000 });
+      const rm = await this.run(ws, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...fresh.slice(i, i + 100).map((l) => `:(literal)${l}`)], { timeoutMs: 20_000 });
+      if (rm.code !== 0) throw new Error(rm.err || 'Could not exclude a link from the snapshot');
     }
     this.links.set(ws.id, new Set(links));
     this.excludes.set(ws.id, text);
@@ -290,18 +302,22 @@ export class Snapshots {
    * `after`: the closing snapshot of a turn whose opening one was taken, still taken when that
    * opening one turned out too slow (which switches snapshots off from the next turn on).
    */
-  take(ws: Workspace, opts: { after?: boolean } = {}): Promise<string | undefined> {
+  take(ws: Workspace, opts: { after?: boolean; turnId?: ID } = {}): Promise<string | undefined> {
     return this.serial(ws.id, async () => {
       if (!(await this.init(ws, opts.after))) return undefined;
       // Never while closing a turn: the snapshot that opened it has to stay good.
       if (!opts.after && (await this.startOverIfOutgrown(ws)) && !(await this.init(ws))) return undefined;
       const t0 = Date.now();
       const skip = await this.leaveOut(ws);
+      if (skip === null) return undefined;
       if (!skip) {
         this.slow.delete(ws.id);
         this.disabled.set(ws.id, TOO_LARGE);
         return undefined;
       }
+      // Only an opening snapshot is a rewind target. Never infer absence from a partial list.
+      const ignored = opts.after ? undefined : await this.run(ws, ['ls-files', '-z', '--others', '--ignored', '--directory', '--exclude-standard'], { timeoutMs: LIST_MS, maxBytes: 64_000_000 });
+      if (ignored && ignored.code !== 0) return undefined;
       const base = ['add', '-A', '--ignore-errors'];
       // Big files are left out with excluding pathspecs, which also keeps the ones already tracked from being added again.
       let add = skip.length && !this.noPathspecFile ? await this.run(ws, [...base, '--pathspec-from-file=-', '--pathspec-file-nul'], { timeoutMs: TAKE_BUDGET_MS, input: ['.', ...skip.map((f) => `:(exclude,literal)${f}`)].join('\0') }) : undefined;
@@ -309,6 +325,7 @@ export class Snapshots {
         this.noPathspecFile = true;
         add = undefined;
       }
+      if (!add && skip.length) return undefined; // Old Git: never fall back to storing oversized files.
       add ??= await this.run(ws, [...base, '.'], { timeoutMs: TAKE_BUDGET_MS });
       if (add.code === null) {
         await fsp.rm(path.join(this.dir(ws), 'index.lock'), { force: true }).catch(() => {});
@@ -316,13 +333,25 @@ export class Snapshots {
         this.disabled.set(ws.id, TOO_LARGE);
         return undefined;
       }
+      if (add.code !== 0) return undefined;
       const tree = await this.run(ws, ['write-tree'], { timeoutMs: 15_000 });
       if (tree.code !== 0 || !/^[0-9a-f]{40,64}$/.test(tree.out.trim())) return undefined;
       if (Date.now() - t0 > SLOW_MS && !this.disabled.has(ws.id)) {
         this.slow.add(ws.id);
         this.disabled.set(ws.id, TOO_LARGE);
       }
-      return tree.out.trim();
+      const id = tree.out.trim();
+      if (!ignored) return id;
+      const file = exclusionsFile(ws.id, id, opts.turnId);
+      // Callers without a turn id can only address the tree. Keep the union in that case.
+      const previous = await fsp.readFile(file, 'utf8').catch((err) => {
+        if (err.code !== 'ENOENT') throw err;
+        return '[]';
+      });
+      const protectedPaths = new Set<string>([...JSON.parse(previous), ...skip, ...(this.links.get(ws.id) ?? [])]);
+      for (const f of ignored.out.split('\0')) if (f) protectedPaths.add(toPosix(f).replace(/\/$/, ''));
+      await writeFileAtomic(file, JSON.stringify([...protectedPaths]));
+      return id;
     });
   }
 
@@ -330,7 +359,7 @@ export class Snapshots {
   async changed(ws: Workspace, a: string, b: string): Promise<string[]> {
     if (a === b) return [];
     const r = await this.serial(ws.id, () => this.run(ws, ['diff-tree', '-r', '--no-renames', '--name-only', '-z', a, b], { timeoutMs: 20_000, maxBytes: 16_000_000 }));
-    if (r.code !== 0) return [];
+    if (r.code !== 0) throw new Error(r.err || 'Could not list snapshot changes');
     return r.out.split('\0').filter(Boolean).map(toPosix);
   }
 
@@ -355,44 +384,54 @@ export class Snapshots {
    * snapshots hold `tree`, when it is not `ws` (a conversation handed off to another folder).
    * Throws when that repository does not have the tree.
    */
-  async plan(ws: Workspace, tree: string, files: string[], opts: { repo?: ID } = {}): Promise<RestorePlan[]> {
+  plan(ws: Workspace, tree: string, files: string[], opts: RestoreOptions = {}): Promise<RestorePlan[]> {
+    return this.serial(opts.repo ?? ws.id, () => this.planNow(ws, tree, files, opts));
+  }
+
+  private async planNow(ws: Workspace, tree: string, files: string[], opts: RestoreOptions): Promise<RestorePlan[]> {
     if (!files.length) return [];
     const repo = opts.repo ?? ws.id;
-    const inTree = await this.serial(repo, async () => {
-      const r = await this.run(ws, ['ls-tree', '-r', '--name-only', '-z', tree], { timeoutMs: 20_000, maxBytes: 64_000_000, repo });
-      // Not an empty tree: read as one, every file the turns changed would be deleted.
-      if (r.code !== 0) throw new HttpError(409, 'This checkpoint is not among the snapshots of this folder.', 'SNAPSHOT_MISSING');
-      return new Set(r.out.split('\0').filter(Boolean).map(toPosix));
-    });
+    const r = await this.run(ws, ['ls-tree', '-r', '--name-only', '-z', tree], { timeoutMs: 20_000, maxBytes: 64_000_000, repo });
+    // Not an empty tree: read as one, every file the turns changed would be deleted.
+    if (r.code !== 0) throw new HttpError(409, 'This checkpoint is not among the snapshots of this folder.', 'SNAPSHOT_MISSING');
+    const key = (s: string) => isWindows || process.platform === 'darwin' ? s.toLowerCase() : s;
+    const inTree = new Map(r.out.split('\0').filter(Boolean).map((s) => [key(s), s]));
+    const manifest = await fsp.readFile(exclusionsFile(repo, tree, opts.turnId), 'utf8').catch(() => null);
+    // Legacy checkpoints cannot prove a missing path was created during this turn.
+    const excluded = manifest === null ? null : new Set<string>(JSON.parse(manifest).map(key));
     const out: RestorePlan[] = [];
     for (const f of [...new Set(files)].sort()) {
-      // Not through a link: that would put a file back (or delete one) outside the folder.
-      if (await viaLink(ws.path, f)) continue;
-      if (inTree.has(f)) out.push({ path: f, action: 'restore' });
-      else if (fs.existsSync(path.join(ws.path, f))) out.push({ path: f, action: 'delete' });
+      if (excluded) {
+        const parts = toPosix(f).split('/');
+        if (parts.some((_, i) => excluded.has(key(parts.slice(0, i + 1).join('/'))))) continue;
+      }
+      if (!(await safeTarget(ws.path, f))) continue;
+      if (inTree.has(key(f))) {
+        if (inTree.get(key(f)) === f) out.push({ path: f, action: 'restore' });
+      } else if (excluded && fs.existsSync(path.join(ws.path, f))) out.push({ path: f, action: 'delete' });
     }
     return out;
   }
 
   /** Put `files` back to their state in `tree`: earlier content is restored, files created later are removed. */
-  async restore(ws: Workspace, tree: string, files: string[], opts: { repo?: ID } = {}): Promise<{ restored: string[]; removed: string[]; failed: string[] }> {
+  async restore(ws: Workspace, tree: string, files: string[], opts: RestoreOptions = {}): Promise<{ restored: string[]; removed: string[]; failed: string[] }> {
     const repo = opts.repo ?? ws.id;
-    const plan = await this.plan(ws, tree, files, { repo });
     const restored: string[] = [];
     const removed: string[] = [];
     const failed: string[] = [];
     const root = path.resolve(ws.path);
     await this.serial(repo, async () => {
+      const plan = await this.planNow(ws, tree, files, opts);
       const back = plan.filter((p) => p.action === 'restore').map((p) => p.path);
       // In batches: a command line has a length limit.
       for (let i = 0; i < back.length; i += 200) {
         const batch = back.slice(i, i + 200);
-        const r = await this.run(ws, ['checkout', tree, '--', ...batch], { timeoutMs: 60_000, repo });
+        const r = await this.run(ws, ['--literal-pathspecs', 'checkout', tree, '--', ...batch], { timeoutMs: 60_000, repo });
         if (r.code === 0) restored.push(...batch);
         else {
           // One unwritable file must not block the others.
           for (const f of batch) {
-            const one = await this.run(ws, ['checkout', tree, '--', f], { timeoutMs: 20_000, repo });
+            const one = await this.run(ws, ['--literal-pathspecs', 'checkout', tree, '--', f], { timeoutMs: 20_000, repo });
             (one.code === 0 ? restored : failed).push(f);
           }
         }
@@ -400,7 +439,7 @@ export class Snapshots {
       for (const p of plan.filter((x) => x.action === 'delete')) {
         const abs = path.resolve(root, p.path);
         // Paths come from our own snapshot, but never step outside the workspace regardless.
-        if (abs === root || !isInside(root, abs)) {
+        if (abs === root || !isInside(root, abs) || !(await safeTarget(root, p.path))) {
           failed.push(p.path);
           continue;
         }

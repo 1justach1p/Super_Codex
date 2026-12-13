@@ -1,10 +1,11 @@
-import { AudioLines, Copy, Download, Ellipsis, FolderOpen, Pause, Play } from 'lucide-react';
+import { AudioLines, Copy, Download, Ellipsis, Pause, Play } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import '../i18n/media.ts';
 import { useT } from '../i18n/index.ts';
-import { toast, useActiveWorkspace, useStore } from '../store.ts';
+import { locate, mediaPath } from '../filepath.ts';
+import { toast, useActiveWorkspace } from '../store.ts';
 import { Dropdown, IconButton, Modal } from '../ui.tsx';
 import type { MenuEntry } from '../ui.tsx';
 import { copyText, cx } from '../util.ts';
@@ -20,47 +21,15 @@ const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp']);
 
 export type MediaKind = 'audio' | 'video' | 'image';
 
-/** A path on the host (absolute, `file://`, `~/…` or workspace-relative), not a web address. */
-export function isHostPath(href: string): boolean {
-  return !!href && !/^(?:https?:|mailto:|data:|blob:|#|\/\/)/i.test(href) && !otherMachine(href);
-}
-
-/**
- * A path that names another machine or a device namespace: `\\host\share`, `//host`, `\\?\…`,
- * `file://host/…`, `file:////host/…`. Never fetched by itself: opening it, Windows would sign
- * in to that host with the user's credentials.
- */
-function otherMachine(href: string): boolean {
-  const p = decodePath(href).trim().replace(/^file:/i, '');
-  // Two separators lead a UNC path; `file:///C:/…` and `file:///home/…` are this machine.
-  return /^[\\/]{2}/.test(p) && !/^\/\/\/(?![\\/])/.test(p);
-}
-
 function extOf(href: string): string {
-  const clean = href.split(/[?#]/)[0];
+  const clean = mediaPath(href) ?? '';
   const m = /\.([A-Za-z0-9]{2,5})$/.exec(clean);
   return m ? m[1].toLowerCase() : '';
 }
 
 export function mediaKind(href: string): MediaKind | undefined {
-  if (!isHostPath(href)) return undefined;
   const ext = extOf(href);
   return AUDIO.has(ext) ? 'audio' : VIDEO.has(ext) ? 'video' : IMAGE.has(ext) ? 'image' : undefined;
-}
-
-function decodePath(href: string): string {
-  try {
-    return decodeURI(href);
-  } catch {
-    return href;
-  }
-}
-
-/** The file's path on the host, as far as the page can tell (for "show in folder" and "copy path"). */
-function hostPath(href: string, root: string | undefined): string {
-  const p = decodePath(href).replace(/^file:\/\/\/?/i, '');
-  if (/^[A-Za-z]:[\\/]/.test(p) || p.startsWith('/') || p.startsWith('~') || !root) return p;
-  return `${root.replace(/[\\/]+$/, '')}/${p.replace(/^\.\//, '')}`;
 }
 
 const nameOf = (p: string) => p.split(/[\\/]/).pop() || p;
@@ -97,14 +66,13 @@ async function whyNot(url: string, t: ReturnType<typeof useT>, ext: string): Pro
 
 function useMediaSource(href: string) {
   const ws = useActiveWorkspace();
-  const url = `/api/media?${new URLSearchParams({ path: decodePath(href), ...(ws ? { ws: ws.id } : {}) })}`;
-  return { url, path: hostPath(href, ws?.path) };
+  const file = mediaPath(href) ?? '';
+  const url = `/api/media?${new URLSearchParams({ path: file, ...(ws ? { ws: ws.id } : {}) })}`;
+  return { url, path: locate(file, ws?.path).abs };
 }
 
 function moreMenu(t: ReturnType<typeof useT>, url: string, path: string, name: string): MenuEntry[] {
-  const local = useStore.getState().local;
   return [
-    ...(window.scDesktop && local ? [{ label: t('media.showInFolder'), icon: FolderOpen, onClick: () => window.scDesktop?.showInFolder(path) }] : []),
     {
       label: t('media.download'),
       icon: Download,
@@ -239,10 +207,8 @@ function download(url: string, name: string): void {
  */
 export function ImageViewer({ src, name, path, onClose }: { src: string; name: string; path?: string; onClose: () => void }) {
   const t = useT();
-  const local = useStore((s) => s.local);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const tools: { icon: LucideIcon; label: string; onClick: () => void }[] = [
-    ...(path && window.scDesktop && local ? [{ icon: FolderOpen, label: t('media.showInFolder'), onClick: () => window.scDesktop?.showInFolder(path) }] : []),
     ...(path ? [{ icon: Copy, label: t('media.copyPath'), onClick: () => void copyText(path).then((ok) => ok && toast(t('media.pathCopied'), 'success', 1800)) }] : []),
     { icon: Download, label: t('media.download'), onClick: () => download(src, name) },
   ];

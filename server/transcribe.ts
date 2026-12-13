@@ -6,7 +6,7 @@ import type { ProviderRegistry } from './providers/registry.ts';
 import { HttpError, errMessage } from './util.ts';
 
 // Speech-to-text for dictation where the browser has no speech recognition of its own
-// (the desktop shell, some mobile browsers). Uses the OpenAI-style transcription endpoint
+// (for example, on some mobile browsers). Uses the OpenAI-style transcription endpoint
 // of a configured provider.
 
 const DEFAULT_MODELS = ['gpt-transcribe', 'whisper-1'];

@@ -117,7 +117,7 @@ test('tool names stay within the 64 characters a function name may have', () => 
 test('manager: connects over stdio, lists tools, calls them, masks secrets', async () => {
   const st = mcp.upsert('notes', { type: 'stdio', command: process.execPath, args: [FAKE], env: { FAKE_MCP_TOKEN: 'tok-123', FAKE_MCP_NOTES: notes, PLAIN: 'visible' } });
   assert.equal(st.env?.FAKE_MCP_TOKEN, MCP_MASK, 'secret-looking values never reach a client');
-  assert.equal(st.env?.PLAIN, 'visible');
+  assert.equal(st.env?.PLAIN, MCP_MASK, 'all environment values are private');
   await mcp.ready(20_000);
   const ready = serverState('notes')!;
   assert.equal(ready.state, 'ready', ready.error);

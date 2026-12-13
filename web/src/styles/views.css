@@ -10,7 +10,6 @@
   background: var(--bg);
 }
 
-/* Header row: a window drag region in the desktop shell; its controls are not. */
 .vw-head {
   flex: none;
   display: flex;
@@ -18,25 +17,14 @@
   gap: 6px;
   box-sizing: content-box;
   height: var(--titlebar-h);
-  /* --view-head-inset lets the shell reserve room on the left (e.g. for window buttons). */
-  padding: var(--safe-top) 12px 0 calc(12px + var(--view-head-inset, 0px));
+  padding: var(--safe-top) 12px 0;
   border-bottom: 1px solid transparent;
   user-select: none;
   -webkit-user-select: none;
-  -webkit-app-region: drag;
-  app-region: drag;
   transition: border-color var(--t-med) ease;
 }
 .vw-head.scrolled {
   border-bottom-color: var(--border);
-}
-.vw-head button,
-.vw-head input,
-.vw-head select,
-.vw-head a,
-.vw-head [role="button"] {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
 }
 .vw-head-btn {
   margin-left: -4px;

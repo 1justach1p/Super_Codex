@@ -5,9 +5,9 @@ import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { ModelInfo, ModelRef, Provider, ProviderType } from '../../shared/types.ts';
 import { errMessage } from '../util.ts';
-import { isSecretEnv, maskRecord } from './fields.ts';
-import { bareModelId, enrichModel, withEffort } from './models.ts';
-import type { ProviderRegistry } from './registry.ts';
+import { isClaudeTransportEnv, isSecretEnv, maskRecord } from './fields.ts';
+import { withEffort } from './models.ts';
+import { mergeDiscoveredModels, type ProviderRegistry } from './registry.ts';
 
 /** One importable provider discovered in another tool's configuration. */
 export interface ImportCandidate {
@@ -136,7 +136,9 @@ function fromClaude(row: Row, cfg: any, meta: any): Candidate | undefined {
   // "supports 1M" switch) and the name the user gave it.
   const seen = new Map<string, { big: boolean; name?: string }>();
   const add = (raw: string, name?: string, big = false) => {
-    const id = bareModelId(raw);
+    // Only the context tag is local to Claude Code; a relay needs the full routed id.
+    const id = raw.trim().replace(/\[1m\]$/i, '').trimEnd();
+    if (!id) return;
     const prev = seen.get(id);
     seen.set(id, { big: (prev?.big ?? false) || big || /\[1m\]$/i.test(raw.trim()), name: prev?.name ?? name });
   };
@@ -151,7 +153,7 @@ function fromClaude(row: Row, cfg: any, meta: any): Candidate | undefined {
   // Keep non-secret Claude Code settings so the CLI runner behaves like the original profile.
   const keep: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
-    if (/TOKEN|API_KEY|BASE_URL/.test(k) || typeof v !== 'string') continue;
+    if (isClaudeTransportEnv(k) || typeof v !== 'string') continue;
     keep[k] = v;
   }
   const models = [...seen].map(([id, s]) => model(id, { name: s.name && s.name !== id ? s.name : undefined, contextWindow: s.big ? 1_000_000 : undefined }));
@@ -259,8 +261,8 @@ function fromEnvironment(): Candidate[] {
   };
   const e = process.env;
   add('OpenAI', 'openai-responses', str(e.OPENAI_BASE_URL) ?? 'https://api.openai.com/v1', str(e.OPENAI_API_KEY), []);
-  add('Anthropic', 'anthropic', 'https://api.anthropic.com', str(e.ANTHROPIC_API_KEY), []);
-  add('Google Gemini', 'gemini', 'https://generativelanguage.googleapis.com', str(e.GEMINI_API_KEY) ?? str(e.GOOGLE_API_KEY), []);
+  add('Anthropic', 'anthropic', str(e.ANTHROPIC_BASE_URL) ?? 'https://api.anthropic.com', str(e.ANTHROPIC_API_KEY), []);
+  add('Google Gemini', 'gemini', str(e.GOOGLE_GEMINI_BASE_URL) ?? 'https://generativelanguage.googleapis.com', str(e.GEMINI_API_KEY) ?? str(e.GOOGLE_API_KEY), []);
   add('DeepSeek', 'openai-chat', str(e.DEEPSEEK_BASE_URL) ?? 'https://api.deepseek.com', str(e.DEEPSEEK_API_KEY), ['deepseek-flash', 'deepseek-v4-pro']);
   add('Kimi (Moonshot)', 'openai-chat', 'https://api.moonshot.cn/v1', str(e.MOONSHOT_API_KEY) ?? str(e.KIMI_API_KEY), ['kimi-k3.1-pro']);
   add('OpenRouter', 'openai-chat', 'https://openrouter.ai/api/v1', str(e.OPENROUTER_API_KEY), []);
@@ -404,7 +406,7 @@ const sameEndpoint = (p: Provider, c: Candidate) => normBase(p.baseUrl ?? '') ==
 
 /** What is compared to tell whether an imported entry still says what CC Switch says. */
 function gist(name: string, type: string, defaultModel: string | undefined, models: ModelInfo[]): string {
-  return JSON.stringify([name, type, defaultModel ?? null, models.map((m) => [m.id, m.name ?? null, m.contextWindow ?? null, m.efforts ?? null, m.defaultEffort ?? null])]);
+  return JSON.stringify([name, type, defaultModel, models.map((m) => [m.id, m.name, m.contextWindow, m.maxOutput, m.vision, m.efforts, m.defaultEffort])]);
 }
 
 /**
@@ -432,7 +434,11 @@ function markExisting(cands: Candidate[], registry: ProviderRegistry): Map<strin
   for (const c of cands) {
     const p = matched.get(c.key);
     c.exists = !!p;
-    c.differs = (p?.source === 'cc-switch' && gist(p.name, p.type, p.defaultModel, p.models) !== gist(c.name, c.type, c.defaultModel, c.models.map(enrichModel))) || undefined;
+    // Compare what an import would actually write, not the catalogue without local overrides.
+    if (p?.source === 'cc-switch') {
+      const next = mergeDiscoveredModels(c.models, p.models);
+      c.differs = gist(p.name, p.type, p.defaultModel, p.models) !== gist(c.name, c.type, c.defaultModel, next) || undefined;
+    }
   }
   return matched;
 }
@@ -477,9 +483,7 @@ export function applyImport(registry: ProviderRegistry, keys: string[]): Provide
         }),
       );
     } else if (c.differs) {
-      // Models the user chose to hide stay hidden.
-      const hidden = new Set(have.models.filter((m) => m.hidden).map((m) => m.id));
-      done.push(registry.update(have.id, { name: c.name, type: c.type, models: c.models.map((m) => (hidden.has(m.id) ? { ...m, hidden: true } : m)), defaultModel: c.defaultModel, sourceRef: c.app }));
+      done.push(registry.update(have.id, { name: c.name, type: c.type, models: c.models, defaultModel: c.defaultModel, sourceRef: c.app }, { imported: true }));
     }
   }
   return done;

@@ -132,10 +132,14 @@ export class Runtime {
     e.bindHost?.(this);
   }
 
+  private moving(thread: Thread): boolean {
+    return this.handingOff.has(thread.sessionId) || this.worktrees.isRemoving(thread.workspaceId);
+  }
+
   /** Start a turn nobody typed (see `EngineHost.wake`). */
   wake(threadId: ID, notice: string): void {
     const th = this.store.threads.get(threadId);
-    if (!th || this.closing || this.deleting.has(threadId) || this.handingOff.has(th.sessionId)) return;
+    if (!th || this.closing || this.deleting.has(threadId) || this.moving(th)) return;
     const act = this.active.get(threadId);
     if (act) {
       // A running engine picks the news up itself; one that is already done would never hear it.
@@ -267,6 +271,7 @@ export class Runtime {
   async editGoal(threadId: ID, objective: string): Promise<void> {
     const thread = this.store.threads.get(threadId);
     if (!thread) throw new HttpError(404, 'Thread not found');
+    if (this.moving(thread)) throw new HttpError(409, 'Handoff in progress.', 'HANDOFF_BUSY');
     const text = objective.trim();
     if (!text) throw new HttpError(400, 'Goal objective must not be empty.', 'GOAL_EMPTY');
     const g = thread.goal;
@@ -294,7 +299,7 @@ export class Runtime {
   /** Send the agent back to its active goal (Codex continues an active goal whenever the thread is idle). */
   private continueGoal(thread: Thread): void {
     const g = thread.goal;
-    if (!g || g.status !== 'active' || this.closing || this.active.has(thread.id)) return;
+    if (!g || g.status !== 'active' || this.closing || this.moving(thread) || this.active.has(thread.id) || this.deleting.has(thread.id)) return;
     g.continuations++;
     this.store.putThread(thread);
     void this.runTurn(thread, { text: '', attachments: [] }, 'wake', { text: 'Continuing toward the goal.', code: 'GOAL_CONTINUE', data: { n: g.continuations } }, { goalPrompt: (r) => goalContinuationPrompt(g, r) });
@@ -308,8 +313,12 @@ export class Runtime {
   private async settleGoal(thread: Thread, outcome: TurnOutcome, turnId: ID, track: GoalTrack | undefined, engineId: Engine['id']): Promise<boolean> {
     const g = thread.goal;
     if (!g) return false;
-    // A goal set or resumed while this turn ran picks up now.
-    if (!track || track.goalId !== g.id) return g.status === 'active' && outcome.status === 'completed';
+    // Compaction (or a goal set while a turn ran) is not a goal attempt. It neither
+    // spends the budget nor counts as an empty turn, but failure/stop must still pause it.
+    if (!track || track.goalId !== g.id) {
+      if (outcome.status === 'completed' || g.status !== 'active') return g.status === 'active';
+      track = { goalId: g.id, accountedUntil: now() };
+    }
     g.timeUsedSeconds += Math.max(0, Math.round((now() - track.accountedUntil) / 1000));
     track.accountedUntil = now();
     g.updatedAt = now();
@@ -530,8 +539,8 @@ export class Runtime {
 
   /** A conversation in this workspace is running. */
   private workspaceBusy(ws: Workspace): boolean {
-    for (const se of this.store.sessions.values()) if (se.workspaceId === ws.id && se.threadIds.some((id) => this.active.has(id))) return true;
-    return false;
+    for (const se of this.store.sessions.values()) if (se.workspaceId === ws.id && (this.handingOff.has(se.id) || se.threadIds.some((id) => this.active.has(id)))) return true;
+    return this.worktrees.isRemoving(ws.id);
   }
 
   private sessionOf(sessionId: ID): Session {
@@ -597,7 +606,7 @@ export class Runtime {
     const se = this.sessionOf(sessionId);
     this.assertIdle(se);
     // The move takes a while (Git, copying files): no second one, and no turn, may start meanwhile.
-    if (this.handingOff.has(sessionId)) throw new HttpError(409, 'This conversation is already being handed off.', 'HANDOFF_BUSY');
+    if (this.handingOff.has(sessionId) || this.worktrees.isRemoving(se.workspaceId)) throw new HttpError(409, 'This conversation is already being handed off.', 'HANDOFF_BUSY');
     this.handingOff.add(sessionId);
     try {
       return await this.handOffNow(se, to, opts);
@@ -669,6 +678,7 @@ export class Runtime {
     const ws = this.worktreeOf(workspaceId);
     if (this.workspaceBusy(ws)) throw new HttpError(409, 'The agent is busy');
     for (const se of this.store.sessions.values()) if (se.workspaceId === ws.id) await this.releaseEngines(se);
+    if (this.workspaceBusy(ws)) throw new HttpError(409, 'The agent is busy');
     return this.worktrees.remove(ws, why);
   }
 
@@ -723,7 +733,7 @@ export class Runtime {
    * `itemId`; or why the files cannot be put back (a turn since then was not recorded, or the
    * conversation has worked in another folder since).
    */
-  private async rewindTarget(threadId: ID, itemId: ID): Promise<{ workspace?: Workspace; tree?: string; files: string[]; reason?: string }> {
+  private async rewindTarget(threadId: ID, itemId: ID): Promise<{ workspace?: Workspace; tree?: string; turnId?: ID; files: string[]; reason?: string }> {
     const th = this.store.threads.get(threadId);
     const current = th ? this.store.workspaces.get(th.workspaceId) : undefined;
     if (!th || !current) throw new HttpError(404, 'Thread not found');
@@ -734,7 +744,8 @@ export class Runtime {
     const turns: ID[] = [];
     for (const it of later) if (!turns.includes(it.turnId)) turns.push(it.turnId);
     const all = await this.store.readThreadFile<Record<string, TurnRecord>>(threadId, 'snapshots.json', {});
-    const records = turns.map((t) => all[t]).filter((r): r is TurnRecord => !!r);
+    const recorded = turns.filter((t) => all[t]);
+    const records = recorded.map((t) => all[t]);
     if (!records.length) return { files: [], reason: this.snapshots.reason(current) ?? 'No snapshot was taken for this point of the conversation.' };
     // A turn whose changes are unknown would be left out of the rewind without a word.
     const gap = records.find((r) => r.unavailable || !r.before || !r.files);
@@ -744,18 +755,19 @@ export class Runtime {
     const folders = new Set(records.map((r) => r.workspaceId ?? (handedOff ? '' : current.id)));
     if (folders.has('') || folders.size > 1) return { files: [], reason: 'The conversation was handed off to another folder since then; files can only be put back within one folder.' };
     const workspace = this.store.workspaces.get([...folders][0]);
-    if (!workspace || !fs.existsSync(workspace.path)) return { files: [], reason: 'The folder these snapshots were taken in no longer exists.' };
+    if (!workspace || workspace.worktree?.removedAt || !fs.existsSync(workspace.path)) return { files: [], reason: 'The folder these snapshots were taken in no longer exists.' };
+    if (this.worktrees.isRemoving(workspace.id) || this.moving(th)) return { files: [], reason: 'Handoff in progress.' };
     const files = new Set<string>();
     for (const r of records) for (const f of r.files ?? []) files.add(f);
-    return { workspace, tree: records[0].before, files: [...files] };
+    return { workspace, tree: records[0].before, turnId: recorded[0], files: [...files] };
   }
 
   /** What `restoreCode` would do for this message, without doing it. */
   async checkpoint(threadId: ID, itemId: ID): Promise<{ available: boolean; reason?: string; files: RestorePlan[] }> {
-    const { workspace, tree, files, reason } = await this.rewindTarget(threadId, itemId);
+    const { workspace, tree, turnId, files, reason } = await this.rewindTarget(threadId, itemId);
     if (!tree || !workspace) return { available: false, reason, files: [] };
     try {
-      return { available: true, files: await this.snapshots.plan(workspace, tree, files) };
+      return { available: true, files: await this.snapshots.plan(workspace, tree, files, { turnId }) };
     } catch (e) {
       return { available: false, reason: errMessage(e), files: [] };
     }
@@ -764,9 +776,9 @@ export class Runtime {
   /** Put the files changed since just before `itemId` back to how they were then. */
   async restoreCode(threadId: ID, itemId: ID): Promise<{ restored: string[]; removed: string[]; failed: string[] }> {
     if (this.active.has(threadId)) throw new HttpError(409, 'Stop the running turn before restoring files.');
-    const { workspace, tree, files, reason } = await this.rewindTarget(threadId, itemId);
+    const { workspace, tree, turnId, files, reason } = await this.rewindTarget(threadId, itemId);
     if (!tree || !workspace) throw new HttpError(409, reason ?? 'There is no snapshot for this point of the conversation.', 'NO_SNAPSHOT');
-    const out = await this.snapshots.restore(workspace, tree, files);
+    const out = await this.snapshots.restore(workspace, tree, files, { turnId });
     this.store.bus.emit({ t: 'fs', workspaceId: workspace.id });
     this.scheduleGitRefresh(workspace, 100);
     return out;
@@ -785,7 +797,7 @@ export class Runtime {
     const text = (input.text ?? '').trim();
     const attachments = input.attachments ?? [];
     if (!text && !attachments.length) throw new HttpError(400, 'Message is empty');
-    if (this.handingOff.has(thread.sessionId)) throw new HttpError(409, 'The conversation is being moved to another folder. Send the message again in a moment.', 'HANDOFF_BUSY');
+    if (this.moving(thread)) throw new HttpError(409, 'The conversation is being moved to another folder. Send the message again in a moment.', 'HANDOFF_BUSY');
     // A message for a closed tab (a scheduled run, another device) brings the tab back.
     if (thread.closed) {
       this.setClosed(thread, false);
@@ -874,7 +886,7 @@ export class Runtime {
     if (!thread) throw new HttpError(404, 'Thread not found');
     const q = thread.queued.find((x) => x.id === queuedId);
     if (!q) throw new HttpError(404, 'This message is no longer queued', 'NOT_QUEUED');
-    if (this.handingOff.has(thread.sessionId)) throw new HttpError(409, 'The conversation is being moved to another folder. Send the message again in a moment.', 'HANDOFF_BUSY');
+    if (this.moving(thread)) throw new HttpError(409, 'The conversation is being moved to another folder. Send the message again in a moment.', 'HANDOFF_BUSY');
     const act = this.active.get(threadId);
     // (One already shown in the transcript as a steered message waits for the next turn: sent
     // into this one, it would be shown twice.)
@@ -902,13 +914,24 @@ export class Runtime {
     for (const engine of this.engines.values()) if (engine.stopTool?.(threadId, itemId)) return { stopped: true };
     const act = this.active.get(threadId);
     if (act && act.turnId === item.turnId && act.engine.id !== 'native') throw new HttpError(409, 'This agent cannot stop one tool call on its own: stop the turn instead.', 'STOP_UNSUPPORTED');
+    if (act && act.turnId === item.turnId && !act.settled && act.engine.stopTool && !item.background) {
+      // The native engine publishes the row while arguments are streaming, before
+      // registering the stop handle. It publishes it again when execution starts.
+      // Keep the request for this row only, rather than marking a live call cancelled.
+      const off = this.store.bus.on((ev) => {
+        if (ev.t !== 'item' || ev.threadId !== threadId || ev.item.id !== itemId || ev.item.type !== 'tool') return;
+        if (ev.item.status !== 'running' || ev.item.turnId !== act.turnId || act.engine.stopTool?.(threadId, itemId)) off();
+      });
+      void act.done.then(off);
+      return { stopped: true };
+    }
     await this.store.putItem({ ...item, status: 'cancelled' });
     return { stopped: true };
   }
 
   removeQueued(threadId: ID, queuedId: ID): void {
     const th = this.store.threads.get(threadId);
-    if (!th) return;
+    if (!th?.queued.some((q) => q.id === queuedId)) throw new HttpError(409, 'This message is no longer queued.');
     th.queued = th.queued.filter((q) => q.id !== queuedId);
     this.store.putThread(th);
   }
@@ -938,6 +961,7 @@ export class Runtime {
   async compact(threadId: ID): Promise<void> {
     const thread = this.store.threads.get(threadId);
     if (!thread) throw new HttpError(404, 'Thread not found');
+    if (this.moving(thread)) throw new HttpError(409, 'Handoff in progress.', 'HANDOFF_BUSY');
     if (this.active.has(threadId)) throw new HttpError(409, 'The agent is busy');
     await this.runTurn(thread, { text: '/compact', attachments: [] }, 'compact');
   }
@@ -958,6 +982,7 @@ export class Runtime {
       const act = slot.act;
       if (act && this.active.get(thread.id) === act) {
         this.active.delete(thread.id);
+        this.missedWakes.delete(thread.id);
         this.store.updateThread(thread.id, { status: 'error', lastError: describeError(e), runStartedAt: undefined }, { touch: true });
       }
     } finally {
@@ -968,7 +993,7 @@ export class Runtime {
   private async turn(thread: Thread, input: TurnInput, mode: 'turn' | 'compact' | 'wake', wakeNotice: { text: string; code: string; data?: NoticeItem['data'] } | undefined, opts: { goalPrompt?: (r: GoalReporting) => string; recorded?: boolean }, slot: { act?: ActiveTurn }): Promise<void> {
     const threadId = thread.id;
     // Deleted, or being deleted, or the server is stopping: nothing starts here any more.
-    if (this.closing || this.deleting.has(threadId) || this.store.isDeleted(threadId)) return;
+    if (this.closing || this.moving(thread) || this.deleting.has(threadId) || this.store.isDeleted(threadId)) return;
     if (this.active.has(threadId)) {
       // Never two turns at once in one thread: a message waits for the running one.
       if (mode === 'turn') {
@@ -1013,7 +1038,7 @@ export class Runtime {
     const engineId = this.registry.engineOf(resolved.provider);
     const engine = this.engines.get(engineId);
     if (!engine) return failEarly(`The “${engineId}” runtime is not available.`);
-    if (workspace.worktree && !fs.existsSync(workspace.path)) {
+    if (workspace.worktree && (workspace.worktree.removedAt || workspace.worktree.deletionPending || !fs.existsSync(workspace.path))) {
       this.worktrees.markMissing(workspace);
       return failEarly('WORKTREE_REMOVED');
     }
@@ -1240,7 +1265,7 @@ export class Runtime {
 
     // The state of the workspace before the agent touches it (see `restoreCode`).
     const checkpoints = mode !== 'compact' && this.store.settings.checkpoints !== false;
-    const snapBefore = checkpoints ? await this.snapshots.take(workspace).catch(() => undefined) : undefined;
+    const snapBefore = checkpoints ? await this.snapshots.take(workspace, { turnId }).catch(() => undefined) : undefined;
 
     let outcome: TurnOutcome;
     try {
@@ -1278,9 +1303,8 @@ export class Runtime {
         console.error('[runtime] snapshot failed', errMessage(e));
       }
     }
-    if (this.active.get(threadId) === act) this.active.delete(threadId);
-
-    // Whatever the engine left "live" is settled now.
+    // Keep the slot through all asynchronous bookkeeping. Otherwise a wake or hand-off
+    // can slip in between engine completion and recording a stopped or failed turn.
     const items = await this.store.getItems(threadId);
     for (const it of items) {
       if (it.turnId !== turnId) continue;
@@ -1292,29 +1316,33 @@ export class Runtime {
 
     const live = this.store.threads.get(threadId);
     if (!live) {
+      this.active.delete(threadId);
       this.missedWakes.delete(threadId);
       return; // deleted while running
     }
+    if (abort.signal.aborted && outcome.status === 'completed') outcome = { status: 'interrupted' };
     await this.store.putItem({ id: newId('it'), threadId, turnId, ts: now(), type: 'turn_end', status: outcome.status, durationMs: now() - t0, usage: act.usage, error: outcome.error, model: outcome.model ?? resolved.model.name ?? resolved.model.id, providerName: resolved.provider.name });
-    // (A turn started in the meantime has the thread's status now.)
-    if (!this.active.has(threadId)) {
-      live.status = outcome.status === 'failed' ? 'error' : 'idle';
-      live.lastError = outcome.error;
-      live.runStartedAt = undefined;
-    }
+    const goalGoesOn = await this.settleGoal(live, outcome, turnId, goalTrack, engine.id);
+    live.status = outcome.status === 'failed' ? 'error' : 'idle';
+    live.lastError = outcome.error;
+    live.runStartedAt = undefined;
     if (mode !== 'compact') live.stats.turns++;
     // Messages typed in for this turn that it never got to (it was wrapping up, or ended early)
     // are shown in the transcript already; they go out first, as the next turn.
     const unheard = act.steer.filter((s) => act.userSteer.has(s));
     if (unheard.length) live.queued.unshift(...unheard.map((s): QueuedMessage => ({ id: newId('q'), text: s.text, attachments: s.attachments.length ? s.attachments : undefined, ts: now(), recorded: true })));
     this.store.putThread(live, { touch: true });
+    this.active.delete(threadId);
     this.scheduleGitRefresh(workspace);
 
-    const goalGoesOn = mode !== 'compact' ? await this.settleGoal(live, outcome, turnId, goalTrack, engine.id) : false;
     // Messages queued during the turn go out next, unless the turn broke or was stopped: stopping
     // hands control back, and what waits stays queued (to send now, edit or remove).
     // (While the server stops they stay queued too, for the next start.)
-    if (outcome.status === 'completed' && live.queued.length && !this.active.has(threadId) && !this.closing) {
+    if (outcome.status !== 'completed' || this.closing || this.deleting.has(threadId) || this.moving(live)) {
+      this.missedWakes.delete(threadId);
+      return;
+    }
+    if (live.queued.length) {
       const next = live.queued.shift()!;
       this.store.putThread(live);
       this.sendQueued(live, next);
@@ -1326,7 +1354,7 @@ export class Runtime {
     // next step: an output or step limit, a refusal) gets a turn of its own, as it would have had
     // with the thread idle. Not after a turn that failed or was stopped: there it waits for the
     // next turn, rather than the thread starting again by itself.
-    if (outcome.status === 'completed' && !this.active.has(threadId) && engine.hasPendingNotes?.(threadId)) this.wake(threadId, 'Background command finished.');
+    if (!this.active.has(threadId) && engine.hasPendingNotes?.(threadId)) this.wake(threadId, 'Background command finished.');
   }
 
   /** Give the session a short descriptive title in the background. */

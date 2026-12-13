@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { UsageInfo } from '../../../shared/types.ts';
+import { readDatabase } from '../worker-client.ts';
+import { databaseStamp } from '../sqlite.ts';
 import { ConvBuilder } from '../builder.ts';
 import type { Candidate, ImportEnv, Importer, ParsedConversation, SessionMeta } from '../types.ts';
 import { envDir, imageFromDataUrl, num, parseJson, str, titleLine, toMs, walkFiles } from '../util.ts';
@@ -25,12 +27,6 @@ export function opencodeDb(env: ImportEnv): string {
   const custom = envDir(env.env, 'OPENCODE_DB');
   if (custom) return path.isAbsolute(custom) ? custom : path.join(opencodeBase(env), custom);
   return path.join(opencodeBase(env), 'opencode.db');
-}
-
-function openDb(file: string): InstanceType<Sqlite['DatabaseSync']> {
-  const sqlite = process.getBuiltinModule?.('node:sqlite') as Sqlite | undefined;
-  if (!sqlite) throw new Error('This Node.js version has no built-in SQLite (Node 22.5 or newer is needed to read opencode).');
-  return new sqlite.DatabaseSync(file, { readOnly: true });
 }
 
 function tables(db: InstanceType<Sqlite['DatabaseSync']>): Set<string> {
@@ -98,11 +94,11 @@ function v1Conversation(msgs: { id: string; data: any }[], parts: Map<string, an
   return b;
 }
 
-function v2Conversation(rows: { type: string; ts: number; data: any }[], cwd: string | undefined): ConvBuilder {
+function v2Conversation(rows: Iterable<{ type: string; time_created: number; data: string }>, cwd: string | undefined): ConvBuilder {
   const b = new ConvBuilder();
   for (const r of rows) {
-    const d = r.data ?? {};
-    const ts = toMs(d.time?.created) ?? r.ts;
+    const d = parseJson<any>(r.data) ?? {};
+    const ts = toMs(d.time?.created) ?? Number(r.time_created);
     switch (r.type) {
       case 'user': {
         const images = [];
@@ -162,6 +158,60 @@ function sessionMeta(row: any, messages?: number): SessionMeta {
   };
 }
 
+/** These synchronous queries run only on the import worker. */
+export function listOpencode(db: InstanceType<Sqlite['DatabaseSync']>, file: string): Candidate[] {
+  const seen = new Set<string>();
+  const out: Candidate[] = [];
+  const t = tables(db);
+  if (t.has('session_v2') && t.has('session_message')) {
+    const rows = db
+      .prepare(
+        `SELECT s.id, s.title, s.directory, s.time_created, s.time_archived, s.parent_id,
+           MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS updated,
+           SUM(CASE WHEN m.type IN ('user', 'assistant') THEN 1 ELSE 0 END) AS n
+         FROM session_v2 s LEFT JOIN session_message m ON m.session_id = s.id GROUP BY s.id`,
+      )
+      .iterate() as Iterable<any>;
+    for (const r of rows) {
+      seen.add(String(r.id));
+      out.push({ ref: `db:v2:${r.id}`, path: file, stamp: String(r.updated), meta: r.parent_id ? null : sessionMeta(r, num(r.n)), extra: { v: 2, id: String(r.id) } });
+    }
+  }
+  if (t.has('session') && t.has('message')) {
+    const rows = db.prepare('SELECT s.id, s.title, s.directory, s.time_created, s.time_updated, s.time_archived, s.parent_id, COUNT(m.session_id) AS n FROM session s LEFT JOIN message m ON m.session_id = s.id GROUP BY s.id').iterate() as Iterable<any>;
+    for (const r of rows) {
+      if (seen.has(String(r.id))) continue;
+      seen.add(String(r.id));
+      out.push({ ref: `db:v1:${r.id}`, path: file, stamp: String(r.time_updated), meta: r.parent_id ? null : sessionMeta(r, num(r.n)), extra: { v: 1, id: String(r.id) } });
+    }
+  }
+  return out;
+}
+
+export function loadOpencode(db: InstanceType<Sqlite['DatabaseSync']>, v: 1 | 2, id: string): ParsedConversation {
+  const row = (v === 2 ? db.prepare('SELECT id, title, directory, time_created, time_updated FROM session_v2 WHERE id = ?') : db.prepare('SELECT id, title, directory, time_created, time_updated FROM session WHERE id = ?')).get(id) as any;
+  if (!row) throw new Error('The conversation is no longer in the opencode database.');
+  const cwd = str(row.directory);
+  let b: ConvBuilder;
+  if (v === 2) {
+    const rows = db.prepare('SELECT type, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC, rowid ASC').iterate(id);
+    b = v2Conversation(rows as Iterable<{ type: string; time_created: number; data: string }>, cwd);
+  } else {
+    const msgs = (db.prepare('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC').all(id) as any[]).map((r) => ({ id: String(r.id), data: parseJson(String(r.data)) }));
+    const parts = new Map<string, any[]>();
+    for (const r of db.prepare('SELECT message_id, data FROM part WHERE session_id = ? ORDER BY id ASC').iterate(id)) {
+      const list = parts.get(String(r.message_id)) ?? [];
+      const p = parseJson(String(r.data));
+      if (p) list.push(p);
+      parts.set(String(r.message_id), list);
+    }
+    b = v1Conversation(msgs, parts, cwd);
+  }
+  return finish(b, { cwd, createdAt: toMs(row.time_created), updatedAt: toMs(row.time_updated), title: str(row.title), nativeId: id });
+}
+
+let listing: { file: string; stamp: string; candidates: Candidate[] } | undefined;
+
 export const opencodeImporter: Importer = {
   id: 'opencode',
   label: 'opencode',
@@ -172,37 +222,17 @@ export const opencodeImporter: Importer = {
   async discover(env) {
     const out: Candidate[] = [];
     const file = opencodeDb(env);
-    const seen = new Set<string>();
     if (fs.existsSync(file)) {
-      const db = openDb(file);
-      try {
-        const t = tables(db);
-        if (t.has('session_v2') && t.has('session_message')) {
-          const rows = db
-            .prepare(
-              `SELECT s.id, s.title, s.directory, s.time_created, s.time_archived, s.parent_id,
-                 MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS updated,
-                 SUM(CASE WHEN m.type IN ('user', 'assistant') THEN 1 ELSE 0 END) AS n
-               FROM session_v2 s LEFT JOIN session_message m ON m.session_id = s.id GROUP BY s.id`,
-            )
-            .all() as any[];
-          for (const r of rows) {
-            seen.add(String(r.id));
-            out.push({ ref: `db:v2:${r.id}`, path: file, stamp: String(r.updated), meta: r.parent_id ? null : sessionMeta(r, num(r.n)), extra: { v: 2, id: String(r.id) } });
-          }
-        }
-        if (t.has('session') && t.has('message')) {
-          const rows = db.prepare('SELECT s.id, s.title, s.directory, s.time_created, s.time_updated, s.time_archived, s.parent_id, (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS n FROM session s').all() as any[];
-          for (const r of rows) {
-            if (seen.has(String(r.id))) continue;
-            seen.add(String(r.id));
-            out.push({ ref: `db:v1:${r.id}`, path: file, stamp: String(r.time_updated), meta: r.parent_id ? null : sessionMeta(r, num(r.n)), extra: { v: 1, id: String(r.id) } });
-          }
-        }
-      } finally {
-        db.close();
+      const stamp = databaseStamp(file);
+      if (!listing || listing.file !== file || listing.stamp !== stamp) {
+        const candidates = await readDatabase({ kind: 'opencode-list', file });
+        // A rename or a changed part need not advance the session's own time_updated.
+        for (const cand of candidates) cand.stamp = stamp;
+        listing = { file, stamp, candidates };
       }
+      for (const cand of listing.candidates) out.push(cand);
     }
+    const seen = new Set(out.map((c) => String(c.extra?.id)));
     const storage = path.join(opencodeBase(env), 'storage', 'session');
     for (const f of await walkFiles(storage, (n) => n.endsWith('.json'), { maxDepth: 2 })) {
       const id = path.basename(f.path, '.json');
@@ -219,32 +249,7 @@ export const opencodeImporter: Importer = {
   async load(env, cand) {
     const id = String(cand.extra?.id ?? '');
     const v = Number(cand.extra?.v ?? 0);
-    if (v === 2 || v === 1) {
-      const db = openDb(opencodeDb(env));
-      try {
-        const row = (v === 2 ? db.prepare('SELECT id, title, directory, time_created, time_updated FROM session_v2 WHERE id = ?') : db.prepare('SELECT id, title, directory, time_created, time_updated FROM session WHERE id = ?')).get(id) as any;
-        if (!row) throw new Error('The conversation is no longer in the opencode database.');
-        const cwd = str(row.directory);
-        let b: ConvBuilder;
-        if (v === 2) {
-          const rows = (db.prepare('SELECT type, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC, rowid ASC').all(id) as any[]).map((r) => ({ type: String(r.type), ts: Number(r.time_created), data: parseJson(String(r.data)) }));
-          b = v2Conversation(rows, cwd);
-        } else {
-          const msgs = (db.prepare('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC').all(id) as any[]).map((r) => ({ id: String(r.id), data: parseJson(String(r.data)) }));
-          const parts = new Map<string, any[]>();
-          for (const r of db.prepare('SELECT message_id, data FROM part WHERE session_id = ? ORDER BY id ASC').all(id) as any[]) {
-            const list = parts.get(String(r.message_id)) ?? [];
-            const p = parseJson(String(r.data));
-            if (p) list.push(p);
-            parts.set(String(r.message_id), list);
-          }
-          b = v1Conversation(msgs, parts, cwd);
-        }
-        return finish(b, { cwd, createdAt: toMs(row.time_created), updatedAt: toMs(row.time_updated), title: str(row.title), nativeId: id });
-      } finally {
-        db.close();
-      }
-    }
+    if (v === 2 || v === 1) return readDatabase({ kind: 'opencode-load', file: opencodeDb(env), version: v, id });
     const s = parseJson<any>(await fsp.readFile(cand.path, 'utf8')) ?? {};
     const storage = path.dirname(path.dirname(path.dirname(cand.path)));
     const msgFiles = await walkFiles(path.join(storage, 'message', id), (n) => n.endsWith('.json'), { maxDepth: 0 });

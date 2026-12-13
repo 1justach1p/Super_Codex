@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import path from 'node:path';
 import type { EngineStatus, ID, Item, ModelInfo, Provider, RateLimitInfo, Settings, Thread } from '../../../shared/types.ts';
 import { dataDir } from '../../paths.ts';
 import { enrichModel } from '../../providers/models.ts';
@@ -107,6 +106,7 @@ interface LiveSession {
   started: boolean;
   resumed: boolean;
   closed: boolean;
+  exitError?: string;
   turn?: TurnState;
   idleTimer?: NodeJS.Timeout;
   lastUsed: number;
@@ -147,13 +147,6 @@ function sdkEffort(effort: string | null): SdkEffort | undefined {
 function adaptiveThinking(provider: Provider, modelId: string, known: boolean | undefined): boolean {
   if (known !== undefined) return known;
   return /^(default|opus|sonnet|fable)(\[1m\])?$|claude-(fable|mythos|opus-(5|4-[6-9])|sonnet-(5|4-[6-9])|haiku-5)/i.test(modelId);
-}
-
-function sameDir(a: string | undefined, b: string): boolean {
-  if (!a) return false;
-  const x = path.resolve(a);
-  const y = path.resolve(b);
-  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
 async function userMessage(input: TurnInput, priority?: 'now' | 'next' | 'later'): Promise<SdkUserMessage> {
@@ -240,7 +233,7 @@ export class ClaudeEngine implements Engine {
 
   /** Servers configured in Super Codex, next to the ones Claude Code loads from its own settings. */
   private mcpServers(): NonNullable<SdkOptions['mcpServers']> {
-    const servers = this.runtime.mcp?.exportConfigs('claude-code') ?? [];
+    const servers = (this.runtime.mcp?.exportConfigs('claude-code') ?? []).filter((sv) => !sv.disabledTools?.length);
     return Object.fromEntries(servers.map((sv) => [sv.name, sv.type === 'stdio' ? { type: 'stdio' as const, command: sv.command!, args: sv.args ?? [], env: sv.env } : { type: sv.type, url: sv.url!, headers: sv.headers }]));
   }
 
@@ -251,7 +244,7 @@ export class ClaudeEngine implements Engine {
    */
   private sessionKey(ctx: TurnContext, pKey: string): string {
     const startup = createHash('sha256')
-      .update(JSON.stringify([ctx.settings.customInstructions.trim(), ctx.settings.proxy, this.mcpServers()]))
+      .update(JSON.stringify([ctx.settings.customInstructions.trim(), ctx.settings.proxy, ctx.resolved.provider.proxy, ctx.resolved.provider.headers, this.mcpServers()]))
       .digest('hex')
       .slice(0, 16);
     return `${pKey}|${ctx.cwd}|${startup}`;
@@ -366,6 +359,9 @@ export class ClaudeEngine implements Engine {
     }
     const turn = s.turn;
     const wasClosed = s.closed;
+    const tail = s.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(' | ');
+    const base = failure ? errMessage(failure) : 'Claude Code exited before the turn finished.';
+    s.exitError = tail && !base.includes(tail) ? `${base} (${oneLine(tail, 400)})` : base;
     this.close(s);
     if (!turn || turn.settled) return;
     if (turn.ctx.signal.aborted || (wasClosed && s.stopping)) {
@@ -377,9 +373,7 @@ export class ClaudeEngine implements Engine {
       this.finish(s, turn, turn.waitingResult);
       return;
     }
-    const tail = s.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(' | ');
-    const base = failure ? errMessage(failure) : 'Claude Code exited before the turn finished.';
-    turn.settle({ status: 'failed', error: turn.mapper.lastApiError ? apiErrorMessage(turn.mapper.lastApiError.kind, turn.mapper.lastApiError.text) : tail && !base.includes(tail) ? `${base} (${oneLine(tail, 400)})` : base });
+    turn.settle({ status: 'failed', error: turn.mapper.lastApiError ? apiErrorMessage(turn.mapper.lastApiError.kind, turn.mapper.lastApiError.text) : s.exitError });
   }
 
   private async onMessage(s: LiveSession, msg: SdkMessage): Promise<void> {
@@ -520,7 +514,7 @@ export class ClaudeEngine implements Engine {
       }
 
       if (toolName === 'ExitPlanMode') {
-        if (!thread.planMode && thread.permissionMode === 'readonly') {
+        if (thread.permissionMode === 'readonly') {
           return { behavior: 'deny', message: 'This session is read-only. Present the plan in your reply instead; the user will switch modes if they want it carried out.' };
         }
         const out = await ctx.requestApproval(item, { kind: 'tool', reason: 'Approve this plan and let Claude carry it out?' });
@@ -531,7 +525,8 @@ export class ClaudeEngine implements Engine {
         }
         // Leaving plan mode: continue in the mode the thread is otherwise set to.
         const next = sdkMode({ ...thread, planMode: false });
-        const target: SdkPermissionMode = next === 'bypassPermissions' && !s.allowBypass ? 'acceptEdits' : next === 'plan' ? 'default' : next;
+        if (next === 'plan') return { behavior: 'deny', message: 'This session is read-only.' };
+        const target: SdkPermissionMode = next === 'bypassPermissions' && !s.allowBypass ? 'acceptEdits' : next;
         s.applied.mode = target;
         if (thread.planMode) this.runtime.updateThread(thread.id, { planMode: false });
         await mapper.resumeTool(item);
@@ -643,21 +638,13 @@ export class ClaudeEngine implements Engine {
         this.close(s);
       }
     }
-    const st = (thread.engineState ?? {}) as { claudeSessionId?: string; claudeProviderKey?: string; claudeFork?: boolean; claudeResumeAt?: string; claudeImportTried?: boolean; imported?: { source?: string; nativeId?: string; cwd?: string } };
-    let resume = !forceFresh && st.claudeSessionId && st.claudeProviderKey === pKey ? st.claudeSessionId : undefined;
-    let fork = !!resume && !!st.claudeFork;
-    let resumeAt = fork ? st.claudeResumeAt : undefined;
-    // A conversation imported from Claude Code itself continues as a fork of the original
-    // session (full native context; the original transcript is left untouched). Claude Code
-    // looks sessions up by working folder, so this only applies in the same folder.
-    const imp = st.imported;
-    if (!resume && !forceFresh && !st.claudeSessionId && !st.claudeImportTried && imp?.source === 'claude-code' && imp.nativeId && sameDir(imp.cwd, ctx.cwd)) {
-      const prior = await ctx.priorItems();
-      ctx.setEngineState({ claudeImportTried: true, claudeSeen: prior[prior.length - 1]?.turnId });
-      resume = imp.nativeId;
-      fork = true;
-      resumeAt = undefined;
-    } else if (!resume) {
+    // Imported transcripts are snapshots. Only resume a session this thread has actually
+    // used, never the current tip of the external session the import was copied from.
+    const st = (thread.engineState ?? {}) as { claudeSessionId?: string; claudeProviderKey?: string; claudeFork?: boolean; claudeResumeAt?: string };
+    const resume = !forceFresh && st.claudeSessionId && st.claudeProviderKey === pKey ? st.claudeSessionId : undefined;
+    const fork = !!resume && !!st.claudeFork;
+    const resumeAt = fork ? st.claudeResumeAt : undefined;
+    if (!resume) {
       // A brand-new Claude Code session has seen none of the transcript ('' = nothing yet).
       ctx.setEngineState({ claudeSeen: '', claudeTurnEnds: undefined });
     }
@@ -712,11 +699,16 @@ export class ClaudeEngine implements Engine {
       s.turn = turn;
       s.stopping = false;
       s.lastUsed = Date.now();
-      if (s.sessionId) ctx.setEngineState({ claudeSessionId: s.sessionId, claudeProviderKey: s.providerKey, claudeFork: false, claudeResumeAt: undefined });
       const onAbort = () => void this.stop(s, turn);
       ctx.signal.addEventListener('abort', onAbort, { once: true });
-      s.input.push(message);
-      if (prompt.seen) ctx.setEngineState({ claudeSeen: prompt.seen });
+      // The CLI can exit while prior turns or attachments are being read. In that case
+      // the output pump has already finished and cannot settle a newly allocated turn.
+      if (!s.input.push(message)) {
+        turn.settle({ status: 'failed', error: s.exitError ?? 'Claude Code closed before accepting the message.' });
+      } else {
+        if (s.sessionId) ctx.setEngineState({ claudeSessionId: s.sessionId, claudeProviderKey: s.providerKey, claudeFork: false, claudeResumeAt: undefined });
+        if (prompt.seen) ctx.setEngineState({ claudeSeen: prompt.seen });
+      }
 
       const outcome = await turn.promise;
       ctx.signal.removeEventListener('abort', onAbort);

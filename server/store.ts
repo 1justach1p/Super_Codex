@@ -12,7 +12,8 @@ import type {
   Workspace,
 } from '../shared/types.ts';
 import { dataDir, threadDir } from './paths.ts';
-import { debounce, errMessage, newId, now, readJsonSync, writeFileAtomic, writeFileAtomicSync } from './util.ts';
+import { maskProxy, unmaskProxy } from './proxy-url.ts';
+import { HttpError, debounce, errMessage, newId, now, readJson, readJsonSync, writeFileAtomic, writeFileAtomicSync } from './util.ts';
 import { normalizeGoal } from './goal.ts';
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -40,7 +41,6 @@ export const DEFAULT_SETTINGS: Settings = {
   fontFamily: '',
   codeFontFamily: '',
   proseFontFamily: '',
-  desktop: { controls: 'mac', closeToTray: false },
   voice: { providerId: null, model: '' },
   worktrees: { root: '', keep: 15, autoDelete: true },
 };
@@ -82,6 +82,7 @@ export class EventBus {
 interface ThreadLog {
   items: Item[];
   index: Map<ID, number>;
+  needsNewline?: boolean;
   /** Number of lines currently in the file; used to decide when to compact it. */
   lines: number;
   chain: Promise<void>;
@@ -105,6 +106,7 @@ export class Store {
   readonly threads = new Map<ID, Thread>();
   private logs = new Map<ID, ThreadLog>();
   private dirtyThreads = new Set<ID>();
+  private loaded = false;
   /**
    * Threads deleted while this process runs. Work still unwinding for one (a turn that was
    * stopped, a write already queued) must not bring its files or its record back. Ids are
@@ -114,9 +116,10 @@ export class Store {
 
   private saveState = debounce(() => this.writeState(), 250);
   private saveThreads = debounce(() => this.writeThreads(), 400);
-  private saveSettingsDebounced = debounce(() => writeFileAtomic(dataDir('settings.json'), JSON.stringify(this.settings, null, 2)), 150);
+  private saveSettingsDebounced = debounce(() => writeFileAtomic(dataDir('settings.json'), JSON.stringify(this.settings, null, 2), 0o600), 150);
 
   load(): void {
+    this.loaded = false;
     const s = readJsonSync<Partial<Settings>>(dataDir('settings.json'), {});
     this.settings = mergeSettings(DEFAULT_SETTINGS, s);
 
@@ -125,14 +128,16 @@ export class Store {
     for (const se of state.sessions ?? []) this.sessions.set(se.id, se);
 
     const tdir = dataDir('threads');
-    let entries: string[] = [];
+    let entries: fs.Dirent[] = [];
     try {
-      entries = fs.readdirSync(tdir);
-    } catch {
-      /* first run */
+      entries = fs.readdirSync(tdir, { withFileTypes: true });
+    } catch (e) {
+      // An unreadable index is not an empty one: pruning would unlink every session's threads.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
-    for (const id of entries) {
-      const meta = readJsonSync<Thread | null>(path.join(tdir, id, 'thread.json'), null);
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const meta = readJsonSync<Thread | null>(path.join(tdir, entry.name, 'thread.json'), null);
       if (!meta || !meta.id) continue;
       meta.stats = { ...emptyStats(), ...(meta.stats ?? {}) };
       meta.queued ??= [];
@@ -161,6 +166,7 @@ export class Store {
       if (se.activeThreadId && !this.threads.has(se.activeThreadId)) se.activeThreadId = se.threadIds[0];
     }
     for (const [id, se] of this.sessions) if (!this.workspaces.has(se.workspaceId)) this.sessions.delete(id);
+    this.loaded = true;
     if (this.dirtyThreads.size) this.saveThreads();
   }
 
@@ -168,7 +174,8 @@ export class Store {
   private markInterruptedSync(threadId: ID): void {
     const file = path.join(threadDir(threadId), 'items.jsonl');
     try {
-      const items = foldLog(fs.readFileSync(file, 'utf8')).items;
+      const text = fs.readFileSync(file, 'utf8');
+      const items = foldLog(text).items;
       const last = items[items.length - 1];
       if (!last || last.type === 'turn_end') return;
       const fixes: Item[] = [];
@@ -179,19 +186,32 @@ export class Store {
         }
       }
       fixes.push({ id: newId('it'), threadId, turnId: last.turnId, ts: now(), type: 'turn_end', status: 'interrupted', durationMs: 0 });
-      fs.appendFileSync(file, fixes.map((i) => JSON.stringify(i)).join('\n') + '\n');
-    } catch {
-      /* no transcript yet */
+      fs.appendFileSync(file, (text.endsWith('\n') ? '' : '\n') + fixes.map((i) => JSON.stringify(i)).join('\n') + '\n');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
   }
 
   // ─────────── settings ───────────
 
+  publicSettings(): Settings {
+    const { proxy } = this.settings;
+    return { ...this.settings, proxy: { mode: proxy.mode, url: maskProxy(proxy.url) } };
+  }
+
   updateSettings(patch: Partial<Settings>): Settings {
+    if (patch.proxy !== undefined) {
+      const proxy = patch.proxy;
+      if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy) || (proxy.mode !== undefined && !['env', 'none', 'custom'].includes(proxy.mode))) {
+        throw new HttpError(400, 'Invalid proxy settings');
+      }
+      if (proxy.url !== undefined) patch = { ...patch, proxy: { ...proxy, url: unmaskProxy(proxy.url, this.settings.proxy.url) } };
+    }
     this.settings = mergeSettings(this.settings, patch);
     this.saveSettingsDebounced();
-    this.bus.emit({ t: 'settings', settings: this.settings });
-    return this.settings;
+    const settings = this.publicSettings();
+    this.bus.emit({ t: 'settings', settings });
+    return settings;
   }
 
   // ─────────── workspaces ───────────
@@ -313,20 +333,24 @@ export class Store {
     if (log) return log;
     if (this.deleted.has(threadId)) return { items: [], index: new Map(), lines: 0, chain: Promise.resolve() };
     const folded = foldLog(text);
-    log = { items: folded.items, index: new Map(folded.items.map((it, i) => [it.id, i])), lines: folded.lines, chain: Promise.resolve() };
+    log = { needsNewline: !!text && !text.endsWith('\n'), items: folded.items, index: new Map(folded.items.map((it, i) => [it.id, i])), lines: folded.lines, chain: Promise.resolve() };
     this.logs.set(threadId, log);
     // Rewrite logs that have accumulated many superseded lines.
-    if (folded.lines > folded.items.length * 3 + 50) this.compactLog(threadId, log);
+    if (folded.lines > folded.items.length * 3 + 50) void this.compactLog(threadId, log);
     return log;
   }
 
-  private compactLog(threadId: ID, log: ThreadLog): void {
-    log.chain = log.chain.then(async () => {
+  private compactLog(threadId: ID, log: ThreadLog): Promise<void> {
+    const write = log.chain.then(async () => {
       if (this.deleted.has(threadId)) return;
       const body = log.items.map((i) => JSON.stringify(i)).join('\n') + (log.items.length ? '\n' : '');
       await writeFileAtomic(path.join(threadDir(threadId), 'items.jsonl'), body);
       log.lines = log.items.length;
+      log.needsNewline = false;
     });
+    // Explicit replacements need the error, but the next append must not inherit it.
+    log.chain = write.catch((e) => console.error('[store] compact failed', errMessage(e)));
+    return write;
   }
 
   async getItems(threadId: ID): Promise<Item[]> {
@@ -397,10 +421,17 @@ export class Store {
   /** Replace a whole transcript (used by fork and by engines that rebuild history). */
   async replaceItems(threadId: ID, items: Item[]): Promise<void> {
     if (this.deleted.has(threadId)) return;
-    const log: ThreadLog = { items, index: new Map(items.map((it, i) => [it.id, i])), lines: items.length, chain: Promise.resolve() };
+    const previous = this.logs.get(threadId);
+    const log: ThreadLog = { items, index: new Map(items.map((it, i) => [it.id, i])), lines: items.length, chain: previous?.chain ?? Promise.resolve(), needsNewline: true };
     this.logs.set(threadId, log);
-    this.compactLog(threadId, log);
-    await log.chain;
+    const write = this.compactLog(threadId, log);
+    const tail = log.chain;
+    try { await write; }
+    catch (e) {
+      // The old file still exists. Reload it on demand if no newer write has arrived.
+      if (this.logs.get(threadId) === log && log.chain === tail) this.logs.delete(threadId);
+      throw e;
+    }
   }
 
   private appendLine(threadId: ID, log: ThreadLog, line: string): void {
@@ -410,19 +441,19 @@ export class Store {
         if (this.deleted.has(threadId)) return;
         const dir = threadDir(threadId);
         await fsp.mkdir(dir, { recursive: true });
-        await fsp.appendFile(path.join(dir, 'items.jsonl'), line + '\n');
+        await fsp.appendFile(path.join(dir, 'items.jsonl'), (log.needsNewline ? '\n' : '') + line + '\n');
+        log.needsNewline = false;
       })
-      .catch((e) => console.error('[store] append failed', errMessage(e)));
+      .catch((e) => {
+        log.needsNewline = true; // the failed write may have put only part of the line on disk
+        console.error('[store] append failed', errMessage(e));
+      });
   }
 
   // ─────────── per-thread side files (model history, snapshots…) ───────────
 
-  async readThreadFile<T>(threadId: ID, name: string, fallback: T): Promise<T> {
-    try {
-      return JSON.parse(await fsp.readFile(path.join(threadDir(threadId), name), 'utf8')) as T;
-    } catch {
-      return fallback;
-    }
+  readThreadFile<T>(threadId: ID, name: string, fallback: T): Promise<T> {
+    return readJson(path.join(threadDir(threadId), name), fallback);
   }
 
   async writeThreadFile(threadId: ID, name: string, value: unknown): Promise<void> {
@@ -438,7 +469,14 @@ export class Store {
 
   // ─────────── persistence ───────────
 
+  /** Persist a recovery checkpoint before a worktree is touched on disk. */
+  async checkpointWorkspace(ws: Workspace): Promise<void> {
+    this.putWorkspace(ws);
+    await this.saveState.flush();
+  }
+
   private async writeState(): Promise<void> {
+    if (!this.loaded) throw new Error('Cannot save state before a successful load');
     await writeFileAtomic(
       dataDir('state.json'),
       JSON.stringify({ workspaces: [...this.workspaces.values()], sessions: [...this.sessions.values()] }, null, 1),
@@ -452,20 +490,31 @@ export class Store {
       ids.map(async (id) => {
         const th = this.threads.get(id);
         if (!th || this.deleted.has(id)) return;
-        await writeFileAtomic(path.join(threadDir(id), 'thread.json'), JSON.stringify(th));
-        await this.dropIfDeleted(id);
+        try {
+          await writeFileAtomic(path.join(threadDir(id), 'thread.json'), JSON.stringify(th));
+          await this.dropIfDeleted(id);
+        } catch (e) {
+          if (!this.deleted.has(id)) {
+            this.dirtyThreads.add(id);
+            this.saveThreads();
+          }
+          console.error('[store] thread save failed', errMessage(e));
+        }
       }),
     );
   }
 
   /** Flush everything; called on shutdown. */
   async flush(): Promise<void> {
-    await Promise.all([this.saveState.flush(), this.saveThreads.flush(), this.saveSettingsDebounced.flush()]);
+    // A failed settings write must not let shutdown race a pending transcript or metadata write.
+    const saves = await Promise.allSettled([this.saveState.flush(), this.saveThreads.flush(), this.saveSettingsDebounced.flush()]);
     await Promise.all([...this.logs.values()].map((l) => l.chain));
+    for (const save of saves) if (save.status === 'rejected') throw save.reason;
   }
 
   /** Last-resort synchronous flush (process exit handlers cannot await). */
   flushSync(): void {
+    if (!this.loaded) return; // a failed load must never replace the original state with defaults
     try {
       writeFileAtomicSync(dataDir('state.json'), JSON.stringify({ workspaces: [...this.workspaces.values()], sessions: [...this.sessions.values()] }, null, 1));
       for (const id of this.dirtyThreads) {
@@ -512,7 +561,7 @@ function foldLog(text: string): { items: Item[]; lines: number } {
 function mergeSettings(base: Settings, patch: Partial<Settings>): Settings {
   const out = structuredClone(base) as unknown as Record<string, unknown>;
   for (const [k, v] of Object.entries(patch ?? {})) {
-    if (v === undefined || !(k in DEFAULT_SETTINGS)) continue;
+    if (v === undefined || !Object.hasOwn(DEFAULT_SETTINGS, k)) continue;
     const cur = out[k];
     if (v && typeof v === 'object' && !Array.isArray(v) && cur && typeof cur === 'object' && !('providerId' in (v as object))) {
       out[k] = { ...(cur as object), ...(v as object) };

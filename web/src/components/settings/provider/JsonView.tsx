@@ -3,7 +3,7 @@
 // The provider as editable JSON (CC Switch's JSON editor idea): the draft without its key,
 // validated field by field on "Apply", which updates the form (saving stays with the form).
 import { CircleAlert, Undo2 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useT } from '../../../i18n/index.ts';
 import { toast } from '../../../store.ts';
 import { Button } from '../../../ui.tsx';
@@ -11,17 +11,12 @@ import { cx } from '../../../util.ts';
 import type { Draft } from './draft.ts';
 import { fromJson, toJson } from './draft.ts';
 
-export function JsonView({ draft, onApply }: { draft: Draft; onApply: (d: Draft) => void }) {
+export function JsonView({ draft, pending, onEdit, onApply }: { draft: Draft; pending: string | null; onEdit: (text: string | null) => void; onApply: (d: Draft) => void }) {
   const t = useT();
   const text = useMemo(() => JSON.stringify(toJson(draft), null, 2), [draft]);
-  const [local, setLocal] = useState(text);
+  const local = pending ?? text;
   const [error, setError] = useState<string | null>(null);
-  const edited = useRef(false);
-  // Follow the form while the JSON has not been touched.
-  useEffect(() => {
-    if (!edited.current) setLocal(text);
-  }, [text]);
-  const changed = local !== text;
+  const changed = pending !== null;
   const apply = () => {
     const r = fromJson(local, draft, t);
     if ('error' in r) {
@@ -29,7 +24,7 @@ export function JsonView({ draft, onApply }: { draft: Draft; onApply: (d: Draft)
       return;
     }
     setError(null);
-    edited.current = false;
+    onEdit(null);
     onApply(r.draft);
     toast(t('pv.json.applied'), 'success');
   };
@@ -37,6 +32,7 @@ export function JsonView({ draft, onApply }: { draft: Draft; onApply: (d: Draft)
     <div className="pv-json">
       <div className="hint">{t('pv.json.desc')}</div>
       <textarea
+        id="pv-json"
         className={cx('textarea mono pv-json-text', error && 'invalid')}
         value={local}
         spellCheck={false}
@@ -46,12 +42,11 @@ export function JsonView({ draft, onApply }: { draft: Draft; onApply: (d: Draft)
         aria-label={t('pv.json.title')}
         aria-invalid={!!error}
         onChange={(e) => {
-          edited.current = true;
-          setLocal(e.target.value);
+          onEdit(e.target.value === text ? null : e.target.value);
           if (error) setError(null);
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+          if (changed && e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             apply();
           }
@@ -70,8 +65,7 @@ export function JsonView({ draft, onApply }: { draft: Draft; onApply: (d: Draft)
           icon={Undo2}
           disabled={!changed}
           onClick={() => {
-            edited.current = false;
-            setLocal(text);
+            onEdit(null);
             setError(null);
           }}
         >

@@ -1,13 +1,11 @@
 import type { ServerResponse } from 'node:http';
 import type { ImportSessionsRequest } from '../../shared/import-types.ts';
-import { readBody } from '../http.ts';
 import type { Router } from '../http.ts';
 import type { Runtime } from '../runtime.ts';
 import { HttpError } from '../util.ts';
 import { ImportService } from './service.ts';
 import type { ImportEnv } from './types.ts';
-
-const MAX_UPLOAD = 200 * 1024 * 1024;
+import { MAX_UPLOAD } from './upload.ts';
 
 /** Aborted when the client goes away before its answer is sent (it stopped the import or closed the dialog). */
 function clientGone(res: ServerResponse): AbortSignal {
@@ -40,9 +38,10 @@ export function registerImportRoutes(r: Router, deps: { runtime: Runtime; env?: 
     async (c) => {
       const name = String(c.query.get('name') ?? 'conversation').slice(0, 300);
       const signal = clientGone(c.res);
-      const buf = await readBody(c.req, MAX_UPLOAD);
-      if (!buf.length) throw new HttpError(400, 'The file is empty');
-      return svc.importFile(name, buf, { workspaceId: c.query.get('workspaceId') || undefined, duplicate: c.query.get('duplicate') === '1' || c.query.get('duplicate') === 'true', signal });
+      if (Number(c.req.headers['content-length']) > MAX_UPLOAD) throw new HttpError(413, 'Request body too large');
+      // Leave the socket open for the 413 response if a chunked body exceeds the limit.
+      const body = c.req.iterator({ destroyOnReturn: false });
+      return svc.importFile(name, body, { workspaceId: c.query.get('workspaceId') || undefined, duplicate: c.query.get('duplicate') === '1' || c.query.get('duplicate') === 'true', signal });
     },
     { raw: true },
   );

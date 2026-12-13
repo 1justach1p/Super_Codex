@@ -26,10 +26,10 @@ const FOREIGN_CALL_SIGNATURE = 'context_engineering_is_the_way_to_go';
 
 /** "34.074824224s", "60s", "900ms" → milliseconds. */
 function durationMs(v: unknown): number | undefined {
-  if (typeof v !== 'string') return undefined;
+  if (typeof v !== 'string' || !/^\d+(?:\.\d+)?m?s$/.test(v)) return undefined;
   const n = Number.parseFloat(v);
-  if (!Number.isFinite(n) || n < 0) return undefined;
-  return v.endsWith('ms') ? n : v.endsWith('s') ? n * 1000 : undefined;
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.ceil(v.endsWith('ms') ? n : n * 1000);
 }
 
 /** A wait the service asks for beyond this is not a pause, it is being locked out (Gemini CLI: five minutes). */
@@ -79,8 +79,17 @@ async function googleError(res: Response): Promise<ProviderError> {
 /** `$.a.b[0]['c d']` → ['a', 'b', 0, 'c d'] */
 function pathOf(jsonPath: string): (string | number)[] {
   const out: (string | number)[] = [];
-  const re = /\.([^.[\]]+)|\[(\d+)\]|\[['"]([^'"]*)['"]\]/g;
-  for (let m = re.exec(jsonPath); m; m = re.exec(jsonPath)) out.push(m[2] !== undefined ? Number(m[2]) : (m[1] ?? m[3]));
+  if (!jsonPath.startsWith('$')) return [];
+  // Consume the entire path: skipping an unsupported component writes to a different key.
+  const re = /\.([^.[\]]+)|\[(\d+)\]|\['([^']*)'\]|\["([^"]*)"\]/y;
+  re.lastIndex = 1;
+  while (re.lastIndex < jsonPath.length) {
+    const m = re.exec(jsonPath);
+    if (!m || out.length >= 128) return [];
+    const key = m[2] !== undefined ? Number(m[2]) : (m[1] ?? m[3] ?? m[4]);
+    if (typeof key === 'number' ? !Number.isSafeInteger(key) || key > 100_000 : ['__proto__', 'prototype', 'constructor'].includes(key)) return [];
+    out.push(key);
+  }
   return out;
 }
 
@@ -88,20 +97,25 @@ function pathOf(jsonPath: string): (string | number)[] {
  * One piece of a streamed argument (Gemini 3): `{ jsonPath: "$.location", stringValue: "Bos" }`.
  * Strings arrive in several pieces that are joined; numbers, booleans and nulls arrive whole.
  */
-export function applyPartialArg(args: Record<string, unknown>, piece: any): void {
+export function applyPartialArg(args: Record<string, unknown>, piece: any): boolean {
   const path = pathOf(String(piece?.jsonPath ?? ''));
-  if (!path.length) return;
+  if (!path.length || typeof path[0] === 'number') return false;
   let at: any = args;
   for (let i = 0; i < path.length - 1; i++) {
     const key = path[i];
-    if (at[key] === undefined || at[key] === null || typeof at[key] !== 'object') at[key] = typeof path[i + 1] === 'number' ? [] : {};
+    const array = typeof path[i + 1] === 'number';
+    if (!Object.hasOwn(at, key)) at[key] = array ? [] : {};
+    else if (!at[key] || typeof at[key] !== 'object' || Array.isArray(at[key]) !== array) return false;
     at = at[key];
   }
   const last = path[path.length - 1];
-  if (typeof piece.stringValue === 'string') at[last] = (typeof at[last] === 'string' ? at[last] : '') + piece.stringValue;
-  else if (piece.numberValue !== undefined) at[last] = Number(piece.numberValue);
-  else if (piece.boolValue !== undefined) at[last] = !!piece.boolValue;
-  else if ('nullValue' in piece) at[last] = null;
+  if (Object.hasOwn(at, last) && !(typeof piece.stringValue === 'string' && typeof at[last] === 'string')) return false;
+  if (typeof piece.stringValue === 'string') at[last] = (Object.hasOwn(at, last) ? at[last] : '') + piece.stringValue;
+  else if (Number.isFinite(piece.numberValue)) at[last] = piece.numberValue;
+  else if (typeof piece.boolValue === 'boolean') at[last] = piece.boolValue;
+  else if (Object.hasOwn(piece, 'nullValue')) at[last] = null;
+  else return false;
+  return true;
 }
 
 function apiRoot(provider: Provider): string {
@@ -116,9 +130,9 @@ function isOfficial(provider: Provider): boolean {
   }
 }
 
-function headers(provider: Provider): Record<string, string> {
+function headers(provider: Provider, stream = false): Record<string, string> {
   const key = requireKey(provider);
-  return providerHeaders(provider, { 'content-type': 'application/json', 'x-goog-api-key': key });
+  return providerHeaders(provider, { 'content-type': 'application/json', 'x-goog-api-key': key, ...(stream ? { accept: 'text/event-stream' } : {}) });
 }
 
 function quotaProjectHeaders(access: OfficialAccess): Record<string, string> {
@@ -222,7 +236,7 @@ async function* streamInteractions(req: ModelRequest, q: Quirks, sent: { body?: 
 
   const res = await httpRequest({
     url: requestUrl(req.provider, `${apiRoot(req.provider)}/interactions`),
-    headers: { ...headers(req.provider), accept: 'text/event-stream' },
+    headers: headers(req.provider, true),
     body,
     signal: req.signal,
     dispatcher: dispatcherFor(req.settings, req.provider),
@@ -341,6 +355,9 @@ async function* streamInteractions(req: ModelRequest, q: Quirks, sent: { body?: 
     }
   }
 
+  if (!completed || (status && !['completed', 'requires_action', 'incomplete'].includes(status))) {
+    throw new ProviderError('STREAM', 'The interaction ended before the model finished.');
+  }
   const parts: AssistantPart[] = [];
   for (const st of steps) {
     if (!st) continue;
@@ -361,13 +378,12 @@ async function* streamInteractions(req: ModelRequest, q: Quirks, sent: { body?: 
       parts.push({ t: 'opaque', data: { api: 'interactions', step: st.raw } });
     }
   }
-  if (!completed && !parts.length) throw new ProviderError('STREAM', 'The response stream ended before the model produced anything.');
   if (usage) {
     const input = usage.total_input_tokens ?? 0;
     const output = (usage.total_output_tokens ?? 0) + (usage.total_thought_tokens ?? 0);
     yield { type: 'usage', usage: { inputTokens: input, outputTokens: output, cachedTokens: usage.total_cached_tokens ?? 0, reasoningTokens: usage.total_thought_tokens ?? 0, contextTokens: input + output } };
   }
-  const stop: StopReason = parts.some((p) => p.t === 'tool_call') ? 'tool_calls' : status === 'incomplete' ? 'max_tokens' : 'end';
+  const stop: StopReason = status === 'incomplete' ? 'max_tokens' : parts.some((p) => p.t === 'tool_call') ? 'tool_calls' : 'end';
   yield { type: 'done', stop, message: { role: 'assistant', parts, origin: { protocol: 'gemini', providerId: req.provider.id, model: req.model.id } } };
 }
 
@@ -484,10 +500,9 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, sent: { body?: unkn
   if (Object.keys(gen).length) body.generationConfig = gen;
 
   const endpoint = `/models/${encodeURIComponent(id)}:streamGenerateContent?alt=sse`;
-  const authHeaders = access ? { ...quotaProjectHeaders(access), 'content-type': 'application/json' } : headers(req.provider);
   const request = {
     url: access ? `${GEMINI_DEVELOPER_API}${endpoint}` : requestUrl(req.provider, `${apiRoot(req.provider)}${endpoint}`),
-    headers: { ...authHeaders, accept: 'text/event-stream' },
+    headers: access ? { ...quotaProjectHeaders(access), 'content-type': 'application/json', accept: 'text/event-stream' } : headers(req.provider, true),
     body,
     signal: req.signal,
     dispatcher: dispatcherFor(req.settings, req.provider),
@@ -511,6 +526,7 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, sent: { body?: unkn
   };
   /** A call whose arguments are still arriving in pieces. */
   let open: { id: string; name: string; args: Record<string, unknown>; signature?: string; wireCallId?: string } | undefined;
+  const unfinished = new Set<string>();
   /** The call is complete: tell the transcript its arguments and keep it. */
   const close = (): StreamEvent[] => {
     if (!open) return [];
@@ -524,7 +540,10 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, sent: { body?: unkn
   for await (const msg of sseEvents(res, { signal: req.signal, redactTrace: access && redactOfficialToken(access) })) {
     if (!msg.data || msg.data === '[DONE]') continue;
     const ev = safeJsonParse<any>(msg.data);
-    if (!ev) continue;
+    if (!ev) {
+      if (open) throw new ProviderError('STREAM', 'Invalid data inside a streamed tool call.');
+      continue;
+    }
     if (ev.error) throw new ProviderError(ev.error.code === 429 ? 'RATE_LIMIT' : 'SERVER', ev.error.message ?? 'Gemini stream error');
     sawAny = true;
     if (ev.usageMetadata) usage = ev.usageMetadata;
@@ -541,22 +560,24 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, sent: { body?: unkn
         const fc = p.functionCall;
         // Gemini 3 can send a call in pieces: its name (`willContinue`), then pieces of each
         // argument (`partialArgs`), then an empty marker. Seen in recorded API output.
-        if (!fc.name) {
-          if (open) {
-            if (access && fc.id) open.wireCallId ??= fc.id;
-            for (const piece of Array.isArray(fc.partialArgs) ? fc.partialArgs : []) applyPartialArg(open.args, piece);
-            if (!fc.willContinue) yield* close();
-          }
-          continue;
+        if (fc.name) {
+          if (open) throw new ProviderError('STREAM', 'The next call started before the previous one finished.');
+          flushText();
+          const id = fc.id || `call_${Date.now().toString(36)}_${n++}`;
+          if (fc.args != null && (typeof fc.args !== 'object' || Array.isArray(fc.args))) throw new ProviderError('STREAM', 'Invalid Gemini tool arguments.');
+          open = { id, name: fc.name, args: { ...fc.args }, signature: p.thoughtSignature, wireCallId: fc.id };
+          yield { type: 'tool_start', id, name: fc.name };
+        } else if (!open || (fc.id && open.wireCallId && fc.id !== open.wireCallId)) {
+          throw new ProviderError('STREAM', 'Unexpected Gemini tool call continuation.');
         }
-        yield* close();
-        flushText();
-        const id_ = fc.id || `call_${Date.now().toString(36)}_${n++}`;
-        const args = { ...((fc.args ?? {}) as Record<string, unknown>) };
-        yield { type: 'tool_start', id: id_, name: fc.name };
-        open = { id: id_, name: fc.name, args, signature: p.thoughtSignature, wireCallId: access ? fc.id : undefined };
-        for (const piece of Array.isArray(fc.partialArgs) ? fc.partialArgs : []) applyPartialArg(args, piece);
-        if (!fc.willContinue) yield* close();
+        open.wireCallId ??= fc.id;
+        if (fc.partialArgs != null && !Array.isArray(fc.partialArgs)) throw new ProviderError('STREAM', 'Invalid Gemini argument fragments.');
+        for (const piece of fc.partialArgs ?? []) {
+          if (!applyPartialArg(open.args, piece)) throw new ProviderError('STREAM', 'Invalid Gemini argument fragment.');
+          if (piece.willContinue) unfinished.add(piece.jsonPath);
+          else unfinished.delete(piece.jsonPath);
+        }
+        if (!fc.willContinue && !unfinished.size) yield* close();
       } else if (typeof p.text === 'string') {
         if (p.thought) {
           reasoning += p.text;
@@ -572,27 +593,25 @@ async function* streamGenerate(req: ModelRequest, q: Quirks, sent: { body?: unkn
     }
     if (cand.finishReason) finish = cand.finishReason;
   }
-  // A call that never got its closing marker is complete as far as it came — unless the output
-  // limit cut it off: then its arguments may be truncated mid-value and it must not run.
-  const cutOff = !!open && finish === 'MAX_TOKENS';
+  // Even apparently valid JSON can be a prefix of a longer write. Only an explicitly
+  // stopped/filtered response can carry a partial call, which the engine will not run.
+  const filtered = !!finish && /SAFETY|RECITATION|BLOCKLIST|PROHIBITED|SPII/.test(finish);
+  if (open && finish !== 'MAX_TOKENS' && !filtered) throw new ProviderError('STREAM', 'The response ended inside a tool call.');
   yield* close();
   flushText();
   if (reasoning) parts.unshift({ t: 'reasoning', text: reasoning });
   if (!sawAny) throw new ProviderError('STREAM', 'The response stream ended before the model produced anything.');
-  // What counts as a broken answer is what Gemini CLI counts as one (its geminiChat.ts): with a
-  // usable tool call in it, an answer is good whatever it ends with; without one, a call the
-  // model garbled, or (from Google itself) a stream that just stops, is asked for again.
   const called = parts.some((p) => p.t === 'tool_call');
-  if (!called && (finish === 'MALFORMED_FUNCTION_CALL' || finish === 'UNEXPECTED_TOOL_CALL')) throw new ProviderError('SERVER', `Gemini produced an invalid tool call (${finish}).`);
-  if (!called && !finish && (access || isOfficial(req.provider)) && parts.some((p) => p.t === 'text')) throw new ProviderError('STREAM', 'The response ended without a finish reason.');
+  if (finish === 'MALFORMED_FUNCTION_CALL' || finish === 'UNEXPECTED_TOOL_CALL') throw new ProviderError('SERVER', `Gemini produced an invalid tool call (${finish}).`);
+  if (!finish && (called || ((access || isOfficial(req.provider)) && parts.some((p) => p.t === 'text')))) throw new ProviderError('STREAM', 'The response ended without a finish reason.');
+  if (called && finish !== 'STOP' && finish !== 'MAX_TOKENS' && !filtered) throw new ProviderError('STREAM', `Unexpected Gemini tool call finish reason: ${finish}.`);
 
   if (usage) {
     const input = usage.promptTokenCount ?? 0;
     const output = (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0);
     yield { type: 'usage', usage: { inputTokens: input, outputTokens: output, cachedTokens: usage.cachedContentTokenCount ?? 0, reasoningTokens: usage.thoughtsTokenCount ?? 0, contextTokens: input + output } };
   }
-  const hasCalls = parts.some((p) => p.t === 'tool_call');
-  const stop: StopReason = hasCalls && !cutOff ? 'tool_calls' : finish === 'MAX_TOKENS' ? 'max_tokens' : finish && /SAFETY|RECITATION|BLOCKLIST|PROHIBITED|SPII/.test(finish) ? 'filtered' : 'end';
+  const stop: StopReason = finish === 'MAX_TOKENS' ? 'max_tokens' : filtered ? 'filtered' : called ? 'tool_calls' : 'end';
   yield { type: 'done', stop, detail: stop === 'filtered' ? finish : undefined, message: { role: 'assistant', parts, origin: { protocol: 'gemini', providerId: req.provider.id, model: req.model.id } } };
 }
 

@@ -106,7 +106,7 @@ export async function readFile(root: string, rel: string): Promise<FileContent> 
   } catch {
     throw new HttpError(404, 'File not found');
   }
-  if (st.isDirectory()) throw new HttpError(400, 'Path is a directory');
+  if (!st.isFile()) throw new HttpError(400, st.isDirectory() ? 'Path is a directory' : 'Not a regular file');
   const base = { path: toPosix(path.relative(root, abs)), size: st.size, mtime: st.mtimeMs };
   const ext = path.extname(abs).toLowerCase();
   if (IMAGE_EXT[ext] && ext !== '.svg') return { ...base, kind: 'image', mediaType: IMAGE_EXT[ext] };
@@ -118,14 +118,18 @@ export async function readFile(root: string, rel: string): Promise<FileContent> 
 
 export async function writeFile(root: string, rel: string, content: string, expectedMtime?: number): Promise<{ mtime: number }> {
   const abs = inWorkspace(root, rel);
-  if (expectedMtime) {
-    const st = await fsp.stat(abs).catch(() => null);
-    // Refuse to clobber a file the agent (or another editor) changed in the meantime.
-    if (st && Math.abs(st.mtimeMs - expectedMtime) > 2) throw new HttpError(409, 'The file changed on disk since it was opened', 'CONFLICT');
+  const st = await fsp.stat(abs).catch((e) => {
+    if (e.code !== 'ENOENT') throw e;
+    return null;
+  });
+  // Check the type before the encoding probe: opening a FIFO can block indefinitely.
+  if (st && !st.isFile()) throw new HttpError(400, 'Not a regular file');
+  if (expectedMtime !== undefined && (!st || Math.abs(st.mtimeMs - expectedMtime) > 2)) {
+    throw new HttpError(409, 'The file changed on disk since it was opened', 'CONFLICT');
   }
   // A file in another encoding was read with replacement characters: writing that text back as
   // UTF-8 would destroy every character that is not ASCII.
-  const current = await fsp.readFile(abs).catch(() => null);
+  const current = st ? await fsp.readFile(abs) : null;
   if (current && !isUtf8(current)) throw new HttpError(415, 'This file is not UTF-8 text; saving it here would corrupt it.', 'NOT_UTF8');
   await fsp.mkdir(path.dirname(abs), { recursive: true });
   await fsp.writeFile(abs, content, 'utf8');

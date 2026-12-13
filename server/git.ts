@@ -35,14 +35,17 @@ export function git(cwd: string, args: string[], opts: { input?: string | Buffer
       if (err.length < 20_000) err += d.toString('utf8');
     });
     const timer = setTimeout(() => proc.kill(), opts.timeoutMs ?? 30_000);
+    // Git can exit before reading its input (a rejected patch, for example). Its exit
+    // status and stderr report that failure; a closed pipe must not bring down the server.
+    proc.stdin.on('error', () => {});
     proc.on('error', (e) => {
       clearTimeout(timer);
-      resolve({ code: 127, out: '', buf: Buffer.alloc(0), err: e.message });
+      resolve({ code: (e as NodeJS.ErrnoException).code === 'ENOENT' && fs.existsSync(cwd) ? 127 : 126, out: '', buf: Buffer.alloc(0), err: e.message });
     });
     proc.on('close', (code) => {
       clearTimeout(timer);
       const buf = Buffer.concat(out);
-      resolve({ code, out: buf.toString('utf8'), buf, err });
+      resolve({ code: size > max ? 1 : code, out: buf.toString('utf8'), buf, err: size > max ? 'Git output too large' : err });
     });
     if (opts.input !== undefined) proc.stdin.end(opts.input);
     else proc.stdin.end();
@@ -60,7 +63,7 @@ export async function repoRoot(dir: string): Promise<string | null> {
     const r = await git(dir, ['rev-parse', '--show-toplevel'], { timeoutMs: 8000 });
     if (r.code === 0 && r.out.trim()) root = path.resolve(r.out.trim());
   }
-  rootCache.set(dir, { at: Date.now(), root });
+  if (root) rootCache.set(dir, { at: Date.now(), root });
   return root;
 }
 
@@ -86,7 +89,9 @@ export async function status(dir: string): Promise<GitStatus> {
     git(root, ['diff', '--numstat', '-z']),
     git(root, ['diff', '--cached', '--numstat', '-z']),
   ]);
-  const out: GitStatus = { isRepo: true, root, files: [], added: 0, removed: 0 };
+  if (st.code !== 0) throw new HttpError(500, st.err.trim() || 'git status failed');
+  const [physicalRoot, physicalDir] = await Promise.all([fsp.realpath(root), fsp.realpath(dir)]);
+  const out: GitStatus = { isRepo: true, root, workspacePrefix: toPosix(path.relative(physicalRoot, physicalDir)), files: [], added: 0, removed: 0 };
   const counts = new Map<string, { added: number; removed: number; binary: boolean }>();
   const readNumstat = (text: string) => {
     const parts = text.split('\0');
@@ -172,7 +177,7 @@ export async function diffFile(dir: string, file: string, opts: { staged?: boole
   if (!root) throw new HttpError(400, 'Not a git repository');
   const rel = repoPath(root, file);
   const from = opts.from ? repoPath(root, opts.from) : undefined;
-  const tracked = await git(root, ['ls-files', '--error-unmatch', '--', rel]);
+  const tracked = await git(root, ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', rel]);
   if (tracked.code !== 0) {
     // Untracked: show the whole file as added.
     const r = await git(root, ['diff', '--no-index', '--', process.platform === 'win32' ? 'NUL' : '/dev/null', rel]);
@@ -183,7 +188,7 @@ export async function diffFile(dir: string, file: string, opts: { staged?: boole
   // A rename is one change: both paths, with rename detection (alone, the new one is all added).
   const paths = from && from !== rel ? [from, rel] : [rel];
   if (paths.length > 1) args.push('-M');
-  return (await git(root, [...args, '--', ...paths])).out;
+  return (await git(root, ['--literal-pathspecs', ...args, '--', ...paths])).out;
 }
 
 /** Combined diff of everything uncommitted, used to draft commit messages. */
@@ -192,7 +197,7 @@ export async function diffAll(dir: string, files?: string[]): Promise<string> {
   if (!root) return '';
   const hasHead = (await git(root, ['rev-parse', '--verify', 'HEAD'])).code === 0;
   const scope = files?.length ? ['--', ...files] : [];
-  const tracked = await git(root, hasHead ? ['diff', 'HEAD', '--stat', '--patch', ...scope] : ['diff', '--cached', '--stat', '--patch', ...scope], { maxBytes: 600_000 });
+  const tracked = await git(root, ['--literal-pathspecs', 'diff', hasHead ? 'HEAD' : '--cached', '--stat', '--patch', ...scope], { maxBytes: 600_000 });
   const st = await status(root);
   const untracked = st.files.filter((f) => f.status === '??' && (!files?.length || files.includes(f.path))).slice(0, 30);
   let extra = '';
@@ -214,18 +219,41 @@ export async function commit(dir: string, message: string, opts: { files?: strin
   const root = await repoRoot(dir);
   if (!root) throw new HttpError(400, 'Not a git repository');
   if (!message.trim()) throw new HttpError(400, 'Commit message is required');
-  // The old path of a staged rename is neither on disk nor in the index: `git add` rejects it,
-  // but `git commit -- <paths>` needs it to record the rename, so only skip it for the add.
-  let addable = opts.files;
-  if (addable?.length) {
-    const known = new Set((await git(root, ['ls-files', '-z', '--', ...addable])).out.split('\0'));
-    addable = addable.filter((f) => known.has(f) || fs.existsSync(path.join(root, f)));
+  // Even "select all" means exactly the files the user saw. Literal pathspecs still
+  // recurse into directories (including ones deleted since the dialog opened).
+  if (!Array.isArray(opts.files) || !opts.files.length) throw new HttpError(400, 'Choose individual files to commit.');
+  const files = new Set(opts.files);
+  for (const f of files) {
+    if (typeof f !== 'string' || !f || f.includes('\0') || path.isAbsolute(f) || toPosix(f).split('/').some((p) => !p || p === '.' || p === '..') || fs.lstatSync(path.join(root, f), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new HttpError(400, 'Choose individual files to commit.');
+    }
   }
-  const add = opts.files?.length ? (addable?.length ? await git(root, ['add', '--', ...addable]) : { code: 0, err: '' }) : await git(root, ['add', '-A']);
-  if (add.code !== 0) throw new HttpError(500, add.err.trim() || 'git add failed');
-  const args = ['commit', '-F', '-'];
-  if (opts.files?.length) args.push('--', ...opts.files);
-  const c = await git(root, args, { input: message, timeoutMs: 120_000 });
+  const remaining = new Set(files);
+  const fresh: string[] = [];
+  for (const change of await changes(root)) {
+    const names = change.xy[0] === 'R' && change.from ? [change.path, change.from] : [change.path];
+    for (const f of names) {
+      if (files.has(f)) {
+        // A recreated rename source or staged deletion may now be an ignored file;
+        // it would be committed even though it never appeared in the dialog.
+        const deleted = change.xy[0] === 'D' || f === change.from;
+        if (!remaining.delete(f) || change.conflict || (deleted && fs.lstatSync(path.join(root, f), { throwIfNoEntry: false }))) throw changedSelection();
+      }
+      const parts = f.split('/');
+      if (parts.some((_, i) => i && files.has(parts.slice(0, i).join('/')))) throw changedSelection();
+    }
+    if (files.has(change.path) && change.xy === '??') fresh.push(change.path);
+  }
+  if (remaining.size) throw changedSelection();
+  // `commit --only` reads the selected worktree files, leaving other staged changes
+  // alone. Only new files need introducing to the index. NUL lists also avoid argv limits.
+  const paths = ['--pathspec-from-file=-', '--pathspec-file-nul'];
+  if (fresh.length) {
+    const add = await git(root, ['--literal-pathspecs', 'add', '-N', ...paths], { input: fresh.join('\0') });
+    if (add.code !== 0) throw new HttpError(500, add.err.trim() || 'git add failed');
+  }
+  const args = ['--literal-pathspecs', 'commit', '--only', '-m', message, ...paths];
+  const c = await git(root, args, { input: [...files].join('\0'), timeoutMs: 120_000 });
   if (c.code !== 0) throw new HttpError(400, (c.err || c.out).trim() || 'git commit failed');
   const hash = (await git(root, ['rev-parse', '--short', 'HEAD'])).out.trim();
   let pushed = false;
@@ -251,12 +279,16 @@ export async function init(dir: string): Promise<void> {
   rootCache.clear();
 }
 
-/** How `git status` lists one path: its XY, its path as Git spells it, and the old path of a rename or copy. */
-async function changeOf(root: string, rel: string): Promise<{ xy: string; path: string; from?: string } | undefined> {
+function changedSelection(): HttpError {
+  return new HttpError(409, 'The file status changed. Refresh and confirm again.', 'CONFLICT');
+}
+
+/** XY, path as Git spells it, and the old path of a rename or copy. */
+async function changes(root: string): Promise<{ xy: string; path: string; from?: string; conflict?: boolean }[]> {
   // The whole status, not one pathspec: limited to the new path, a rename shows as an addition.
   const st = await git(root, ['status', '--porcelain=v2', '-z', '--untracked-files=all']);
   if (st.code !== 0) throw new HttpError(500, st.err.trim() || 'git status failed');
-  const same = (p: string) => p === rel || (isWindows && p.toLowerCase() === rel.toLowerCase());
+  const entries = [];
   const recs = st.out.split('\0');
   for (let i = 0; i < recs.length; i++) {
     const rec = recs[i];
@@ -264,10 +296,10 @@ async function changeOf(root: string, rel: string): Promise<{ xy: string; path: 
       const fields = rec.split(' ');
       const p = fields.slice(rec[0] === '1' ? 8 : rec[0] === '2' ? 9 : 10).join(' ');
       const from = rec[0] === '2' ? recs[++i] : undefined;
-      if (same(p)) return { xy: fields[1], path: p, from };
-    } else if (rec[0] === '?' && same(rec.slice(2))) return { xy: '??', path: rec.slice(2) };
+      entries.push({ xy: fields[1], path: p, from, conflict: rec[0] === 'u' });
+    } else if (rec[0] === '?') entries.push({ xy: '??', path: rec.slice(2) });
   }
-  return undefined;
+  return entries;
 }
 
 /**
@@ -275,26 +307,33 @@ async function changeOf(root: string, rel: string): Promise<{ xy: string; path: 
  * deleted, one the index adds (not in HEAD) is unstaged and deleted, a rename also puts the old
  * path back, and everything else returns to its HEAD version (a staged deletion included).
  */
-export async function discard(dir: string, file: string): Promise<void> {
+export async function discard(dir: string, file: string, expectedStatus?: string): Promise<void> {
   const root = await repoRoot(dir);
   if (!root) throw new HttpError(400, 'Not a git repository');
-  const change = await changeOf(root, repoPath(root, file));
+  const rel = repoPath(root, file);
+  const matches = (await changes(root)).filter((c) => c.path === rel || (isWindows && c.path.toLowerCase() === rel.toLowerCase()));
+  const [change] = matches;
   // Nothing to throw away (already clean, or ignored).
   if (!change) return;
   const abs = path.join(root, change.path);
+  if (matches.length !== 1 || change.conflict || fs.lstatSync(abs, { throwIfNoEntry: false })?.isDirectory()) throw changedSelection();
+  if (expectedStatus !== undefined && change.xy.replace(/\./g, ' ') !== expectedStatus) throw changedSelection();
   const run = async (args: string[]) => {
-    const r = await git(root, args);
+    const r = await git(root, ['--literal-pathspecs', ...args]);
     if (r.code !== 0) throw new HttpError(500, r.err.trim() || 'Could not discard changes');
   };
   if (change.xy === '??') {
-    await fsp.rm(abs, { force: true, recursive: true });
+    await fsp.rm(abs, { force: true });
     return;
   }
   const [x, y] = change.xy;
+  // Never overwrite a newly recreated file when bringing a deletion or rename back.
+  const back = x === 'R' ? change.from : x === 'D' ? change.path : undefined;
+  if (back && fs.lstatSync(path.join(root, back), { throwIfNoEntry: false })) throw changedSelection();
   if (x === 'R' || x === 'A' || x === 'C' || y === 'A') {
+    if (x === 'R' && change.from) await run(['checkout', 'HEAD', '--', change.from]);
     await run(['rm', '-q', '--cached', '-f', '--ignore-unmatch', '--', change.path]);
     await fsp.rm(abs, { force: true });
-    if (x === 'R' && change.from) await run(['checkout', 'HEAD', '--', change.from]);
     return;
   }
   await run(['checkout', 'HEAD', '--', change.path]);
@@ -303,8 +342,8 @@ export async function discard(dir: string, file: string): Promise<void> {
 export async function stage(dir: string, file: string, staged: boolean): Promise<void> {
   const root = await repoRoot(dir);
   if (!root) throw new HttpError(400, 'Not a git repository');
-  const rel = toPosix(path.isAbsolute(file) ? path.relative(root, file) : file);
-  const r = staged ? await git(root, ['add', '--', rel]) : await git(root, ['reset', '-q', 'HEAD', '--', rel]);
+  const rel = repoPath(root, file);
+  const r = staged ? await git(root, ['--literal-pathspecs', 'add', '--', rel]) : await git(root, ['--literal-pathspecs', 'reset', '-q', 'HEAD', '--', rel]);
   if (r.code !== 0) throw new HttpError(500, r.err.trim() || 'git failed');
 }
 

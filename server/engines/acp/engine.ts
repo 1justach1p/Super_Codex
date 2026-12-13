@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import { appVersion, dataDir } from '../../paths.ts';
 import { PRESETS } from '../../providers/presets.ts';
 import { CLI_DEFAULT_MODEL } from '../../providers/registry.ts';
 import type { Runtime } from '../../runtime.ts';
-import { HttpError, abortError, errMessage, expandHome, fromShellPath, isInside, isWindows, oneLine, toPosix } from '../../util.ts';
+import { HttpError, abortError, errMessage, expandHome, fromShellPath, isInside, isWindows, normPath, oneLine, toPosix } from '../../util.ts';
 import type { EngineController, EngineManager } from '../manager.ts';
 import { makeDiff } from '../native/tools/core.ts';
 import { killTree } from '../native/tools/shell.ts';
@@ -60,6 +61,8 @@ import type {
 } from './protocol.ts';
 import { TerminalManager } from './terminals.ts';
 import type { CreateTerminalParams } from './terminals.ts';
+import { decodeAcpText, encodeAcpText } from './text.ts';
+import type { AcpText } from './text.ts';
 
 // Agent Client Protocol engine: one agent process per provider (ACP multiplexes sessions),
 // one ACP session per thread. The agent keeps its own conversation and its own account login;
@@ -161,6 +164,8 @@ interface AgentProcess {
   killed?: boolean;
   /** Conversations getting it ready (opening a session, signing in, setting the model): in use. */
   preparing: number;
+  /** Only an in-process authenticate RPC needs this client to stay alive. */
+  authenticating?: Promise<unknown>;
   sessions: Map<string, AcpSession>;
   /** Updates for sessions we have not registered yet (sent before the `session/new` answer). */
   early: Map<string, AcpSessionUpdate[]>;
@@ -179,8 +184,6 @@ interface ToolEntry {
   /** What the agent called this step; the row shows something more uniform (see `rowTitle`). */
   agentTitle?: string;
   rawInput?: unknown;
-  /** The text block the arguments were read from, when the agent showed them that way. */
-  argsText?: string;
   /** Files this call names, absolute. */
   paths: string[];
   /** Those files as they were before the tool ran (null: absent, undefined: not readable as text). */
@@ -222,6 +225,8 @@ interface AcpSession {
   providerId: string;
   proc: AgentProcess;
   cwd: string;
+  /** Fingerprint only: the server configurations include credentials. */
+  mcpKey?: string;
   modes?: AcpModeState;
   configOptions?: AcpConfigOption[];
   legacyModels?: AcpLegacyModels;
@@ -347,13 +352,18 @@ export function realPath(p: string): string {
   return path.resolve(p);
 }
 
+async function readAgentText(file: string, limit = 50 * 1024 * 1024): Promise<AcpText> {
+  const st = await fsp.stat(file);
+  if (st.isDirectory()) throw new RpcError(-32602, `Is a directory: ${file}`);
+  if (!st.isFile()) throw new RpcError(-32602, `Not a regular file: ${file}`);
+  if (st.size > limit) throw new RpcError(-32603, `File is too large to read as text: ${file}`);
+  return decodeAcpText(await fsp.readFile(file));
+}
+
 /** A text file's content for diffing: null when it does not exist, undefined when it is no small text file. */
 async function readSmallText(file: string): Promise<string | null | undefined> {
   try {
-    const st = await fsp.stat(file);
-    if (!st.isFile() || st.size > 1024 * 1024) return undefined;
-    const text = await fsp.readFile(file, 'utf8');
-    return text.includes('\0') ? undefined : text;
+    return (await readAgentText(file, 1024 * 1024)).text;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
   }
@@ -465,18 +475,19 @@ export class AcpEngine implements Engine {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       this.stopIdle();
-      if (this.alive.size) this.watchIdle();
+      if (this.alive.size || [...this.controllers.values()].some((c) => c.terminalLoginPending)) this.watchIdle();
     }, Math.max(20, Math.min(every, 15_000)));
     this.idleTimer.unref?.();
   }
 
   /** Stop the agents that have been idle long enough. Returns how many were stopped. */
   stopIdle(now = Date.now()): number {
+    for (const c of this.controllers.values()) c.expireTerminalLogin(now);
     let stopped = 0;
     for (const ap of [...this.alive]) {
       if (ap.exited || ap.killed || this.procs.get(ap.key) !== ap) continue;
-      // In use: a turn, a command it left running, a sign-in the user has not finished.
-      if (this.busy(ap) || this.terminals.running(ap.sessions.keys()) || this.controllerFor(ap.agent)?.status().login?.state === 'pending') {
+      // Terminal sign-in runs in a separate window, not in this process.
+      if (this.busy(ap) || this.terminals.running(ap.sessions.keys()) || ap.authenticating) {
         ap.lastUsed = now;
         continue;
       }
@@ -657,23 +668,25 @@ export class AcpEngine implements Engine {
     const pairs = (m: Record<string, string> | undefined) => Object.entries(m ?? {}).map(([name, value]) => ({ name, value }));
     const out: unknown[] = [];
     for (const sv of this.runtime.mcp?.exportConfigs(own[ap.agent]) ?? []) {
+      // ACP passes the server itself, with no way to restrict its individual tools.
+      if (sv.disabledTools?.length) continue;
       if (sv.type === 'stdio') out.push({ name: sv.name, command: sv.command, args: sv.args ?? [], env: pairs(sv.env) });
       else if ((sv.type === 'http' && caps?.http) || (sv.type === 'sse' && caps?.sse)) out.push({ type: sv.type, name: sv.name, url: sv.url, headers: pairs(sv.headers) });
     }
     return out;
   }
 
-  private async newSession(ap: AgentProcess, ctx: TurnContext): Promise<AcpSession> {
-    const res = await untilAborted(ap.peer.request<AcpSessionResponse>('session/new', { cwd: ctx.cwd, mcpServers: this.mcpServers(ap) }, this.opts.sessionTimeoutMs), ctx.signal);
+  private async newSession(ap: AgentProcess, ctx: TurnContext, mcpServers: unknown[]): Promise<AcpSession> {
+    const res = await untilAborted(ap.peer.request<AcpSessionResponse>('session/new', { cwd: ctx.cwd, mcpServers }, this.opts.sessionTimeoutMs), ctx.signal);
     if (!res || typeof res.sessionId !== 'string') throw new Error(`${ap.label} did not return a session id`);
     return this.registerSession(ap, res.sessionId, ctx, res, false);
   }
 
-  private async loadSession(ap: AgentProcess, ctx: TurnContext, sessionId: string): Promise<AcpSession> {
+  private async loadSession(ap: AgentProcess, ctx: TurnContext, sessionId: string, mcpServers: unknown[]): Promise<AcpSession> {
     // Registered first so the history the agent replays is recognised and dropped.
     const s = this.registerSession(ap, sessionId, ctx, undefined, true);
     try {
-      const res = await untilAborted(ap.peer.request<AcpSessionResponse>('session/load', { sessionId, cwd: ctx.cwd, mcpServers: this.mcpServers(ap) }, this.opts.sessionTimeoutMs), ctx.signal);
+      const res = await untilAborted(ap.peer.request<AcpSessionResponse>('session/load', { sessionId, cwd: ctx.cwd, mcpServers }, this.opts.sessionTimeoutMs), ctx.signal);
       if (res && typeof res === 'object') this.applySessionResponse(s, res);
       else this.publishModels(s);
       const st = ctx.thread.engineState as { acpCost?: number } | undefined;
@@ -689,9 +702,15 @@ export class AcpEngine implements Engine {
 
   /** Find or create the agent session for a thread, resuming it after a restart when the agent can. */
   private async session(ctx: TurnContext, ap: AgentProcess, label: string): Promise<AcpSession> {
+    const mcpServers = this.mcpServers(ap);
+    const mcpKey = createHash('sha256').update(JSON.stringify(mcpServers)).digest('hex');
     const existing = this.byThread.get(ctx.thread.id);
-    if (existing && existing.proc === ap && !ap.exited && ap.sessions.get(existing.id) === existing) return existing;
-    if (existing) {
+    if (existing && existing.proc === ap && !ap.exited && ap.sessions.get(existing.id) === existing) {
+      if (existing.mcpKey === mcpKey) return existing;
+      // The agent only receives the tool configuration on new/load. Close first
+      // so a late session/close cannot take down the newly loaded session.
+      await this.dispose(ctx.thread.id);
+    } else if (existing) {
       this.forget(existing);
       // Switched to another provider: free the old agent's session.
       const old = existing.proc;
@@ -704,7 +723,7 @@ export class AcpEngine implements Engine {
     if (st.acpSessionId && st.acpProviderId === provider.id) {
       if (ap.init.agentCapabilities?.loadSession) {
         try {
-          s = await this.loadSession(ap, ctx, st.acpSessionId);
+          s = await this.loadSession(ap, ctx, st.acpSessionId, mcpServers);
         } catch (e) {
           if (ctx.signal.aborted || isAuthError(ap, e)) throw e;
           note = `${label} could not reopen its previous session (${oneLine(errMessage(e), 200)}). A new session was started; it receives the conversation so far as a text record instead of its own memory of it.`;
@@ -714,7 +733,8 @@ export class AcpEngine implements Engine {
       note = `This conversation continues in a new ${label} session, which receives the earlier messages as a text record.`;
     }
     const fresh = !s;
-    if (!s) s = await this.newSession(ap, ctx);
+    if (!s) s = await this.newSession(ap, ctx, mcpServers);
+    s.mcpKey = mcpKey;
     if (note) await ctx.notice(fresh && !st.acpSessionId ? 'info' : 'warn', note, 'ACP_CONTEXT_RESET');
     // `acpSeen` = the last turn this agent session knows about; '' = none (see handoff.ts).
     ctx.setEngineState(fresh ? { acpSessionId: s.id, acpProviderId: provider.id, acpSeen: '' } : { acpSessionId: s.id, acpProviderId: provider.id });
@@ -782,6 +802,7 @@ export class AcpEngine implements Engine {
         return this.writeFile(ap, p);
       case 'terminal/create': {
         const s = this.sessionOf(ap, p.sessionId);
+        if (this.permissionMode(s) === 'readonly') throw new RpcError(-32603, 'This conversation is read-only; Super Codex refused to start a terminal.');
         if (typeof p.command !== 'string' || !p.command.trim()) throw new RpcError(-32602, 'A command is required');
         const cwd = typeof p.cwd === 'string' && p.cwd ? resolveAgentPath(s.cwd, p.cwd) : s.cwd;
         const terminalId = this.terminals.create({ ...(p as CreateTerminalParams), sessionId: s.id, cwd }, { settings: this.settings, cwd: s.cwd });
@@ -851,10 +872,7 @@ export class AcpEngine implements Engine {
     this.checkPath(s, file, false);
     let text: string;
     try {
-      const st = await fsp.stat(file);
-      if (st.isDirectory()) throw new RpcError(-32602, `Is a directory: ${file}`);
-      if (st.size > 50 * 1024 * 1024) throw new RpcError(-32603, `File is too large to read as text: ${file}`);
-      text = await fsp.readFile(file, 'utf8');
+      text = (await readAgentText(file)).text;
     } catch (e) {
       if (e instanceof RpcError) throw e;
       // Agents (Gemini CLI among them) recognise a missing file by these words in the message.
@@ -873,22 +891,26 @@ export class AcpEngine implements Engine {
     const file = resolveAgentPath(s.cwd, p.path);
     if (typeof p.content !== 'string') throw new RpcError(-32602, '`content` must be a string');
     this.checkPath(s, file, true);
-    let before: string | null = null;
+    let original: AcpText | undefined;
     try {
-      before = await fsp.readFile(file, 'utf8');
-    } catch {
-      before = null;
-    }
-    try {
+      // Some agents read directly from disk. Check the current file even without
+      // a preceding client read, and never treat a decoding or access error as ENOENT.
+      original = await readAgentText(file).catch((e) => {
+        if (e.code !== 'ENOENT') throw e;
+        return undefined;
+      });
+      const bytes = encodeAcpText(p.content, original);
       await fsp.mkdir(path.dirname(file), { recursive: true });
-      await fsp.writeFile(file, p.content, 'utf8');
+      await fsp.writeFile(file, bytes);
     } catch (e) {
+      if (e instanceof RpcError) throw e;
       throw new RpcError(-32603, errMessage(e));
     }
     const t = s.turn;
     if (t) {
+      const before = original?.text ?? null;
       const d = makeDiff(file, before, p.content, before === null ? 'add' : 'update');
-      const key = path.resolve(file).toLowerCase();
+      const key = normPath(file);
       t.counted.set(key, (t.counted.get(key) ?? 0) + 1);
       t.ctx.filesChanged({ added: d.added, removed: d.removed });
       // Agents that write through us often send no diff with the step (Kimi's Write): keep ours
@@ -969,7 +991,7 @@ export class AcpEngine implements Engine {
     if (!s || !t || t.cancelled || t.ctx.signal.aborted || !options.length) return cancelled;
     const ctx = t.ctx;
     const call: AcpToolCall = req.toolCall && typeof req.toolCall === 'object' && typeof req.toolCall.toolCallId === 'string' ? req.toolCall : { ...(req.toolCall ?? {}), toolCallId: `perm_${Date.now()}` };
-    const entry = await this.enqueue(s, () => this.applyTool(s, t, call));
+    const entry = await this.enqueue(s, () => this.applyTool(s, t, call, true));
     const item = entry.item;
     const mode = this.permissionMode(s);
     const settle = async (allowed: boolean) => {
@@ -1144,7 +1166,7 @@ export class AcpEngine implements Engine {
   }
 
   /** Create or update the tool row for a `tool_call` / `tool_call_update` / permission request. */
-  private async applyTool(s: AcpSession, t: TurnState, call: AcpToolCall): Promise<ToolEntry> {
+  private async applyTool(s: AcpSession, t: TurnState, call: AcpToolCall, forApproval = false): Promise<ToolEntry> {
     const ctx = t.ctx;
     let e = t.tools.get(call.toolCallId);
     if (!e) {
@@ -1174,11 +1196,18 @@ export class AcpEngine implements Engine {
       it.input = clipInput(call.rawInput);
     }
     const shown = Array.isArray(call.content) ? summarizeContent(call.content) : undefined;
-    const textArgs = shown && entry.rawInput === undefined && !shown.diffs.length && !shown.terminalIds.length ? argumentsFromText(shown.text) : undefined;
-    if (textArgs) {
-      entry.rawInput = textArgs;
-      entry.argsText = shown!.text;
-      it.input = clipInput(textArgs);
+    // Kimi shows arguments as text in or immediately before a permission request.
+    // Outside that context even an in-progress JSON block may be the tool's result.
+    const previousText = entry.contentText;
+    if (shown) entry.contentText = shown.text;
+    if (forApproval && entry.rawInput === undefined && entry.rawOutput === undefined && call.rawOutput == null) {
+      const current = argumentsFromText(entry.contentText);
+      const args = current ?? argumentsFromText(previousText);
+      if (args) {
+        entry.rawInput = args;
+        it.input = clipInput(args);
+        if (current) entry.contentText = '';
+      }
     }
     for (const x of this.absPaths(s, { ...call, rawInput: entry.rawInput })) if (!entry.paths.some((y) => samePath(x, y))) entry.paths.push(x);
     it.title = rowTitle(it.kind, { agentTitle: entry.agentTitle, name: it.name, rawInput: entry.rawInput, paths: entry.paths.map((x) => this.shownPath(s, x)) });
@@ -1189,14 +1218,19 @@ export class AcpEngine implements Engine {
       for (const file of entry.paths) if (!entry.before.has(file) && this.inside(s, file)) entry.before.set(file, await readSmallText(file));
     }
     if (shown) {
-      const sum = shown;
-      // The arguments are on the row already (its title, its input): not again as its output.
-      entry.contentText = sum.text === entry.argsText || argumentsFromText(sum.text) ? '' : sum.text;
-      if (sum.diffs.length) {
+      if (shown.diffs.length) {
         entry.agentDiffs = true;
-        it.diffs = sum.diffs.map((d) => makeDiff(d.path, d.oldText, d.newText, d.oldText === null ? 'add' : it.kind === 'delete' ? 'delete' : 'update'));
+        it.diffs = shown.diffs.map((d) => {
+          let file = d.path;
+          try {
+            file = resolveAgentPath(s.cwd, d.path);
+          } catch {
+            // Keep a display-only label even when it cannot name a workspace file.
+          }
+          return makeDiff(file, d.oldText, d.newText, d.oldText === null ? 'add' : it.kind === 'delete' ? 'delete' : 'update');
+        });
       }
-      for (const tid of sum.terminalIds) if (!entry.terminalIds.includes(tid)) this.follow(t, entry, tid);
+      for (const tid of shown.terminalIds) if (!entry.terminalIds.includes(tid)) this.follow(t, entry, tid);
     }
     if (call.rawOutput !== undefined && call.rawOutput !== null) {
       entry.rawOutput = call.rawOutput;
@@ -1216,7 +1250,7 @@ export class AcpEngine implements Engine {
       let removed = 0;
       for (const d of it.diffs ?? []) {
         // Writes that went through fs/write_text_file were counted exactly already.
-        const key = path.resolve(d.path).toLowerCase();
+        const key = normPath(d.path);
         const n = t.counted.get(key) ?? 0;
         if (n > 0) {
           if (n === 1) t.counted.delete(key);
@@ -1241,8 +1275,7 @@ export class AcpEngine implements Engine {
     const done = e.item.status === 'completed' || e.item.status === 'failed';
     const plain = done && e.item.kind === 'shell' && !e.terminalIds.length ? commandOutput(e.rawOutput) : undefined;
     if (plain !== undefined) out = plain;
-    // A result object that only repeats the diff (Qwen Code) is not output worth keeping.
-    else if (!out && e.rawOutput !== undefined && done && !(e.item.diffs?.length && typeof e.rawOutput === 'object')) out = rawOutputText(e.rawOutput);
+    else if (!out && e.rawOutput !== undefined && done) out = rawOutputText(e.rawOutput, !!e.item.diffs?.length);
     const c = clipText(out);
     e.item.output = c.text || undefined;
     e.item.outputTruncated = c.truncated || undefined;
@@ -1708,6 +1741,15 @@ export class AcpController implements EngineController {
     return this.terminalLoginAt > t;
   }
 
+  get terminalLoginPending(): boolean {
+    return this.terminalLoginAt !== 0 && this.st.login?.state === 'pending';
+  }
+
+  /** The settings page need not remain open and polling for a login to expire. */
+  expireTerminalLogin(now: number): void {
+    if (this.terminalLoginPending && now - this.terminalLoginAt >= 10 * 60_000) this.noteSignedOut();
+  }
+
   async refresh(opts: { probe?: boolean } = {}): Promise<EngineStatus> {
     const target = this.engine.targetFor(this.id);
     let cli: ResolvedCli | undefined;
@@ -1721,6 +1763,7 @@ export class AcpController implements EngineController {
     if (!cli) {
       this.st.installHint = KNOWN_AGENTS[this.id].installHint;
       this.st.login = { state: 'unknown' };
+      this.terminalLoginAt = 0;
       this.versionOf = undefined;
       return this.status();
     }
@@ -1745,13 +1788,15 @@ export class AcpController implements EngineController {
       if (!this.st.version && ap.init.agentInfo?.version) this.st.version = ap.init.agentInfo.version;
     }
     // After a terminal sign-in, check whether it went through.
-    if (this.st.login?.state === 'pending' && this.terminalLoginAt) {
+    if (this.terminalLoginPending) {
+      const started = this.terminalLoginAt;
       try {
         const ok = await this.engine.probe(this.id);
+        if (started !== this.terminalLoginAt) return this.status();
         if (ok === true) this.noteSignedIn();
-        else if (ok === false && Date.now() - this.terminalLoginAt > 10 * 60_000) this.noteSignedOut();
+        else this.expireTerminalLogin(Date.now());
       } catch (e) {
-        this.st.error = errMessage(e);
+        if (started === this.terminalLoginAt) this.st.error = errMessage(e);
       }
     } else if (opts.probe && (this.st.login?.state ?? 'unknown') === 'unknown') {
       // Asked to look: an agent only says whether it is signed in when a session is opened.
@@ -1807,10 +1852,13 @@ export class AcpController implements EngineController {
     // API-key methods get the provider's key; without one the agent falls back to its environment (e.g. GEMINI_API_KEY).
     const key = target.provider?.apiKey;
     if (apiKeyMethod(m) && key) params._meta = { 'api-key': key };
+    this.terminalLoginAt = 0;
     this.usedMethod = m.name || m.id;
     this.setLogin({ state: 'pending' });
     // Agents such as Gemini CLI open the browser themselves and answer once the user is done.
-    const done = ap.peer.request('authenticate', params, 15 * 60_000).then(
+    const request = ap.peer.request('authenticate', params, 15 * 60_000);
+    ap.authenticating = request;
+    const done = request.then(
       () => {
         if (seq !== this.loginSeq) return;
         this.noteSignedIn(m.name || m.id);
@@ -1819,7 +1867,9 @@ export class AcpController implements EngineController {
         if (seq !== this.loginSeq) return;
         this.setLogin({ state: 'error', error: oneLine(errMessage(e), 300) });
       },
-    );
+    ).finally(() => {
+      if (ap.authenticating === request) ap.authenticating = undefined;
+    });
     await Promise.race([done, new Promise((r) => setTimeout(r, 1500).unref?.())]);
     return this.status();
   }

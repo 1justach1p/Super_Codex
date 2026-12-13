@@ -93,7 +93,7 @@ export const copilotImporter: Importer = {
   label: 'Copilot CLI',
   icon: 'github',
   protocol: 'openai-chat',
-  version: 1,
+  version: 2,
   locate: (env) => path.join(copilotHome(env), 'session-state'),
   async discover(env) {
     const root = path.join(copilotHome(env), 'session-state');
@@ -102,7 +102,10 @@ export const copilotImporter: Importer = {
       if (!e.isDirectory()) continue;
       const file = path.join(root, e.name, 'events.jsonl');
       const st = await statOrNull(file);
-      if (st?.isFile()) out.push({ ref: file, path: file, stamp: `${st.size}:${Math.floor(st.mtimeMs)}`, size: st.size, mtimeMs: st.mtimeMs });
+      if (!st?.isFile()) continue;
+      const yaml = await statOrNull(path.join(root, e.name, 'workspace.yaml'));
+      const stamp = `${st.size}:${st.mtimeMs}|${yaml ? `${yaml.size}:${yaml.mtimeMs}:${yaml.ctimeMs}` : '-'}`;
+      out.push({ ref: file, path: file, stamp, size: st.size, mtimeMs: st.mtimeMs });
     }
     return out;
   },

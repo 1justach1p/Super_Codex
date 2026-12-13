@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -10,9 +11,9 @@ import { NativeEngine } from '../server/engines/native/engine.ts';
 import { analyzeCommand, decide, newGrants } from '../server/engines/native/permissions.ts';
 import type { DecideInput, ShellKind } from '../server/engines/native/permissions.ts';
 import type { HistoryMsg } from '../server/engines/native/protocols/types.ts';
-import { ToolError, applyPatch, editFile, glob, jobOutput, jobStop, shell, writeFile } from '../server/engines/native/tools/core.ts';
+import { ToolError, applyPatch, editFile, glob, grep, jobOutput, jobStop, shell, webFetch, writeFile } from '../server/engines/native/tools/core.ts';
 import type { ToolEnv } from '../server/engines/native/tools/core.ts';
-import { getJob, killAllJobs, killTree, resolveShell, runCommand, startJob } from '../server/engines/native/tools/shell.ts';
+import { getJob, killAllJobs, killThreadJobs, killTree, resolveShell, runCommand, startJob } from '../server/engines/native/tools/shell.ts';
 import { ensureDataDirs, setDataHome, threadDir } from '../server/paths.ts';
 import { ProviderRegistry } from '../server/providers/registry.ts';
 import { Runtime } from '../server/runtime.ts';
@@ -33,7 +34,7 @@ let server: http.Server;
 let baseUrl: string;
 const bodies: any[] = [];
 /** How the scripted provider answers the coming turn requests, in order (title requests always get text; then 'text'). */
-const plan: ('text' | 'filtered-call' | 'fail' | 'background-call' | 'slow-filtered')[] = [];
+const plan: ('text' | 'filtered-call' | 'fail' | 'background-call' | 'slow-filtered' | 'two-writes')[] = [];
 /** The background command the 'background-call' answer starts. */
 let backgroundCommand = '';
 
@@ -53,6 +54,17 @@ before(async () => {
   setDataHome(path.join(tmp, 'home'));
   ensureDataDirs();
   server = http.createServer((req, res) => {
+    if (req.method === 'GET') {
+      const gbk = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]); // 中文
+      if (req.url === '/v1/meta') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.write('<meta charset="gbk"><body>');
+        res.write(gbk);
+        return res.end('</body>');
+      }
+      res.writeHead(200, { 'content-type': 'text/plain; charset="gbk"' });
+      return res.end(req.url === '/v1/bom' ? Buffer.from('\uFEFF中文') : gbk);
+    }
     let raw = '';
     req.on('data', (d) => (raw += d));
     req.on('end', () => {
@@ -62,6 +74,12 @@ before(async () => {
       if (text.includes('You write titles')) return sse(res, responses ? responsesText('Title') : chatText('Title'));
       bodies.push(body);
       const mode = plan.shift() ?? 'text';
+      if (mode === 'two-writes') {
+        const calls = ['first', 'second'].map((id, index) => ({
+          index, id, type: 'function', function: { name: 'write', arguments: JSON.stringify({ file_path: id, content: id }) },
+        }));
+        return sse(res, [{ choices: [{ delta: { tool_calls: calls }, finish_reason: 'tool_calls' }] }]);
+      }
       if (mode === 'background-call') {
         const tool = (body.tools as { function: { name: string; parameters?: { properties?: Record<string, unknown> } } }[]).find((t) => /^(bash|shell|pwsh)/i.test(t.function.name))!.function;
         const flag = Object.keys(tool.parameters?.properties ?? {}).find((p) => /background/i.test(p))!;
@@ -101,7 +119,7 @@ before(async () => {
 
 after(async () => {
   await runtime.shutdown();
-  killAllJobs();
+  await killAllJobs();
   await store.flush();
   await registry.flush();
   await new Promise((r) => server.close(r));
@@ -260,6 +278,18 @@ test('killTree reaches the process group after the shell itself has exited', { s
   assert.ok(Date.now() - t0 < 1500, 'well before the 2s drain fallback');
 });
 
+test('shutdown waits for a background job ignoring SIGTERM to be stopped', { skip: isWindows, timeout: 10_000 }, async () => {
+  const job = startJob('th_regress_shutdown', { command: "trap '' TERM; echo ready; exec sleep 8", cwd: tmp, shell: resolveShell({ shell: 'auto' }) });
+  await new Promise<void>((resolve) => job.proc.stdout!.once('data', () => resolve()));
+  const exited = new Promise<NodeJS.Signals | null>((resolve) => job.proc.once('exit', (_code, signal) => resolve(signal)));
+  // A thread stop may already have removed the job before shutdown starts.
+  killThreadJobs(job.threadId);
+  const start = Date.now();
+  await killAllJobs();
+  assert.ok(Date.now() - start >= 1500, 'shutdown did not return during the grace period');
+  assert.equal(await exited, 'SIGKILL');
+});
+
 test('cmd.exe keeps a command that starts with a quoted program path', { skip: !isWindows }, async () => {
   const res = await runCommand({ command: `"${process.execPath}" -e "console.log(6*7)"`, cwd: tmp, shell: resolveShell({ shell: 'cmd' }), timeoutMs: 30_000 });
   resolveShell({ shell: 'auto' });
@@ -319,6 +349,39 @@ test('apply_patch: two sections for the same file both take effect', async () =>
   assert.equal(fs.readFileSync(path.join(dir, 'b.txt'), 'utf8'), '1\nTWO\nTHREE\n');
 });
 
+test('apply_patch: missing scoped lines and destination conflicts fail before any other edit', async () => {
+  const { dir, env } = fresh();
+  const original = '\uFEFFold\r\nsection\n  keep\r\n';
+  fs.writeFileSync(path.join(dir, 'f'), original);
+  fs.writeFileSync(path.join(dir, 'dest'), 'existing');
+  for (const [body, expected] of [
+    ['*** Update File: f\n@@ section\n-old\n+new', /Could not find/],
+    ['*** Update File: f\n*** Move to: dest', /already exists/],
+    ['*** Add File: dest\n+new', /already exists/],
+  ] as const) {
+    const patch = `*** Begin Patch\n*** Add File: first\n+ok\n${body}\n*** End Patch`;
+    await rejectsTool(applyPatch(env, { patch }), expected);
+    assert.equal(fs.existsSync(path.join(dir, 'first')), false);
+    assert.equal(fs.readFileSync(path.join(dir, 'f'), 'utf8'), original);
+    assert.equal(fs.readFileSync(path.join(dir, 'dest'), 'utf8'), 'existing');
+  }
+  await applyPatch(env, { patch: '*** Begin Patch\n*** Update File: f\n@@\n-old\n+new\n+extra\n section\n keep\n*** End Patch' });
+  assert.equal(fs.readFileSync(path.join(dir, 'f'), 'utf8'), '\uFEFFnew\r\nextra\r\nsection\n  keep\r\n');
+});
+
+test('search retains multibyte text across output chunks; web fetch honors BOM, HTTP and HTML charsets', async () => {
+  const { dir, env } = fresh();
+  env.settings.proxy = { mode: 'none' };
+  fs.writeFileSync(path.join(dir, 'unicode'), ('中文'.repeat(80) + '\n').repeat(210));
+  const result = await grep(env, { pattern: '中文', mode: 'content', headLimit: 210 });
+  assert.match(result.output, /中文/);
+  assert.doesNotMatch(result.output, /\uFFFD/);
+  for (const page of ['meta', 'header', 'bom']) {
+    const res = await webFetch(env, { url: `${baseUrl}/${page}` });
+    assert.match(res.output, /中文/, page);
+  }
+});
+
 test('a file that is not UTF-8 is not edited (it would be corrupted), but can be replaced or deleted', async () => {
   const { dir, env } = fresh();
   const gbk = Buffer.concat([Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x0a]), Buffer.from('code line\n')]);
@@ -376,6 +439,89 @@ async function idle(threadId: string): Promise<void> {
   }
 }
 
+test('crash recovery pairs partial parallel results before the next user and preserves a torn log', async () => {
+  const thread = newThread('openai-chat', [{ id: 'history-model' }]);
+  const file = path.join(threadDir(thread.id), 'history.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const history: HistoryMsg[] = [
+    { role: 'user', parts: [{ t: 'text', text: 'before' }] },
+    { role: 'assistant', origin: { protocol: 'openai-chat', providerId: 'p', model: 'm' }, parts: [
+      { t: 'tool_call', name: 'read_file', id: 'a', args: { path: 'a' } },
+      { t: 'tool_call', name: 'apply_patch', id: 'b', args: {}, custom: true, input: 'patch' },
+    ] },
+    { role: 'tool', name: 'read_file', callId: 'a', output: 'saved output' },
+  ];
+  const torn = JSON.stringify({ reset: history }) + '\n{"m":{"role":"tool"';
+  fs.writeFileSync(file, torn);
+  const [first, other] = await Promise.all([engine.history(thread.id), engine.history(thread.id)]);
+  assert.equal(first, other);
+  assert.equal(first.length, 4);
+  const result = first[3];
+  assert.ok(result.role === 'tool' && result.isError && result.custom && result.callId === 'b');
+  assert.match(result.output, /check the current state/i);
+  const from = bodies.length;
+  await runtime.sendMessage(thread.id, { text: 'after' });
+  await idle(thread.id);
+  const sent = bodies[from].messages.slice(-5);
+  assert.deepEqual(sent.map((m: any) => m.tool_call_id ?? m.role), ['user', 'assistant', 'a', 'b', 'user']);
+  assert.equal(sent[2].content, 'saved output');
+  assert.equal(sent[4].content, 'after');
+  await engine.dispose(thread.id);
+  const saved = fs.readFileSync(file, 'utf8');
+  assert.ok(saved.startsWith(torn + '\n'));
+  const reloaded = await engine.history(thread.id);
+  assert.equal(reloaded.filter((m) => m.role === 'tool').length, 2);
+  await engine.dispose(thread.id);
+  assert.equal(fs.readFileSync(file, 'utf8'), saved, 'a second load must not rewrite the history');
+});
+
+test('history repairs late results without dropping a real result or reusing an old call id', async () => {
+  const thread = newThread('openai-chat', [{ id: 'late-model' }]);
+  const file = path.join(threadDir(thread.id), 'history.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const [user, assistant, result] = longTurn();
+  const old = [user, assistant, user, result, { ...result, isError: true, output: 'late interruption' }, assistant];
+  fs.writeFileSync(file, old.map((m) => JSON.stringify({ m })).join('\n'));
+  for (let i = 0; i < 2; i++) {
+    const h = await engine.history(thread.id);
+    assert.deepEqual(h.slice(0, 5), [user, assistant, result, user, assistant]);
+    assert.equal(h.length, 6);
+    assert.ok(h[5].role === 'tool' && h[5].isError && h[5].callId === 'c0');
+    await engine.dispose(thread.id);
+  }
+  assert.equal(fs.readFileSync(file, 'utf8').split('"reset":').length, 2, 'exactly one repair reset');
+});
+
+test('an interrupted history append stops subsequent writes and the next record recovers completed results', async (t) => {
+  const thread = newThread('openai-chat', [{ id: 'history-write-model' }]);
+  const file = path.join(threadDir(thread.id), 'history.jsonl');
+  const dir = store.workspaces.get(thread.workspaceId)!.path;
+  const append = fsp.appendFile;
+  let injected = false;
+  t.mock.method(fsp, 'appendFile', async (...args: Parameters<typeof append>) => {
+    if (!injected && args[0] === file && String(args[1]).includes('"callId":"first"')) {
+      injected = true;
+      await append(file, '{"m":');
+      throw new Error('simulated interrupted history append');
+    }
+    return append(...args);
+  });
+  plan.push('two-writes');
+  await runtime.sendMessage(thread.id, { text: 'test sequential writes' });
+  await idle(thread.id);
+  await engine.dispose(thread.id);
+  assert.ok(injected);
+  assert.equal(fs.readFileSync(path.join(dir, 'first'), 'utf8'), 'first');
+  assert.equal(fs.existsSync(path.join(dir, 'second')), false);
+  const end = (await store.getItems(thread.id)).find((i) => i.type === 'turn_end');
+  assert.equal(end?.status, 'failed');
+  assert.match(end?.error ?? '', /save conversation history/);
+  const saved = await engine.history(thread.id);
+  assert.equal(saved.length, 4);
+  assert.ok(saved[2].role === 'tool' && saved[2].callId === 'first' && !saved[2].isError);
+  assert.ok(saved[3].role === 'tool' && saved[3].callId === 'second' && saved[3].isError);
+});
+
 test('a call in a response the provider filtered gets a result, so the next request is valid', async () => {
   const thread = newThread('openai-responses', [{ id: 'plain-model-1' }]);
   plan.push('filtered-call');
@@ -417,6 +563,25 @@ test('compaction fits one long turn into the window, and resets the per-turn his
   const marks = store.threads.get(thread.id)!.engineState?.marks as Record<string, number>;
   assert.deepEqual(Object.values(marks), [1], 'only the compaction turn has a mark, pointing into the new history');
   assert.ok(!('tu_old' in marks));
+});
+
+test('compaction keeps images from the last real user message, even with only a picture and a later harness note', async () => {
+  const thread = newThread('openai-chat', [{ id: 'image-model' }]);
+  fs.mkdirSync(threadDir(thread.id), { recursive: true });
+  const image = { t: 'image', path: path.join(tmp, 'screen.png'), mediaType: 'image/png' } as const;
+  fs.writeFileSync(image.path, 'fixture');
+  const history: HistoryMsg[] = [
+    { role: 'user', parts: [{ t: 'text', text: 'earlier' }] },
+    { role: 'user', parts: [image] },
+    { role: 'user', parts: [{ t: 'text', text: '[Background command finished] note' }] },
+  ];
+  fs.writeFileSync(path.join(threadDir(thread.id), 'history.jsonl'), JSON.stringify({ reset: history }) + '\n');
+  await runtime.compact(thread.id);
+  await engine.dispose(thread.id);
+  const h = await engine.history(thread.id);
+  assert.equal(h.length, 1);
+  assert.ok(h[0].role === 'user');
+  assert.deepEqual(h[0].parts.filter((p) => p.t === 'image'), [image]);
 });
 
 test('a failed compaction says so in its note, never in the summary', async () => {

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { structuredPatch } from 'diff';
 import type { FileDiff, TodoEntry, ToolKind, ToolStatus } from '../../shared/types.ts';
 import { describeTool as describeClaudeTool } from '../engines/claude/mapper.ts';
-import { displayCommand, legacyFileDiffs, patchTitle } from '../engines/codex/mapper.ts';
+import { countDiffLines, displayCommand, legacyFileDiffs, patchTitle } from '../engines/codex/mapper.ts';
 import { makeDiff } from '../engines/native/tools/core.ts';
 import { parsePatch } from '../engines/native/tools/patch.ts';
 import { oneLine, toPosix } from '../util.ts';
@@ -156,20 +156,14 @@ export function editDiff(file: string, edits: { old: string; new: string }[]): F
   if (!usable.length) return undefined;
   if (usable.length === 1) return makeDiff(file, withNl(usable[0].old), withNl(usable[0].new), 'update');
   const parts = usable.map((e) => makeDiff(file, withNl(e.old), withNl(e.new), 'update'));
-  const body = parts.map((p) => p.diff.split('\n').filter((l) => !l.startsWith('--- ') && !l.startsWith('+++ ')).join('\n')).join('\n');
+  const body = parts.map((p) => p.diff.replace(/^--- [^\n]*\n\+\+\+ [^\n]*\n/, '')).join('\n');
   return { path: file, kind: 'update', diff: `--- ${file}\n+++ ${file}\n${body.replace(/\n+$/, '')}\n`, added: parts.reduce((n, p) => n + p.added, 0), removed: parts.reduce((n, p) => n + p.removed, 0) };
 }
 
 /** Unified diff text as a FileDiff (Gemini `resultDisplay.fileDiff`). */
 export function unifiedToDiff(file: string, diff: string, kind: FileDiff['kind'] = 'update'): FileDiff {
-  let added = 0;
-  let removed = 0;
-  for (const l of diff.split('\n')) {
-    if (l.startsWith('+++') || l.startsWith('---')) continue;
-    if (l.startsWith('+')) added++;
-    else if (l.startsWith('-')) removed++;
-  }
-  let d = /^(---|Index:|===)/m.test(diff) ? diff.replace(/^Index:.*\n=+\n/, '') : `--- ${file}\n+++ ${file}\n${diff}`;
+  const { added, removed } = countDiffLines(diff);
+  let d = /^(--- |Index:|===)/.test(diff) ? diff.replace(/^Index:.*\n=+\n/, '') : `--- ${file}\n+++ ${file}\n${diff}`;
   if (!d.endsWith('\n')) d += '\n';
   if (d.length > 120_000) d = d.slice(0, 120_000) + '\n…(diff truncated)';
   return { path: file, kind, diff: d, added, removed };

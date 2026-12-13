@@ -50,7 +50,10 @@ const isExternal = (id) => {
 
 const t0 = Date.now();
 const bundle = await rolldown({
-  input: { main: path.join(ROOT, 'server', 'main.ts') },
+  input: {
+    main: path.join(ROOT, 'server', 'main.ts'),
+    'import-worker': path.join(ROOT, 'server', 'importers', 'import-worker.ts'),
+  },
   cwd: ROOT,
   platform: 'node',
   external: (id) => isExternal(id),

@@ -1,0 +1,90 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Loaded once from the executable. No resource or theme is fetched at runtime. -->
+  <Style TargetType="Button">
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="Foreground" Value="#E8E8E6"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="surface" Background="{TemplateBinding Background}" BorderThickness="{TemplateBinding BorderThickness}" BorderBrush="{TemplateBinding BorderBrush}" CornerRadius="8">
+            <Grid>
+              <Border x:Name="hover" Background="#15FFFFFF" Opacity="0" CornerRadius="7"/>
+              <Border x:Name="highlight" CornerRadius="7"/>
+              <ContentPresenter VerticalAlignment="{TemplateBinding VerticalContentAlignment}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" Margin="{TemplateBinding Padding}" RecognizesAccessKey="False"/>
+            </Grid>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="highlight" Property="BorderBrush" Value="#996EADE5"/><Setter TargetName="highlight" Property="BorderThickness" Value="1"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09"/>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.12"/>
+              </Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="highlight" Property="Background" Value="#25FFFFFF"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="surface" Property="Opacity" Value=".48"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style TargetType="TextBox">
+    <Setter Property="BorderThickness" Value="1"/><Setter Property="Background" Value="#202020"/>
+    <Setter Property="Foreground" Value="#ECECE9"/><Setter Property="BorderBrush" Value="#434342"/>
+    <Setter Property="CaretBrush" Value="#ECECE9"/><Setter Property="SelectionBrush" Value="#3679BB"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="outline" CornerRadius="7" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+            <ScrollViewer x:Name="PART_ContentHost" Focusable="False"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="outline" Property="BorderBrush" Value="#70706F"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style TargetType="ScrollBar">
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ScrollBar">
+          <Grid Background="Transparent" x:Name="area" Width="9">
+            <Track x:Name="PART_Track" IsDirectionReversed="True" Focusable="False">
+              <Track.DecreaseRepeatButton><RepeatButton x:Name="before" Command="ScrollBar.PageUpCommand" Focusable="False" Opacity="0"/></Track.DecreaseRepeatButton>
+              <Track.Thumb><Thumb x:Name="thumb" Opacity="0.55" Focusable="False">
+                <Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#777776" CornerRadius="3" Margin="2,2,2,2"/></ControlTemplate></Thumb.Template>
+              </Thumb></Track.Thumb>
+              <Track.IncreaseRepeatButton><RepeatButton x:Name="after" Command="ScrollBar.PageDownCommand" Focusable="False" Opacity="0"/></Track.IncreaseRepeatButton>
+            </Track>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="Orientation" Value="Horizontal">
+              <Setter TargetName="area" Property="Width" Value="Auto"/><Setter TargetName="area" Property="Height" Value="9"/>
+              <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/><Setter TargetName="before" Property="Command" Value="ScrollBar.PageLeftCommand"/><Setter TargetName="after" Property="Command" Value="ScrollBar.PageRightCommand"/>
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="thumb" Property="Opacity" Value="1"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style TargetType="ToolTip">
+    <Setter Property="Background" Value="#343433"/><Setter Property="Foreground" Value="#F3F2EE"/>
+    <Setter Property="FontSize" Value="12"/><Setter Property="MaxWidth" Value="440"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToolTip">
+      <Border Background="{TemplateBinding Background}" BorderBrush="#4A4A49" BorderThickness="1" CornerRadius="7" Padding="10,6"><ContentPresenter/></Border>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+</ResourceDictionary>

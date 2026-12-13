@@ -88,7 +88,8 @@ function account() {
   return loadState().signedIn ? { account: { type: 'chatgpt', email: 'dev@example.com', planType: 'pro', workspaceName: null }, requiresOpenaiAuth: true } : { account: null, requiresOpenaiAuth: true };
 }
 
-const thread = (id) => ({ id, sessionId: id, preview: '', ephemeral: false, modelProvider: 'openai', model: 'gpt-fake-1', cwd: process.cwd(), turns: [] });
+const modelProvider = process.env.FAKE_CODEX_PROVIDER ?? (argv.includes('model_provider="sc"') ? 'sc' : 'openai');
+const thread = (id) => ({ id, sessionId: id, preview: '', ephemeral: false, modelProvider, model: 'gpt-fake-1', cwd: process.cwd(), turns: [] });
 const usage = (n) => ({ totalTokens: n.input + n.output, inputTokens: n.input, cachedInputTokens: n.cached, cacheWriteInputTokens: 0, outputTokens: n.output, reasoningOutputTokens: n.reasoning });
 
 function textOf(input) {
@@ -308,16 +309,16 @@ async function handle(method, params) {
       const id = uid('thr');
       update((s) => s.threads.push(id));
       setTimeout(() => notify('thread/started', { thread: thread(id) }), 1);
-      return { thread: thread(id), model: params?.model ?? 'gpt-fake-1', modelProvider: 'openai', serviceTier: null, cwd: params?.cwd ?? process.cwd(), approvalPolicy: params?.approvalPolicy ?? 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: null };
+      return { thread: thread(id), model: params?.model ?? 'gpt-fake-1', modelProvider, serviceTier: null, cwd: params?.cwd ?? process.cwd(), approvalPolicy: params?.approvalPolicy ?? 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: null };
     }
     case 'thread/resume':
       if (!known(params?.threadId)) throw new RpcFail(-32600, `thread not found: ${params?.threadId}`);
-      return { thread: thread(params.threadId), model: params?.model ?? 'gpt-fake-1', modelProvider: 'openai', serviceTier: null, cwd: params?.cwd ?? process.cwd(), approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: null };
+      return { thread: thread(params.threadId), model: params?.model ?? 'gpt-fake-1', modelProvider, serviceTier: null, cwd: params?.cwd ?? process.cwd(), approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: null };
     case 'thread/fork': {
       if (!known(params?.threadId)) throw new RpcFail(-32600, `thread not found: ${params?.threadId}`);
       const id = uid('thr');
       update((s) => s.threads.push(id));
-      return { thread: { ...thread(id), forkedFromId: params.threadId }, model: 'gpt-fake-1', modelProvider: 'openai', serviceTier: null, cwd: process.cwd(), approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: null };
+      return { thread: { ...thread(id), forkedFromId: params.threadId }, model: 'gpt-fake-1', modelProvider, serviceTier: null, cwd: process.cwd(), approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: null };
     }
     case 'thread/unsubscribe':
       return { status: 'unsubscribed' };

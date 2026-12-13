@@ -25,10 +25,10 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
   // Which workspace and query the hits on screen answer; Enter never acts on older ones.
   const want = `${workspaceId}\u0000${q.trim()}`;
   const [hitsFor, setHitsFor] = useState('');
-  const enterOnArrival = useRef(false);
+  const enterOnArrival = useRef<string | null>(null);
 
   useEffect(() => {
-    enterOnArrival.current = false;
+    enterOnArrival.current = null;
     if (!open) return;
     setQ('');
     setSel(0);
@@ -49,14 +49,14 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
             setHits(r);
             setHitsFor(key);
             setSel(0);
-            if (enterOnArrival.current) {
-              enterOnArrival.current = false;
+            if (enterOnArrival.current === key) {
+              enterOnArrival.current = null;
               if (r[0]) choose(r[0]);
             }
           }
         } catch {
           if (my === seq.current) {
-            enterOnArrival.current = false;
+            enterOnArrival.current = null;
             setHits([]);
             setHitsFor(key);
           }
@@ -66,7 +66,10 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
       },
       q ? 110 : 0,
     );
-    return () => window.clearTimeout(id);
+    return () => {
+      seq.current++;
+      window.clearTimeout(id);
+    };
   }, [q, open, workspaceId]);
 
   useEffect(() => {
@@ -74,6 +77,8 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
   }, [sel]);
 
   const choose = (h: Hit) => {
+    enterOnArrival.current = null;
+    seq.current++;
     onClose();
     if (h.dir) {
       actions.setPanelTab('files');
@@ -93,14 +98,19 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => {
+            // Invalidate synchronously, before a previous request can settle or effects run.
+            seq.current++;
+            enterOnArrival.current = null;
+            setQ(e.target.value);
+          }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             const n = hits?.length ?? 0;
             if (e.key === 'ArrowDown') setSel((s) => (n ? (s + 1) % n : 0));
             else if (e.key === 'ArrowUp') setSel((s) => (n ? (s - 1 + n) % n : 0));
             else if (e.key === 'Enter') {
-              if (hitsFor !== want) enterOnArrival.current = true;
+              if (hitsFor !== want) enterOnArrival.current = want;
               else {
                 const h = hits?.[sel];
                 if (h) choose(h);
@@ -113,7 +123,7 @@ export function QuickOpen({ open, onClose, anchor, workspaceId }: { open: boolea
       </div>
       <div className="qo-list popover-scroll" ref={listRef} role="listbox">
         {hits && !hits.length && !busy ? <div className="qo-empty">{q ? t('panel.quickOpenEmpty') : t('panel.quickOpenHint')}</div> : null}
-        {(hits ?? []).map((h, i) => {
+        {(hitsFor === want ? hits ?? [] : []).map((h, i) => {
           const { name, dir } = splitName(h.path);
           return (
             <button key={h.path} type="button" role="option" aria-selected={i === sel} className={cx('qo-row', i === sel && 'sel')} onMouseMove={() => i !== sel && setSel(i)} onClick={() => choose(h)}>

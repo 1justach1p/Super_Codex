@@ -41,6 +41,7 @@ export interface WorktreeInfo {
   createdAt: number;
   /** The folder is gone; `snapshot` (when kept) brings back what it held. */
   removedAt?: number;
+  deletionPending?: boolean;
   removedWhy?: 'archived' | 'limit' | 'handoff' | 'user' | 'missing';
   /** A commit holding the worktree's last state (tracked and untracked files, not ignored ones). */
   snapshot?: string;
@@ -710,10 +711,8 @@ export interface Settings {
   codeFontFamily: string;
   /** The conversation (messages and answers); empty = the interface font. */
   proseFontFamily: string;
-  /** Desktop shell preferences. */
-  desktop: { controls: 'mac' | 'native'; closeToTray: boolean };
   /**
-   * Server-side speech-to-text for dictation where the browser has none (desktop shell).
+   * Server-side speech-to-text for dictation where the browser has none.
    * `providerId` null = the first provider with an OpenAI-style transcription endpoint.
    */
   voice: { providerId: ID | null; model: string };
@@ -763,6 +762,7 @@ export interface GitFileStatus {
 }
 
 export interface GitStatus {
+  workspacePrefix?: string;
   isRepo: boolean;
   branch?: string;
   upstream?: string;
@@ -840,9 +840,11 @@ export interface RemoteInfo {
 
 export interface Bootstrap {
   version: string;
+  webBuild?: string;
   platform: string;
   hostname: string;
   home: string;
+  dataDir?: string;
   /** True when this client reached the server over loopback. */
   local: boolean;
   deviceName?: string;

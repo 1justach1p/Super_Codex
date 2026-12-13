@@ -111,9 +111,11 @@ after(() => {
 describe('mapper', () => {
   test('real recording: plain answer, then Bash + Write with a diff', async () => {
     // Recorded from Claude Code 2.1.328 by tests/claude-live.ts (scrubbed); the workspace was <cwd>\ws.
-    const ws = path.join(tmp, 'live', 'ws');
+    // Preserve the path dialect of the recording even on POSIX. The mapper does no file I/O.
+    const root = 'C:\\recordings\\live';
+    const ws = path.win32.join(root, 'ws');
     const raw = fs.readFileSync(path.join(here, 'fixtures', 'claude', 'live-turns.json'), 'utf8');
-    const log = JSON.parse(raw.split('<cwd>').join(path.join(tmp, 'live').split('\\').join('\\\\'))) as { q: number; kind: string; msg?: SdkMessage }[];
+    const log = JSON.parse(raw.replaceAll('<cwd>', JSON.stringify(root).slice(1, -1))) as { q: number; kind: string; msg?: SdkMessage }[];
     const msgs = log.filter((e) => e.kind === 'message' && e.q === 2).map((e) => e.msg!);
     const cut = msgs.findIndex((m) => m.type === 'result');
     const turns = [msgs.slice(0, cut), msgs.slice(cut + 1, msgs.findIndex((m, i) => i > cut && m.type === 'result'))];
@@ -154,8 +156,8 @@ describe('mapper', () => {
   test('real recording: summarised thinking, Write and Bash', async () => {
     // Recorded with tests/claude-record.mjs (Claude Code 2.1.328, default model, effort low).
     const raw = fs.readFileSync(path.join(here, 'fixtures', 'claude', 'tools.json'), 'utf8');
-    const ws = path.join(tmp, 'rec');
-    const rec = JSON.parse(raw.split('<cwd>').join(ws.split('\\').join('\\\\'))) as { messages: SdkMessage[] };
+    const ws = 'C:\\recordings\\rec';
+    const rec = JSON.parse(raw.replaceAll('<cwd>', JSON.stringify(ws).slice(1, -1))) as { messages: SdkMessage[] };
     const r = recorder(ws);
     await replay(new ClaudeMapper(r.sink), rec.messages);
     const items = r.list();
@@ -358,6 +360,9 @@ describe('mapper', () => {
     assert.deepEqual(describeTool('WebFetch', { url: 'https://example.com', prompt: 'x' }, cwd), { kind: 'fetch', title: 'https://example.com' });
     assert.deepEqual(describeTool('WebSearch', { query: 'node 24 release' }, cwd), { kind: 'web_search', title: 'node 24 release' });
     assert.deepEqual(describeTool('Read', { file_path: path.join(cwd, 'a', 'b.md') }, cwd), { kind: 'read', title: 'a/b.md' });
+    assert.equal(describeTool('Read', { file_path: 'C:\\repo\\a\\b.md' }, 'c:/repo').title, 'a/b.md');
+    assert.equal(describeTool('Read', { file_path: 'D:\\elsewhere\\note.md' }, 'C:\\repo').title, 'D:/elsewhere/note.md');
+    assert.equal(describeTool('Read', { file_path: '/home/me/notes/a.md' }, '/home/me').title, 'notes/a.md');
     assert.deepEqual(describeTool('NotebookEdit', { notebook_path: path.join(cwd, 'n.ipynb') }, cwd), { kind: 'edit', title: 'n.ipynb' });
     assert.equal(describeTool('MultiEdit', { file_path: path.join(cwd, 'm.ts') }, cwd).kind, 'edit');
     assert.equal(describeTool('Write', { file_path: path.join(cwd, 'w.ts') }, cwd).kind, 'write');
@@ -927,10 +932,17 @@ describe('engine', () => {
     assert.equal(plan.approval?.state, 'approved');
 
     // A read-only thread never leaves plan mode.
-    const ro = newThread({ permissionMode: 'readonly' }).thread;
-    await turn(ro.id, 'plan it');
-    assert.equal(decision.behavior, 'deny');
-    assert.match(decision.message, /read-only/);
+    for (const planMode of [false, true]) {
+      const ro = newThread({ permissionMode: 'readonly' }).thread;
+      runtime.updateThread(ro.id, { planMode });
+      decision = undefined;
+      const items = await turn(ro.id, 'plan it');
+      assert.equal(decision.behavior, 'deny');
+      assert.match(decision.message, /read-only/);
+      assert.equal(decision.updatedPermissions, undefined);
+      assert.equal(store.threads.get(ro.id)!.planMode, planMode);
+      assert.ok(!items.some((i) => i.type === 'tool' && i.approval));
+    }
   });
 
   test('a missing SDK fails the turn with a clear message', async () => {
@@ -983,7 +995,7 @@ describe('engine', () => {
     assert.ok(prompts[1].startsWith('<earlier_conversation>') && prompts[1].includes('earlier question BETA'));
   });
 
-  test('handoff: an imported Claude Code conversation continues as a fork of the original session', async () => {
+  test('handoff: an imported Claude Code conversation uses the local snapshot, not the live source', async () => {
     const { thread, dir } = newThread({ permissionMode: 'full' });
     await store.replaceItems(thread.id, foreignTurn(thread.id, 'tu_imported', 'GAMMA'));
     store.updateThread(thread.id, { engineState: { imported: { source: 'claude-code', id: 'opaque', nativeId: '11111111-2222-3333-4444-555555555555', cwd: dir } } });
@@ -991,11 +1003,14 @@ describe('engine', () => {
     prompts.length = 0;
     assert.equal(end(await turn(thread.id, 'continue the import')).status, 'completed');
     const o = queries.at(-1)!.options;
-    assert.equal(o.resume, '11111111-2222-3333-4444-555555555555');
-    assert.equal(o.forkSession, true, 'the original transcript is left untouched');
-    assert.equal(prompts[0], 'continue the import', 'Claude Code has the conversation natively: no text record');
+    assert.equal(o.resume, undefined);
+    assert.equal(o.forkSession, undefined);
+    assert.match(prompts[0], /^<earlier_conversation>/);
+    assert.ok(prompts[0].includes('earlier question GAMMA') && prompts[0].endsWith('continue the import'));
+    await turn(thread.id, 'next question');
+    assert.equal(prompts[1], 'next question', 'only the fresh session needs the snapshot');
 
-    // In another folder Claude Code could not find that session: a fresh one gets the record.
+    // The same rule applies in a different workspace.
     const other = newThread({ permissionMode: 'full' });
     await store.replaceItems(other.thread.id, foreignTurn(other.thread.id, 'tu_imported', 'DELTA'));
     store.updateThread(other.thread.id, { engineState: { imported: { source: 'claude-code', id: 'opaque', nativeId: '99999999-2222-3333-4444-555555555555', cwd: path.join(tmp, 'somewhere-else') } } });

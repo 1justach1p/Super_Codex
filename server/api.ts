@@ -9,7 +9,7 @@ import * as fsapi from './fsapi.ts';
 import * as git from './git.ts';
 import { HANDLED, Router, mimeFor, readBody, sendFileStream } from './http.ts';
 import type { SseHub } from './http.ts';
-import { appVersion, dataDir } from './paths.ts';
+import { appVersion, dataDir, webBuildId } from './paths.ts';
 import { registerImportRoutes } from './importers/routes.ts';
 import type { McpManager } from './mcp/manager.ts';
 import { installedFonts } from './fonts.ts';
@@ -80,7 +80,7 @@ function assertNotNetworkPath(p: string | undefined | null): void {
 /** Names Windows keeps for devices (`con.txt` is the console, whatever its extension). */
 const RESERVED_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
 
-/** Pages and drawings that arrive as attachments are shown as inert documents: no script runs on this origin. */
+/** Pages and drawings from attachments and workspaces must not run as the app's origin. */
 const INERT = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 
 /** A session is one of two kinds; anything else a client sends is not stored. */
@@ -143,15 +143,18 @@ export function buildApi(d: ApiDeps): Router {
 
   // ───────────── bootstrap & live events ─────────────
 
+  const webBuild = webBuildId();
   r.get('/api/bootstrap', (c): Bootstrap => {
     return {
       version: appVersion(),
+      webBuild,
       platform: process.platform,
       hostname: os.hostname(),
       home: os.homedir(),
+      dataDir: dataDir(),
       local: c.local,
       deviceName: c.device?.name,
-      settings: store.settings,
+      settings: store.publicSettings(),
       workspaces: [...store.workspaces.values()].sort((a, b) => a.order - b.order),
       sessions: [...store.sessions.values()],
       threads: [...store.threads.values()],
@@ -179,9 +182,18 @@ export function buildApi(d: ApiDeps): Router {
 
   r.patch('/api/settings', async (c) => {
     const before = store.settings.lan;
+    if (!c.local && c.body?.lan?.port !== undefined && c.body.lan.port !== before.port) throw new HttpError(403, 'Change the port from the host computer.');
     const next = store.updateSettings((c.body ?? {}) as Partial<Settings>);
-    if (next.lan.enabled !== before.enabled || next.lan.port !== before.port) void d.relisten().catch((e) => console.error('[server]', errMessage(e)));
-    return next;
+    if (next.lan.port !== before.port) {
+      try {
+        await d.relisten();
+        c.res.setHeader('x-super-codex-port', d.port());
+      } catch (e) {
+        if (store.settings.lan === next.lan) store.updateSettings({ lan: before });
+        throw e;
+      }
+    } else if (next.lan.enabled !== before.enabled) void d.relisten().catch((e) => console.error('[server]', errMessage(e)));
+    return store.publicSettings();
   });
 
   // ───────────── workspaces ─────────────
@@ -349,7 +361,11 @@ export function buildApi(d: ApiDeps): Router {
   // A queued message sent now: into the running turn, or as the next one.
   r.post('/api/threads/:id/queued/:queuedId/send', (c) => runtime.sendQueuedNow(c.params.id, c.params.queuedId));
   r.del('/api/threads/:id/queued/:queuedId', (c) => {
-    runtime.removeQueued(c.params.id, c.params.queuedId);
+    // A successful DELETE lets the composer restore the draft. A turn (or another
+    // device) may already have claimed it, so this is not an idempotent success.
+    const th = thread(c.params.id);
+    if (!th.queued.some((q) => q.id === c.params.queuedId)) throw new HttpError(409, 'This message is no longer queued', 'NOT_QUEUED');
+    runtime.removeQueued(th.id, c.params.queuedId);
     return { ok: true };
   });
 
@@ -448,7 +464,7 @@ export function buildApi(d: ApiDeps): Router {
     const file = fsapi.inWorkspace(workspace(c.params.id).path, c.query.get('path') ?? '');
     const st = await fsp.stat(file).catch(() => null);
     if (!st?.isFile()) throw new HttpError(404, 'Not found');
-    c.res.writeHead(200, { 'content-type': mimeFor(file), 'content-length': st.size, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:" });
+    c.res.writeHead(200, { 'content-type': mimeFor(file), 'content-length': st.size, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'content-security-policy': INERT });
     sendFileStream(fs.createReadStream(file), c.res);
     return HANDLED;
   });
@@ -492,7 +508,7 @@ export function buildApi(d: ApiDeps): Router {
   });
   r.post('/api/ws/:id/git/discard', async (c) => {
     const ws = workspace(c.params.id);
-    await git.discard(ws.path, String(c.body?.path ?? ''));
+    await git.discard(ws.path, String(c.body?.path ?? ''), c.body?.status);
     runtime.scheduleGitRefresh(ws, 50);
     return { ok: true };
   });
@@ -604,7 +620,7 @@ export function buildApi(d: ApiDeps): Router {
     const scheme = d.https ? 'https' : 'http';
     const enabled = store.settings.lan.enabled;
     const urls = enabled ? localIPs().map((ip) => `${scheme}://${ip}:${port}`) : [];
-    const code = auth.currentCode();
+    const code = enabled ? auth.currentCode() : { code: '', expiresAt: 0 };
     // The one-time token travels in the URL fragment, which browsers never send to servers or log.
     const qrUrl = urls.length ? `${urls[0]}/#pair=${auth.newQrToken()}` : '';
     // The drawing code is loaded when the first code is asked for.

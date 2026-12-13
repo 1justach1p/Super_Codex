@@ -37,7 +37,7 @@ export function httpUrl(raw: unknown, field = 'baseUrl'): string {
 
 /**
  * A throw-away Provider for a draft: the stored provider (when `providerId` is given) with the
- * draft's fields on top. Its key is the draft's, else the stored one; it never leaves the server.
+ * draft's fields on top. Omission inherits the saved setting; an explicit empty field clears it.
  */
 export function draftProvider(registry: ProviderRegistry, input: DraftInput): Provider {
   const stored = input.providerId ? registry.get(String(input.providerId)) : undefined;
@@ -47,17 +47,20 @@ export function draftProvider(registry: ProviderRegistry, input: DraftInput): Pr
   if (!type) throw new HttpError(400, 'Provider type is required');
   if (!isNativeType(type)) throw new HttpError(400, `“${type}” providers are run by their own CLI; only API providers can be tested here.`);
   const baseUrl = httpUrl(input.baseUrl ?? stored?.baseUrl);
-  const options = { ...(stored?.options ?? {}), ...(stringMap(input.options, 'options') ?? {}) };
+  const options = input.options === undefined ? stored?.options : stringMap(input.options, 'options');
   const headers = input.headers === undefined ? stored?.headers : mergeHeaders(stringMap(input.headers, 'headers'), stored?.headers);
-  const ownKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : undefined;
-  const apiKey = ownKey ?? stored?.apiKey;
-  const modelsUrl = typeof input.modelsUrl === 'string' && input.modelsUrl.trim() ? httpUrl(input.modelsUrl, 'modelsUrl') : stored?.modelsUrl;
+  if (input.apiKey != null && typeof input.apiKey !== 'string') throw new HttpError(400, 'apiKey must be a string');
+  if (input.modelsUrl != null && typeof input.modelsUrl !== 'string') throw new HttpError(400, 'modelsUrl must be a string');
+  const useStoredKey = input.apiKey === undefined;
+  const apiKey = useStoredKey ? stored?.apiKey : input.apiKey?.trim() || undefined;
+  if (apiKey?.includes(MASK)) throw new HttpError(400, 'Enter the replacement key without the placeholder.');
+  const modelsUrl = input.modelsUrl === undefined ? stored?.modelsUrl : input.modelsUrl?.trim() ? httpUrl(input.modelsUrl, 'modelsUrl') : undefined;
   // A saved key or secret header only goes to the provider's own addresses (its base URL,
   // endpoints, models URL).
   if (stored) {
     const allowed = new Set([stored.baseUrl, stored.modelsUrl, ...(stored.endpoints ?? []).map((e) => e.url)].map(originOf).filter(Boolean));
     const foreign = [baseUrl, modelsUrl].find((u) => u && !allowed.has(originOf(u)));
-    if (foreign && !ownKey && stored.apiKey) throw new HttpError(400, `The saved API key is only sent to this provider's own addresses; enter the key to use it with ${originOf(foreign)}.`, 'KEY_HOST');
+    if (foreign && useStoredKey && stored.apiKey) throw new HttpError(400, `The saved API key is only sent to this provider's own addresses; enter the key to use it with ${originOf(foreign)}.`, 'KEY_HOST');
     const saved = foreign ? savedSecretHeaders(input.headers, stored.headers) : [];
     if (saved.length) throw new HttpError(400, `The saved value of the ${saved[0]} header is only sent to this provider's own addresses; enter it again to use it with ${originOf(foreign)}.`, 'KEY_HOST');
   }

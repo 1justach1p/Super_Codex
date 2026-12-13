@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Settings } from '../shared/types.ts';
+import { environmentProxies, maskProxy } from '../server/proxy-url.ts';
 import { SystemProxyFollower, parseRegQuery, parseScutilProxy, parseWindowsProxy } from '../server/sysproxy.ts';
 import type { SystemProxy } from '../server/sysproxy.ts';
 
@@ -163,4 +164,67 @@ test('a NO_PROXY of the user is kept next to the system proxy; a custom address 
   const custom = follower({}, 'custom', 'http://10.1.1.1:8080');
   await custom.f.sync();
   assert.deepEqual(custom.f.inUse(), { source: 'custom', url: 'http://10.1.1.1:8080' });
+});
+
+test('ALL_PROXY is the per-scheme fallback, and Settings reports the effective HTTPS route without its password', async () => {
+  const url = 'http://user:secret@proxy.test:8888';
+  const masked = 'http://user:••••••@proxy.test:8888';
+  const env = { ALL_PROXY: url };
+  assert.deepEqual(environmentProxies(env), { httpProxy: url, httpsProxy: url });
+  const { f } = follower(env);
+  await f.sync();
+  assert.deepEqual(f.inUse(), { source: 'env', url: masked });
+  assert.deepEqual(env, { ALL_PROXY: url });
+  const mixed = { ALL_PROXY: 'http://other', all_proxy: 'http://fallback', HTTPS_PROXY: 'http://upper', https_proxy: url };
+  assert.deepEqual(environmentProxies(mixed), { httpProxy: 'http://fallback', httpsProxy: url });
+  assert.deepEqual(follower(mixed).f.inUse(), { source: 'env', url: masked });
+  assert.deepEqual(follower({}, 'custom', url).f.inUse(), { source: 'custom', url: masked });
+  for (const malformed of ['user:secret@proxy.test', 'http://user:secret#tail@proxy.test', 'http://user:secret@']) {
+    assert.equal(maskProxy(malformed), '••••••');
+  }
+});
+
+test('a failed system lookup preserves the last route; a successful disabled result clears it', async (t) => {
+  const env: NodeJS.ProcessEnv = {};
+  const system = { url: 'http://user:secret@system.test:3128', noProxy: ['localhost'] };
+  const warn = t.mock.method(console, 'warn', () => {});
+  let calls = 0, changes = 0;
+  const f = new SystemProxyFollower(() => ({ proxy: { mode: 'env' } }) as Settings, {
+    env, read: async () => {
+      if (++calls === 1) return system;
+      if (calls === 2) throw new Error('settings unavailable');
+      return undefined;
+    },
+  });
+  f.onChange = () => changes++;
+  await f.sync();
+  await f.sync();
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(changes, 1);
+  assert.equal(env.HTTP_PROXY, system.url);
+  assert.equal(env.NO_PROXY, 'localhost');
+  assert.deepEqual(f.inUse(), { source: 'system', url: 'http://user:••••••@system.test:3128' });
+  await f.sync();
+  assert.deepEqual(env, {});
+  assert.equal(changes, 2);
+});
+
+test('fresh callers await a pending lookup; switching off during it cannot reapply stale settings', async () => {
+  const env: NodeJS.ProcessEnv = {};
+  const settings = { proxy: { mode: 'env' } } as Settings;
+  let finish!: (route: SystemProxy) => void;
+  const reading = new Promise<SystemProxy>((resolve) => { finish = resolve; });
+  let calls = 0;
+  const f = new SystemProxyFollower(() => settings, { env, read: () => { calls++; return reading; } });
+  const pending = f.sync();
+  let resolved = false;
+  const second = f.fresh().then(() => { resolved = true; });
+  await Promise.resolve();
+  assert.equal(resolved, false);
+  assert.equal(calls, 1);
+  settings.proxy.mode = 'none';
+  await f.sync();
+  finish({ url: 'http://proxy.test:3128', noProxy: [] });
+  await Promise.all([pending, second]);
+  assert.deepEqual(env, {});
 });

@@ -44,11 +44,16 @@ export class Auth {
   private code = '';
   private codeExpires = 0;
   private qrs: { token: string; expires: number }[] = [];
-  private failures = new Map<string, { count: number; first: number }>();
-  private totalFailures = 0;
+  // The global budget also bounds the number of source addresses kept in memory.
+  private failures: { ip: string; at: number }[] = [];
+  private blockedUntil = 0;
   private extraHosts = new Set<string>();
   requireAuth = false;
-  private save = debounce(() => writeFileAtomic(dataDir('auth.json'), JSON.stringify({ devices: this.devices }, null, 1)), 200);
+  private save = debounce(() => writeFileAtomic(dataDir('auth.json'), JSON.stringify({ devices: this.devices }, null, 1), 0o600), 200);
+
+  flush(): Promise<void> {
+    return this.save.flush();
+  }
 
   load(): void {
     this.devices = readJsonSync<{ devices: DeviceRecord[] }>(dataDir('auth.json'), { devices: [] }).devices ?? [];
@@ -122,14 +127,13 @@ export class Auth {
   }
 
   currentCode(): { code: string; expiresAt: number } {
-    if (!this.code || now() > this.codeExpires) this.rotateCode();
+    const t = now();
+    if (t < this.blockedUntil) return { code: '', expiresAt: this.blockedUntil };
+    if (!this.code || t >= this.codeExpires) {
+      this.code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+      this.codeExpires = t + CODE_TTL;
+    }
     return { code: this.code, expiresAt: this.codeExpires };
-  }
-
-  private rotateCode(): void {
-    this.code = String(randomInt(0, 1_000_000)).padStart(6, '0');
-    this.codeExpires = now() + CODE_TTL;
-    this.totalFailures = 0;
   }
 
   /**
@@ -150,35 +154,34 @@ export class Auth {
 
   /** Exchange a pairing code or QR token for a device cookie. */
   pair(input: { code?: string; token?: string; name?: string; userAgent?: string; ip: string }): { device: PairedDevice; cookie: string } {
-    const f = this.failures.get(input.ip);
-    if (f && now() - f.first < 5 * 60_000 && f.count >= 6) throw new HttpError(429, 'Too many attempts. Try again in a few minutes.', 'RATE_LIMITED');
-    let ok = false;
+    const t = now();
     const qrToken = input.token;
-    if (qrToken && this.qrs.some((q) => now() < q.expires && safeEqual(q.token, qrToken))) {
-      ok = true;
-      this.qrs = []; // single use: a pairing consumes every code on screen
-    } else if (input.code) {
-      const cur = this.currentCode();
-      if (safeEqual(cur.code, input.code.replace(/\D/g, ''))) {
-        ok = true;
-        this.rotateCode();
+    const byQr = typeof qrToken === 'string' && this.qrs.some((q) => t < q.expires && safeEqual(q.token, qrToken));
+    if (!byQr) {
+      this.failures = this.failures.filter((f) => t - f.at < CODE_TTL);
+      if (t < this.blockedUntil || this.failures.filter((f) => f.ip === input.ip).length >= 6) {
+        throw new HttpError(429, 'Too many attempts. Try again in a few minutes.', 'RATE_LIMITED');
       }
+      // Only the authorised Remote page (or --require-auth banner) can arm a code.
+      // Polling, expiry and a successful exchange never replenish the global budget.
+      const active = !!this.code && t < this.codeExpires;
+      if (!active || typeof input.code !== 'string' || !safeEqual(this.code, input.code.replace(/[\s-]/g, ''))) {
+        if (active) this.failures.push({ ip: input.ip, at: t });
+        if (this.failures.length >= 10) {
+          this.code = '';
+          this.blockedUntil = t + CODE_TTL;
+        }
+        throw new HttpError(401, 'Invalid or expired pairing code', 'BAD_CODE');
+      }
+      this.code = '';
     }
-    if (!ok) {
-      const rec = f && now() - f.first < 5 * 60_000 ? f : { count: 0, first: now() };
-      rec.count++;
-      this.failures.set(input.ip, rec);
-      // Many wrong guesses overall invalidate the code so it cannot be brute-forced.
-      if (++this.totalFailures >= 10) this.rotateCode();
-      throw new HttpError(401, 'Invalid or expired pairing code', 'BAD_CODE');
-    }
-    this.failures.delete(input.ip);
+    this.qrs = []; // one use, including codes on other open Remote pages
     const token = randomBytes(32).toString('base64url');
     const dev: DeviceRecord = {
       id: newId('dev'),
-      name: (input.name || guessDeviceName(input.userAgent)).slice(0, 60),
-      createdAt: now(),
-      lastSeenAt: now(),
+      name: (typeof input.name === 'string' && input.name ? input.name : guessDeviceName(input.userAgent)).slice(0, 60),
+      createdAt: t,
+      lastSeenAt: t,
       userAgent: input.userAgent?.slice(0, 300),
       ip: input.ip,
       tokenHash: sha256(token),

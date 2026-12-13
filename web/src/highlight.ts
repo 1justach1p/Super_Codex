@@ -44,7 +44,7 @@ export function escapeHtml(s: string): string {
 
 /** Normalise a fence label or file extension to a registered language, or '' when unknown. */
 export function resolveLang(lang: string | undefined | null): string {
-  const l = (lang ?? '').trim().toLowerCase();
+  const l = (lang ?? '').trim().split(/\s+/, 1)[0].toLowerCase();
   if (!l) return '';
   const name = ALIASES[l] ?? l;
   return hljs.getLanguage(name) ? name : '';

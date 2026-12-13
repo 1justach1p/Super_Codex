@@ -169,7 +169,6 @@ html.rp-resizing .panel-slot {
   align-items: center;
   gap: 2px;
   padding: 0 0 0 4px;
-  padding-right: var(--win-controls, 0px);
   border-bottom: 1px solid var(--border);
 }
 .rp-head .icon-btn svg {

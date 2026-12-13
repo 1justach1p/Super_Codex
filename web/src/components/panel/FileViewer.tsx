@@ -13,6 +13,7 @@ import { registerUnsaved } from '../../unsaved.ts';
 import { copyText, cx, extOf, langOf } from '../../util.ts';
 import { Markdown } from '../Markdown.tsx';
 import { FileGlyph, formatSize, modKey, splitName } from './common.tsx';
+import { restoreLineEndings } from './files.ts';
 
 const lf = (s: string) => s.replace(/\r\n?/g, '\n');
 
@@ -138,7 +139,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [conflict, setConflict] = useState(false);
+  const [conflict, setConflict] = useState<'changed' | 'missing' | 'unavailable' | null>(null);
   const [savedAt, setSavedAt] = useState(0);
   const [reloading, setReloading] = useState(false);
   const [preview, setPreview] = useState(isMd || isSvg);
@@ -153,6 +154,9 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   fileRef.current = file;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const readSeq = useRef(0);
 
   // Navigation that would unmount the viewer asks first while there are unsaved edits.
   useEffect(() => {
@@ -161,22 +165,33 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   }, [dirty]);
 
   const fetchFile = useCallback(
-    async (quiet: boolean) => {
+    async (quiet: boolean, discardDraft?: string | null) => {
+      const request = ++readSeq.current;
       try {
         const f = await api.file(ws.id, path);
+        if (request !== readSeq.current) return;
         const cur = fileRef.current;
-        if (quiet && cur && cur.mtime === f.mtime) return;
-        if (quiet && dirtyRef.current) {
-          // Someone else changed the file while it has unsaved edits: let the user decide.
-          setConflict(true);
+        if (quiet && cur && cur.mtime === f.mtime && cur.kind === f.kind && cur.content === f.content) {
+          setError(null);
+          setConflict(null);
+          return;
+        }
+        // A reload may only discard the exact draft for which the user confirmed the action.
+        if (dirtyRef.current && draftRef.current !== discardDraft) {
+          setConflict('changed');
           return;
         }
         setFile(f);
         setError(null);
-        setConflict(false);
+        setConflict(null);
         setDraft(null);
       } catch (e) {
-        if (!quiet || (e instanceof ApiError && e.status === 404)) setError(e instanceof Error ? e.message : String(e));
+        if (request !== readSeq.current) return;
+        const missing = e instanceof ApiError && e.status === 404;
+        if (dirtyRef.current) {
+          // A failed reload must leave the editor, navigation guard and draft intact.
+          setConflict(missing ? 'missing' : 'unavailable');
+        } else if (!quiet || missing) setError(e instanceof Error ? e.message : String(e));
       }
     },
     [ws.id, path],
@@ -184,6 +199,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
 
   useEffect(() => {
     void fetchFile(false);
+    return () => { readSeq.current++; };
   }, [fetchFile]);
 
   const firstFs = useRef(fsVersion);
@@ -198,35 +214,39 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   const save = useCallback(
     async (force = false) => {
       const f = fileRef.current;
-      if (!f || draft === null || saving || isLossy(f)) return;
+      if (!f || draft === null || saving || reloading || isLossy(f) || (conflict && !force)) return;
       setSaving(true);
-      const crlf = (f.content ?? '').includes('\r\n');
-      const content = crlf ? draft.replace(/\n/g, '\r\n') : draft;
+      readSeq.current++;
       try {
+        const content = restoreLineEndings(f.content ?? '', draft);
         const r = await api.saveFile(ws.id, path, content, force ? undefined : f.mtime);
+        readSeq.current++;
         setFile({ ...f, content, mtime: r.mtime, size: new Blob([content]).size });
         // Keep what was typed while the request was out: only the saved text stops being a draft.
         setDraft((d) => (d === draft ? null : d));
-        setConflict(false);
+        setConflict(null);
+        setError(null);
         setSavedAt(Date.now());
       } catch (e) {
         if (e instanceof ApiError && e.code === 'NOT_UTF8') toast(t('files.notUtf8'), 'error', 6000);
-        else if (e instanceof ApiError && e.status === 409) setConflict(true);
+        else if (e instanceof ApiError && e.status === 409) setConflict('changed');
         else reportError(e);
       } finally {
         setSaving(false);
       }
     },
-    [draft, saving, ws.id, path, t],
+    [draft, saving, reloading, conflict, ws.id, path, t],
   );
 
-  const reload = async () => {
-    setReloading(true);
-    setDraft(null);
-    setConflict(false);
-    fileRef.current = null;
-    await fetchFile(false);
-    setReloading(false);
+  const reload = () => {
+    if (saving || reloading) return;
+    const refresh = async () => {
+      setReloading(true);
+      await fetchFile(false, draft);
+      setReloading(false);
+    };
+    if (!dirty) return void refresh();
+    actions.confirm({ title: t('files.discardTitle'), message: t('files.discardText', { name }), confirmLabel: t('files.reloadShort'), danger: true, onConfirm: refresh });
   };
 
   // Ctrl/⌘+S while this file has edits.
@@ -293,10 +313,10 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   const raw = api.rawUrl(ws.id, path);
 
   let body: React.ReactNode;
-  if (error)
+  if (error && !dirty)
     body = (
       <EmptyState icon={FileX} title={t('files.openError')} text={error}>
-        <Button size="sm" icon={RotateCw} onClick={() => void reload()}>
+        <Button size="sm" icon={RotateCw} onClick={reload}>
           {t('common.retry')}
         </Button>
       </EmptyState>
@@ -316,7 +336,7 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
   else if (kind === 'binary' || kind === 'too_large')
     body = (
       <EmptyState icon={FileX} title={t(kind === 'binary' ? 'files.binary' : 'files.tooLarge')} text={t(kind === 'binary' ? 'files.binaryText' : 'files.tooLargeText', { size: formatSize(file.size) })}>
-        <a className="btn sm" href={raw} target="_blank" rel="noreferrer" download={window.scDesktop ? name : undefined}>
+        <a className="btn sm" href={raw} target="_blank" rel="noreferrer">
           <ExternalLink size={14} strokeWidth={1.9} />
           {t('files.openRaw')}
         </a>
@@ -388,20 +408,22 @@ export function FileViewer({ ws, path }: { ws: Workspace; path: string }) {
           />
           {(isMd || isSvg) && kind === 'text' && !(editing && canEdit) ? <IconButton size="sm" icon={preview ? Code : BookOpen} label={t(preview ? 'files.source' : 'files.preview')} onClick={() => setPreview(!preview)} /> : null}
           {canEdit ? <IconButton size="sm" icon={Pencil} active={editing} label={t(editing ? 'files.stopEdit' : 'files.edit')} onClick={() => setEditing(!editing)} /> : null}
-          {dirty ? <IconButton size="sm" icon={Save} className="fv-save" label={t('files.save', { key: `${modKey}+S` })} disabled={saving} onClick={() => void save()} /> : null}
-          <IconButton size="sm" icon={RotateCw} className={cx(reloading && 'spinning')} label={t('files.reload')} onClick={() => guard(() => void reload())} />
+          {dirty ? <IconButton size="sm" icon={Save} className="fv-save" label={t('files.save', { key: `${modKey}+S` })} disabled={saving || reloading || !!conflict} onClick={() => void save()} /> : null}
+          <IconButton size="sm" icon={RotateCw} className={cx(reloading && 'spinning')} label={t('files.reload')} disabled={saving || reloading} onClick={reload} />
         </div>
       </div>
       {conflict ? (
         <div className="fv-conflict" role="alert">
           <TriangleAlert size={14} strokeWidth={1.9} />
-          <span className="grow">{t('files.conflict')}</span>
-          <Button size="sm" variant="ghost" onClick={() => void reload()}>
+          <span className="grow">{t(conflict === 'missing' ? 'files.missingDraft' : conflict === 'unavailable' ? 'files.unavailableDraft' : 'files.conflict')}</span>
+          <Button size="sm" variant="ghost" disabled={saving || reloading} onClick={reload}>
             {t('files.reloadShort')}
           </Button>
-          <Button size="sm" variant="danger" busy={saving} onClick={() => void save(true)}>
-            {t('files.overwrite')}
-          </Button>
+          {conflict !== 'unavailable' && dirty ? (
+            <Button size="sm" variant="danger" busy={saving} disabled={reloading} onClick={() => void save(true)}>
+              {t(conflict === 'missing' ? 'files.recreate' : 'files.overwrite')}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {lossy ? (

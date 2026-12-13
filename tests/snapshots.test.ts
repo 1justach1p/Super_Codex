@@ -282,6 +282,82 @@ test('files over the size limit are left out, new ones and grown ones', async ()
   assert.deepEqual(await snaps.changed(ws, t2!, t3!), ['grows.log'], 'and is snapshotted again once it is small');
 });
 
+test('rewind never deletes files hidden by earlier ignore rules or the size limit', async () => {
+  const snaps = new Snapshots({ maxFileBytes: 100 });
+  const ws = workspace('rewind-omitted');
+  write(ws, '.gitignore', '.env*\nprivate/\n');
+  write(ws, '.env.example', 'already here');
+  write(ws, 'private/nested/data', 'also here');
+  write(ws, 'log', 'x'.repeat(200));
+  const before = await snaps.take(ws);
+  assert.ok(before);
+  write(ws, '.gitignore', '.env*\n!.env.example\n');
+  write(ws, 'log', 'shorter');
+  write(ws, 'new', 'really created during the turn');
+  const after = await snaps.take(ws, { after: true });
+  const changed = await snaps.changed(ws, before, after!);
+  assert.deepEqual(changed.sort(), ['.env.example', '.gitignore', 'log', 'new', 'private/nested/data']);
+  const later = new Snapshots(); // protection survives a restart
+  assert.deepEqual(await later.plan(ws, before, changed), [{ path: '.gitignore', action: 'restore' }, { path: 'new', action: 'delete' }]);
+  assert.deepEqual(await later.restore(ws, before, changed), { restored: ['.gitignore'], removed: ['new'], failed: [] });
+  assert.equal(read(ws, 'log'), 'shorter');
+  assert.equal(read(ws, '.env.example'), 'already here');
+  assert.equal(read(ws, 'private/nested/data'), 'also here');
+});
+
+test('same Git tree, different turns: neither a stale small blob nor a missing manifest authorizes data loss', async () => {
+  const snaps = new Snapshots({ maxFileBytes: 100 });
+  const ws = workspace('rewind-same-tree');
+  write(ws, 'log', 'small');
+  const tree = await snaps.take(ws, { turnId: 'first' });
+  assert.ok(tree);
+  write(ws, 'log', 'x'.repeat(200));
+  write(ws, 'other', 'y'.repeat(200));
+  assert.equal(await snaps.take(ws, { turnId: 'second' }), tree);
+  write(ws, 'log', 'new log');
+  write(ws, 'other', 'new other');
+  const paths = ['log', 'other'];
+  assert.deepEqual(await snaps.plan(ws, tree, paths, { turnId: 'first' }), [{ path: 'log', action: 'restore' }, { path: 'other', action: 'delete' }]);
+  assert.deepEqual(await snaps.restore(ws, tree, paths, { turnId: 'second' }), { restored: [], removed: [], failed: [] });
+  assert.deepEqual(await snaps.plan(ws, tree, ['other'], { turnId: 'legacy' }), []);
+  assert.equal(read(ws, 'log'), 'new log');
+  assert.equal(read(ws, 'other'), 'new other');
+});
+
+test('rewind cannot replace a directory or another file matched by a pathspec', async () => {
+  const snaps = new Snapshots();
+  const ws = workspace('rewind-type-change');
+  write(ws, 'old', 'was a file');
+  write(ws, '[ab]', 'one');
+  write(ws, 'a', 'two');
+  const tree = await snaps.take(ws);
+  fs.unlinkSync(path.join(ws.path, 'old'));
+  write(ws, 'old/keep', 'not part of the rewind');
+  write(ws, '[ab]', 'changed');
+  write(ws, 'a', 'must survive');
+  const out = await snaps.restore(ws, tree!, ['old', '[ab]']);
+  assert.deepEqual(out, { restored: ['[ab]'], removed: [], failed: [] });
+  assert.equal(read(ws, 'old/keep'), 'not part of the rewind');
+  assert.equal(read(ws, 'a'), 'must survive');
+  assert.equal(read(ws, '[ab]'), 'one');
+});
+
+test('a transient missing cwd does not disable snapshots here or in other workspaces', async () => {
+  const snaps = new Snapshots();
+  const ws = workspace('temporarily-gone');
+  fs.rmdirSync(ws.path);
+  assert.equal(await snaps.take(ws), undefined);
+  assert.ok(await snaps.take(workspace('other-available')));
+  write(ws, 'file', 'back');
+  assert.ok(await snaps.take(ws));
+  fs.unlinkSync(path.join(ws.path, 'file'));
+  fs.rmdirSync(ws.path);
+  assert.equal(await snaps.take(ws), undefined);
+  assert.equal(snaps.reason(ws), undefined);
+  write(ws, 'file', 'back again');
+  assert.ok(await snaps.take(ws));
+});
+
 test('a snapshot repository that outgrew its limit starts over', async () => {
   const ws = workspace('outgrown');
   // Incompressible, so that the repository is a few dozen KB (Git reports its size in whole KiB).

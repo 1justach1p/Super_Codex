@@ -12,7 +12,7 @@
 // (`models[].slug`); error bodies are truncated and scrubbed of the key.
 
 import type { ModelInfo, Provider, Settings } from '../../../shared/types.ts';
-import { USER_AGENT, endpointCandidates, isFullUrl, modelsUrlFromFullUrl } from '../../engines/native/protocols/common.ts';
+import { providerHeaders, endpointCandidates, isFullUrl, modelsUrlFromFullUrl } from '../../engines/native/protocols/common.ts';
 import { listModels as adapterListModels } from '../../engines/native/protocols/index.ts';
 import { ProviderError, dispatcherFor, httpRequest } from '../../net.ts';
 
@@ -112,7 +112,7 @@ function numberOf(v: unknown): number | undefined {
 
 /** GET each candidate in order; only "no such route" (404/405) moves on to the next one. */
 export async function fetchModelsFromCandidates(p: Provider, settings: Settings, candidates: string[]): Promise<ModelInfo[]> {
-  const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...authHeaders(p), ...(p.headers ?? {}) };
+  const headers = providerHeaders(p, { accept: 'application/json', ...authHeaders(p) });
   const secrets = [p.apiKey ?? '', ...Object.values(p.headers ?? {})];
   let last: ProviderError | undefined;
   for (const url of candidates) {

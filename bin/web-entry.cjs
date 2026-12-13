@@ -9,7 +9,7 @@
 // when the sources differ. A failed or impossible build never stops the app: the bundle that is
 // there is served.
 //
-// Shared by bin/super-codex.mjs, the desktop shell and scripts/build-web.mjs.
+// Shared by bin/super-codex.mjs, the desktop launcher and scripts/build-web.mjs.
 
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -104,7 +104,7 @@ function ensureWeb(root, opts = {}) {
   return afterBuild(root, (r.error && r.error.message) || r.stderr || `exit code ${r.status}`);
 }
 
-/** ensureWeb without blocking the calling thread (the desktop shell draws its window meanwhile). */
+/** ensureWeb without blocking the calling thread. */
 function ensureWebAsync(root, opts = {}) {
   let p;
   try {

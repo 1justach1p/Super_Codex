@@ -1,5 +1,5 @@
 import { BadgeCheck, ChevronRight, Download, FolderPlus, KeyRound, Plus, WifiOff } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { api } from '../api.ts';
 import { useT } from '../i18n/index.ts';
@@ -9,22 +9,25 @@ import { cx } from '../util.ts';
 import { CommitModal } from './CommitDialog.tsx';
 import { Composer } from './Composer.tsx';
 import { FolderPickerModal } from './FolderPicker.tsx';
-import { ImportSessionsModal } from './importer/ImportSessions.tsx';
+import '../i18n/importer.ts';
+import '../i18n/officialAccounts.ts';
 import { PairingScreen } from './Pairing.tsx';
 import { RightPanel } from './RightPanel.tsx';
-import { HelpModal, ImportModal, ProviderModal, SettingsModal } from './Settings.tsx';
 import { setProviderView } from './settings/provider/state.ts';
 import { Sidebar } from './Sidebar.tsx';
 import { StartPage } from './StartPage.tsx';
-import { MobileHeader, TabStrip, TitleBar, TrafficLights } from './TitleBar.tsx';
+import { MobileHeader, TabStrip, TitleBar } from './TitleBar.tsx';
 import { Transcript } from './Transcript.tsx';
 import { HistoryView, PlansView, ScheduleModal, SearchView } from './Views.tsx';
 import { WorktreeGone } from './Worktree.tsx';
 
-/**
- * Nothing to talk to yet. Said where the user is looking, with the ways in: the providers
- * already set up in CC Switch on this computer, official account access, and API keys.
- */
+// Keep the editors, import preview and vendor catalogue off the chat startup path.
+const ImportSessionsModal = lazy(() => import('./importer/ImportSessions.tsx').then((m) => ({ default: m.ImportSessionsModal })));
+const SettingsLayer = lazy(async () => {
+  const { HelpModal, ImportModal, ProviderModal, SettingsModal } = await import('./Settings.tsx');
+  return { default: () => <><SettingsModal /><ProviderModal /><ImportModal /><HelpModal /></> };
+});
+
 /** What CC Switch offers, read at most once a minute (the welcome page comes back with every empty tab). */
 let ccSwitchFound: { at: number; n: Promise<number> } | undefined;
 
@@ -86,7 +89,7 @@ function Welcome({ threadId, path }: { threadId: string; path: string }) {
       <p className="welcome-path">{t('chat.emptyText', { path })}</p>
       <div className="welcome-chips">
         {suggestions.map((s, i) => (
-          <button key={s} type="button" className="welcome-chip" style={{ animationDelay: `${60 + i * 45}ms` }} onClick={() => actions.setDraft(threadId, s)}>
+          <button key={s} type="button" className="welcome-chip" style={{ animationDelay: `${60 + i * 45}ms` }} onClick={() => window.dispatchEvent(new CustomEvent('sc:append-draft', { detail: { threadId, text: s } }))}>
             {s}
           </button>
         ))}
@@ -131,7 +134,7 @@ function ChatView() {
             </Button>
           </header>
         ) : (
-          <header className="titlebar drag">{!sidebarOpen ? <TrafficLights /> : null}</header>
+          <header className="titlebar" />
         )}
         {booted && noModel ? (
           // Nothing set up at all: the model comes first (there is nothing to talk to without
@@ -245,12 +248,12 @@ function useTurnNotifications(): void {
 export function App() {
   const t = useT();
   const phase = useStore((s) => s.phase);
+  const modal = useStore((s) => s.modal?.type);
   const view = useStore((s) => s.view);
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const panelOpen = useStore((s) => s.panelOpen);
   const isMobile = useStore((s) => s.isMobile);
   const connected = useStore((s) => s.connected);
-  const controls = useStore((s) => s.settings?.desktop?.controls ?? 'mac');
   // The panel goes with a coding conversation, or a coding start page.
   const hasSession = useStore((s) => {
     const se = s.activeSessionId ? s.sessions[s.activeSessionId] : undefined;
@@ -263,17 +266,9 @@ export function App() {
     void actions.init();
   }, []);
 
-  useEffect(() => {
-    const d = window.scDesktop;
-    document.body.classList.toggle('desktop', !!d);
-    document.body.classList.toggle('controls-mac', !!d && controls === 'mac');
-    document.body.classList.toggle('controls-native', !!d && controls === 'native');
-    if (d) document.body.dataset.platform = d.platform;
-  }, [controls]);
-
   if (phase === 'loading') {
     return (
-      <div className="splash drag">
+      <div className="splash">
         <img src="/icon.svg" alt="" width={56} height={56} />
         <span className="spinner" />
       </div>
@@ -305,14 +300,13 @@ export function App() {
         </div>
       ) : null}
 
-      <SettingsModal />
-      <ProviderModal />
-      <ImportModal />
-      <HelpModal />
+      <Suspense fallback={null}>
+        {modal === 'import-sessions' ? <ImportSessionsModal /> : null}
+        {modal && ['settings', 'provider', 'help', 'import', 'confirm', 'prompt'].includes(modal) ? <SettingsLayer /> : null}
+      </Suspense>
       <CommitModal />
       <FolderPickerModal />
       <ScheduleModal />
-      <ImportSessionsModal />
       <ConfirmModal />
       <PromptModal />
       <Toasts />

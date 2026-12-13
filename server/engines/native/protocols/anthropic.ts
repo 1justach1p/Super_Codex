@@ -41,7 +41,7 @@ function tierOf(id: string): Tier {
   const s = bareModelId(id).toLowerCase();
   if (detectFamily(s) !== 'claude') return 'foreign';
   // Claude 4.6 and later use adaptive thinking; earlier models take a token budget.
-  if (/(fable|mythos)-5|opus-5|sonnet-5|haiku-5|opus-4-[6-9]|sonnet-4-[6-9]/.test(s)) return 'adaptive';
+  if (/(fable|mythos)-5|opus-5|sonnet-5|haiku-5|opus-4[.-][6-9]|sonnet-4[.-][6-9]/.test(s)) return 'adaptive';
   return 'budget';
 }
 
@@ -76,10 +76,11 @@ async function clientFor(provider: Provider, settings: Settings): Promise<Anthro
   const cacheKey = [provider.id, base, key, provider.proxy ?? '', settings.proxy.mode, settings.proxy.url ?? '', authMode, version, JSON.stringify(provider.headers ?? {}), provider.options?.fullUrl ?? '', provider.options?.userAgent ?? ''].join('|');
   let c = clients.get(cacheKey);
   if (c) return c;
-  const headers: Record<string, string | null> = providerHeaders(provider);
-  if (authMode === 'both' || authMode === 'x-api-key') headers['x-api-key'] = key;
-  if (authMode === 'x-api-key') headers.authorization = null;
-  if (version) headers['anthropic-version'] = version;
+  const headers: Record<string, string | null> = providerHeaders(provider, {
+    ...(authMode === 'both' || authMode === 'x-api-key' ? { 'x-api-key': key } : {}),
+    ...(version ? { 'anthropic-version': version } : {}),
+  });
+  if (authMode === 'x-api-key' && !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) headers.authorization = null;
   c = new Anthropic({
     apiKey: key,
     baseURL: base,
@@ -344,10 +345,12 @@ function said(e: { message: string; error?: unknown }): string {
 }
 
 function mapError(e: unknown, signal?: AbortSignal): Error {
+  if (signal?.aborted) return abortError();
+  if (e instanceof ProviderError) return e;
   // Errors of the SDK can only come from the SDK: when it is not loaded, this is something else.
   const Anthropic = sdk;
-  if (!Anthropic) return signal?.aborted ? abortError() : e instanceof Error ? e : new Error(String(e));
-  if (e instanceof Anthropic.APIUserAbortError || signal?.aborted) return abortError();
+  if (!Anthropic) return e instanceof Error ? e : new Error(String(e));
+  if (e instanceof Anthropic.APIUserAbortError) return abortError();
   if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
     // Relays answer 403 for an empty balance as readily as for a bad key.
     const text = said(e);
@@ -382,6 +385,7 @@ function mapError(e: unknown, signal?: AbortSignal): Error {
     if (!status && transientStreamError(`${type} ${text}`)) return new ProviderError('SERVER', text);
     return new ProviderError('UNKNOWN', text, { status, retryable: false });
   }
+  if (e instanceof Error && (transientStreamError(e.message) || /terminated|stream.*(?:ended|closed|interrupt)|without.*(?:message|chunks)|connection.*reset|socket hang up/i.test(e.message))) return new ProviderError('STREAM', e.message);
   return e instanceof Error ? e : new Error(errMessage(e));
 }
 
@@ -393,8 +397,34 @@ async function* run(req: ModelRequest, built: { params: Record<string, unknown>;
 
   const toolIdByIndex = new Map<number, string>();
   let thinkingBlocks = 0;
-  for await (const ev of stream as AsyncIterable<any>) {
+  // Bound each wait for an event (including the first), not the whole answer. The SDK
+  // aborts its fetch on iterator.return(); report an idle timeout, not a user cancel.
+  async function* timedEvents() {
+    const iterator = (stream as AsyncIterable<any>)[Symbol.asyncIterator]();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      for (;;) {
+        const next = await Promise.race([
+          iterator.next(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new ProviderError('TIMEOUT', 'Anthropic stream timed out.')), 5 * 60_000);
+          }),
+        ]);
+        clearTimeout(timer);
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      clearTimeout(timer);
+      await iterator.return?.();
+    }
+  }
+  let stopped = false;
+  for await (const ev of timedEvents()) {
     switch (ev.type) {
+      case 'message_stop':
+        stopped = true;
+        break;
       case 'content_block_start': {
         const b = ev.content_block;
         if (b.type === 'tool_use') {
@@ -426,6 +456,7 @@ async function* run(req: ModelRequest, built: { params: Record<string, unknown>;
     }
   }
 
+  if (!stopped) throw new ProviderError('STREAM', 'Anthropic stream ended before message_stop.');
   const final: any = await stream.finalMessage();
   const parts: AssistantPart[] = [];
   for (const b of final.content ?? []) {

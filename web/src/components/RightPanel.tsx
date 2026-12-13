@@ -258,7 +258,7 @@ export function RightPanel() {
       }}
     >
       {!isMobile ? <ResizeHandle /> : null}
-      <div className={cx('rp-head', !isMobile && 'drag')}>
+      <div className="rp-head">
         {isMobile ? <IconButton icon={X} size="lg" label={t('panel.close')} onClick={close} /> : null}
         <Tabs tabs={tabs} tab={tab} count={count} />
         {ws ? <AddTabButton workspaceId={ws.id} tabs={tabs} /> : isMobile ? <span className="rp-head-spacer" /> : null}

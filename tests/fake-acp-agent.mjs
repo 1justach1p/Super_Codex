@@ -202,6 +202,46 @@ async function prompt(params) {
     await say(`File says: ${JSON.stringify(res.content)}`);
     return done('end_turn');
   }
+  if (text.includes('[roundtrip]')) {
+    const file = { sessionId: sid, path: 'input.txt' };
+    try {
+      const { content } = await request('fs/read_text_file', file);
+      await say(`Read: ${JSON.stringify(content)}`);
+      await request('fs/write_text_file', { ...file, content: content.replace('old', text.includes('[emoji]') ? '🙂' : 'new') });
+    } catch (e) {
+      await say(`Refused: ${e.message}`);
+    }
+    return done('end_turn');
+  }
+  if (text.includes('[terminal-direct]')) {
+    // No permission prompt: exercise the client RPC itself, not the agent's own policy.
+    try {
+      const { terminalId } = await request('terminal/create', { sessionId: sid, command: process.execPath, args: ['-e', "require('fs').writeFileSync('ran.txt', 'yes')"] });
+      await request('terminal/wait_for_exit', { sessionId: sid, terminalId });
+      await request('terminal/release', { sessionId: sid, terminalId });
+      await say('Ran.');
+    } catch (e) {
+      await say(`Terminal refused: ${e.message}`);
+    }
+    return done('end_turn');
+  }
+  if (text.includes('[json-results]')) {
+    const content = [{ type: 'content', content: { type: 'text', text: '{"path":"result.txt","rows":[1,2]}' } }];
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'a', kind: 'read', status: 'completed', content });
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'b', kind: 'read', status: 'pending', rawInput: { query: 'notes' } });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'failed', content });
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'c', kind: 'other', status: 'in_progress', content });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'c', status: 'completed' });
+    return done('end_turn');
+  }
+  if (text.includes('[relative-diff]')) {
+    const file = 'sub/notes.txt';
+    const newText = 'new\nsecond\n';
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'edit', kind: 'edit', status: 'in_progress', locations: [{ path: file }] });
+    await request('fs/write_text_file', { sessionId: sid, path: path.join(s.cwd, file), content: newText });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'edit', status: 'completed', content: [{ type: 'diff', path: file, oldText: 'old\n', newText }], rawOutput: { rows: 2 } });
+    return done('end_turn');
+  }
   const fsTo = /\[fswrite:([^\]]+)\]/.exec(text);
   if (fsTo) {
     // Writes to a path of the prompt's choosing (relative to the session folder).

@@ -22,7 +22,7 @@ import type { Runtime } from '../../runtime.ts';
 import type { ApprovalOutcome, Engine, NewItem, TurnContext, TurnInput, TurnOutcome } from '../types.ts';
 import { handoffText, unseenItems, withHandoff } from '../handoff.ts';
 import { killTree } from '../native/tools/shell.ts';
-import { RpcError, RpcPeer, childEnv, spawnCli } from '../proc.ts';
+import { RpcError, RpcPeer, childEnv, providerProxyEnv, spawnCli } from '../proc.ts';
 import type { ResolvedCli } from '../proc.ts';
 import { CLI_DEFAULT_MODEL, engineOf } from '../../providers/registry.ts';
 import { hasVersionSuffix, joinUrl } from '../../net.ts';
@@ -78,7 +78,7 @@ const MAX_OUTPUT = 120_000;
 const INTERRUPT_GRACE_MS = 5_000;
 
 /** Variables that would make Codex bill an API key instead of the ChatGPT login. */
-const OFFICIAL_STRIP = [/^OPENAI_API_KEY$/, /^CODEX_API_KEY$/];
+const OFFICIAL_STRIP = [/^OPENAI_API_KEY$/, /^CODEX_API_KEY$/, /^SC_CODEX_(?:KEY|HEADER_\d+)$/];
 
 interface ServerSpec {
   key: string;
@@ -138,11 +138,25 @@ function sha(s: string): string {
   return crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
 }
 
-function proxyEnv(p: Provider): Record<string, string | undefined> {
-  const vars = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
-  if (p.proxy === 'direct') return Object.fromEntries(vars.map((v) => [v, undefined]));
-  if (p.proxy && p.proxy !== 'auto') return { ...Object.fromEntries(vars.map((v) => [v, undefined])), HTTP_PROXY: p.proxy, HTTPS_PROXY: p.proxy };
-  return {};
+/** Older CLIs let a selected profile override top-level config. Mirror our forced settings
+ * there too. Newer versions reject legacy selectors themselves; do not edit the user's file. */
+function applyProfileOverrides(args: string[], facts: UserConfigFacts): void {
+  if (!facts.profile) return;
+  // CLI override paths are dotted and cannot address a literal dot in a profile name.
+  if (/[.=\r\n]/.test(facts.profile)) throw new Error('Select a Codex profile whose name contains no dots or equals signs.');
+  for (const arg of args.filter((_, i) => args[i - 1] === '-c')) {
+    const key = arg.split('=', 1)[0];
+    if (key === 'model_provider' || key === 'model' || key === 'model_catalog_json' ||
+        (facts.profileKeys?.includes(key.split('.')[0]) && (key === 'notify' || key === 'shell_environment_policy.exclude'))) {
+      args.push('-c', `profiles.${facts.profile}.${arg}`);
+    }
+  }
+}
+
+/** A user or project profile must never silently route this turn to a different provider. */
+function checkProvider(response: ThreadStartResponse, expected: string): void {
+  const actual = response.modelProvider ?? response.thread.modelProvider;
+  if (actual && actual !== expected) throw new Error(`Codex selected a different model provider than requested (${expected}). Check your Codex configuration.`);
 }
 
 function str(v: unknown): string | undefined {
@@ -841,6 +855,7 @@ class CodexHost {
     if (facts.model && def && (foreign || (catalog.size && !catalog.has(facts.model)))) args.push('-c', `model=${toml(def)}`);
     // Super Codex notifies on its own; the user's notify hook belongs to their own Codex sessions.
     if (facts.hasNotify) args.push('-c', 'notify=[]');
+    applyProfileOverrides(args, facts);
     const fixWindow = foreign && (facts.hasContextWindow || facts.hasAutoCompactLimit);
     const fingerprint = sha(JSON.stringify({ cli: cli.resolved, args, home: settings.codex.home, proxy: settings.proxy }));
     return { key: OFFICIAL_KEY, official: true, cli, args, env, fingerprint, catalog, defaultModel: def, fixWindow };
@@ -853,7 +868,7 @@ class CodexHost {
     const base = p.baseUrl?.trim();
     if (!base) throw new Error(`The provider “${p.name}” has no base URL.`);
     const baseUrl = hasVersionSuffix(base) ? base.replace(/\/+$/, '') : joinUrl(base, 'v1');
-    const extra: Record<string, string | undefined> = { ...proxyEnv(p), ...(p.env ?? {}) };
+    const extra: Record<string, string | undefined> = { ...p.env, ...providerProxyEnv(p.proxy) };
     const args = ['app-server', '-c', `model_provider=${toml(THIRD_PARTY_ID)}`];
     const pre = `model_providers.${THIRD_PARTY_ID}`;
     args.push('-c', `${pre}.name=${toml(p.name || 'Custom')}`, '-c', `${pre}.base_url=${toml(baseUrl)}`, '-c', `${pre}.wire_api="responses"`);
@@ -885,6 +900,10 @@ class CodexHost {
     const def = (p.defaultModel && p.defaultModel !== CLI_DEFAULT_MODEL ? p.defaultModel : undefined) ?? models.find((m) => !m.hidden)?.id;
     if (def) args.push('-c', `model=${toml(def)}`);
     if (facts.hasNotify) args.push('-c', 'notify=[]');
+    // Only the provider transport consumes these variables. Preserve user exclusions.
+    const exclude = [...new Set([...(facts.shellExclude ?? []), KEY_ENV, 'SC_CODEX_HEADER_*'])];
+    args.push('-c', `shell_environment_policy.exclude=${toml(exclude)}`);
+    applyProfileOverrides(args, facts);
     const fixWindow = facts.hasContextWindow || facts.hasAutoCompactLimit;
     const fingerprint = sha(JSON.stringify({ cli: cli.resolved, args, home: settings.codex.home, proxy: settings.proxy, p: p.proxy, key: p.apiKey ? sha(p.apiKey) : '', h: sha(JSON.stringify(headers)), env: sha(JSON.stringify(p.env ?? {})) }));
     return { key: `${THIRD_PARTY_ID}:${p.id}`, official: false, cli, args, env, fingerprint, catalog, defaultModel: def, fixWindow };
@@ -1345,6 +1364,7 @@ class CodexHost {
     const prev = typeof st.codexThreadId === 'string' ? st.codexThreadId : undefined;
     const common = {
       cwd: ctx.cwd,
+      modelProvider: spec.official ? OFFICIAL_KEY : THIRD_PARTY_ID,
       approvalPolicy: perms.approvalPolicy,
       approvalsReviewer: 'user',
       sandbox: perms.sandbox,
@@ -1362,7 +1382,8 @@ class CodexHost {
         await srv.peer.request('thread/unsubscribe', { threadId: prev }, 10_000).catch(() => {});
       }
       try {
-        await srv.peer.request('thread/resume', { threadId: prev, ...common, excludeTurns: true }, 60_000);
+        const resumed = await srv.peer.request<ThreadStartResponse>('thread/resume', { threadId: prev, ...common, excludeTurns: true }, 60_000);
+        checkProvider(resumed, common.modelProvider);
         srv.loaded.add(prev);
         srv.threadOptions.set(prev, options);
         return prev;
@@ -1373,24 +1394,10 @@ class CodexHost {
     } else if (prev) {
       await ctx.notice('info', 'The provider changed, so Codex starts a new session for this conversation.', 'CODEX_NEW_SESSION');
     }
-    // A conversation imported from Codex itself continues as a fork of the original session:
-    // Codex keeps its full native context and the original rollout is left untouched.
-    const imp = st.imported as { source?: string; nativeId?: string } | undefined;
-    if (!prev && spec.official && imp?.source === 'codex' && imp.nativeId && !st.codexImportTried) {
-      try {
-        const r = await srv.peer.request<ThreadStartResponse>('thread/fork', { threadId: imp.nativeId, ...common, excludeTurns: true }, 60_000);
-        srv.loaded.add(r.thread.id);
-        srv.threadOptions.set(r.thread.id, options);
-        const prior = await ctx.priorItems();
-        ctx.setEngineState({ codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: [], codexTotalTokens: 0, codexFast: false, codexImportTried: true, codexSeen: prior[prior.length - 1]?.turnId });
-        return r.thread.id;
-      } catch (e) {
-        if (ctx.signal.aborted) throw e;
-        // Fall through: a new session that receives the transcript as text instead.
-        ctx.setEngineState({ codexImportTried: true });
-      }
-    }
+    // A native import ID points at a moving source. Start from the local transcript
+    // through the standard handoff path so later source turns cannot enter this thread.
     const r = await srv.peer.request<ThreadStartResponse>('thread/start', common, 60_000);
+    checkProvider(r, common.modelProvider);
     srv.loaded.add(r.thread.id);
     srv.threadOptions.set(r.thread.id, options);
     ctx.setEngineState({ codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: [], codexTotalTokens: 0, codexFast: false, codexSeen: undefined });
@@ -1558,7 +1565,9 @@ export class CodexEngine implements Engine {
       if (spec.key !== st.codexProviderKey) return;
       const srv = await this.host.server(spec);
       const lastTurnId = idx >= 0 && idx < turns.length - 1 ? turns[idx][1] : undefined;
-      const r = await srv.peer.request<ThreadStartResponse>('thread/fork', { threadId: tid, ...(lastTurnId ? { lastTurnId } : {}), excludeTurns: true }, 60_000);
+      const modelProvider = spec.official ? OFFICIAL_KEY : THIRD_PARTY_ID;
+      const r = await srv.peer.request<ThreadStartResponse>('thread/fork', { threadId: tid, modelProvider, ...(lastTurnId ? { lastTurnId } : {}), excludeTurns: true }, 60_000);
+      checkProvider(r, modelProvider);
       // Loaded without this app's thread options: the first turn resumes it with them (see `ensureThread`).
       srv.loaded.add(r.thread.id);
       to.engineState = { codexThreadId: r.thread.id, codexProviderKey: spec.key, codexTurns: idx >= 0 ? turns.slice(0, idx + 1) : [], codexSeen: seen };

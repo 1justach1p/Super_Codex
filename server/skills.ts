@@ -132,9 +132,10 @@ export async function listSkills(cwd: string): Promise<Skill[]> {
 export const BUILTIN_COMMANDS: (CommandInfo & { prompt?: string })[] = [
   { name: 'new', kind: 'builtin', description: 'Start a new conversation tab' },
   { name: 'compact', kind: 'builtin', description: 'Summarise the conversation to free up context' },
+  { name: 'autocompact', kind: 'builtin', description: 'Toggle automatic context compaction', argumentHint: '[on|off]' },
   { name: 'plan', kind: 'builtin', description: 'Toggle plan mode (propose before changing anything)' },
   { name: 'goal', kind: 'builtin', description: 'Set a standing goal: the agent keeps working until it is achieved', argumentHint: '<what to achieve> · pause · resume · clear' },
-  { name: 'model', kind: 'builtin', description: 'Choose the model' },
+  { name: 'model', kind: 'builtin', description: 'Choose the model', argumentHint: '[provider/model]' },
   { name: 'permissions', kind: 'builtin', description: 'Choose what the agent is allowed to do' },
   { name: 'fast', kind: 'builtin', description: 'Turn fast mode on or off' },
   { name: 'status', kind: 'builtin', description: 'Show the conversation’s setup and token usage' },

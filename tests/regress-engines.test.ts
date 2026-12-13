@@ -12,7 +12,7 @@ import type { ClaudeSdk, QueryLike } from '../server/engines/claude/sdk.ts';
 import { handoffText, historyFromItems } from '../server/engines/handoff.ts';
 import { EngineManager } from '../server/engines/manager.ts';
 import type { EngineController } from '../server/engines/manager.ts';
-import { RpcPeer, resolveCli, runCli } from '../server/engines/proc.ts';
+import { RpcPeer, resolveCli, runCli, spawnCli } from '../server/engines/proc.ts';
 import type { TurnContext } from '../server/engines/types.ts';
 import { ensureDataDirs, setDataHome } from '../server/paths.ts';
 import { Store } from '../server/store.ts';
@@ -144,6 +144,53 @@ test('claude: a turn stopped while Claude Code is being started sends nothing', 
   }
 });
 
+test('B27: an exit during prompt preparation settles the unsent turn and preserves the startup error', { timeout: 5000 }, async () => {
+  for (const throws of [false, true]) {
+    const sent: unknown[] = [];
+    let begin!: () => void;
+    let close!: () => void;
+    const preparing = new Promise<void>((resolve) => (begin = resolve));
+    const closed = new Promise<void>((resolve) => (close = resolve));
+    const fake: ClaudeSdk = {
+      query: ({ prompt, options }) => {
+        void (async () => { for await (const m of prompt) sent.push(m); })();
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'system', subtype: 'init', session_id: 'not-accepted' };
+            await preparing;
+            options?.stderr?.('startup diagnostic\n');
+            if (throws) throw new Error('SDK stopped');
+          },
+          close,
+        } as unknown as QueryLike;
+      },
+    };
+    const engine = new ClaudeEngine({ store: {} } as never, { executablePath: () => undefined, adaptiveFor: () => undefined } as never, { loadSdk: async () => fake });
+    const thread = { id: 'th_early', permissionMode: 'auto', planMode: false, effort: null, fast: false, engineState: {} } as unknown as Thread;
+    const ctx = {
+      thread, cwd: tmp, turnId: 'tu_early', settings, signal: new AbortController().signal,
+      input: { text: 'not delivered', attachments: [] },
+      resolved: { provider: { id: 'cc', type: 'claude-code' }, model: { id: 'default' } },
+      priorItems: async () => {
+        begin();
+        await closed; // the pump has already ended by the time the prompt can be enqueued
+        return [];
+      },
+      setEngineState: (patch: Record<string, unknown>) => (thread.engineState = { ...thread.engineState, ...patch }),
+    } as unknown as TurnContext;
+    try {
+      const result = await engine.runTurn(ctx);
+      assert.equal(result.status, 'failed');
+      assert.match(result.error ?? '', throws ? /SDK stopped.*startup diagnostic/ : /exited.*startup diagnostic/);
+      assert.deepEqual(sent, []);
+      assert.notEqual(thread.engineState?.claudeSeen, ctx.turnId);
+      assert.equal(thread.engineState?.claudeSessionId, undefined);
+    } finally {
+      engine.closeAll();
+    }
+  }
+});
+
 // ───────────── Claude Code: environment ─────────────
 
 test('claude env: inherited official credentials never reach a third-party gateway; nested sessions keep Git Bash', () => {
@@ -156,12 +203,32 @@ test('claude env: inherited official credentials never reach a third-party gatew
     assert.equal(env.ANTHROPIC_API_KEY, undefined, 'the user’s own Anthropic key is not sent along');
     assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
     const official = claudeEnv(settings, { id: 'cc', type: 'claude-code' } as never);
+    assert.equal(official.CLAUDE_CODE_OAUTH_TOKEN, 'own-login');
+    assert.equal(claudeEnv(settings).CLAUDE_CODE_OAUTH_TOKEN, 'own-login', 'controller keeps the official login too');
     assert.equal(official.CLAUDE_CODE_GIT_BASH_PATH, 'C:\\Git\\bin\\bash.exe');
     assert.equal(official.CLAUDE_CODE_SSE_PORT, undefined, 'the host session’s plumbing still goes');
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
   }
+});
+
+test('Claude provider proxy and custom headers take priority over global settings and provider env', () => {
+  const global: Settings = { ...settings, proxy: { mode: 'custom', url: 'http://global.example:8080' } };
+  const provider = {
+    id: 'gw', type: 'anthropic', runner: 'cli', apiKey: 'gw-key', baseUrl: 'https://gw.example', models: [],
+    env: { ANTHROPIC_CUSTOM_HEADERS: 'X-Old: keep\r\nx-org: stale', HTTPS_PROXY: 'http://env.example', all_proxy: 'http://other.example', CLAUDE_CODE_OAUTH_TOKEN: 'ignored' },
+    headers: { 'X-Org': 'new', 'X-Other': 'a: b' },
+  };
+  const env = claudeEnv(global, { ...provider, proxy: 'http://provider.example:1234' } as never);
+  assert.equal(env.HTTP_PROXY, 'http://provider.example:1234');
+  assert.equal(env.HTTPS_PROXY, env.HTTP_PROXY);
+  assert.equal(env.all_proxy, undefined);
+  assert.equal(env.ANTHROPIC_CUSTOM_HEADERS, 'X-Old: keep\nX-Org: new\nX-Other: a: b');
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  const direct = claudeEnv(global, { ...provider, proxy: 'direct' } as never);
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) assert.equal(direct[k], undefined, k);
+  assert.equal(claudeEnv(global, { ...provider, env: {}, proxy: 'auto' } as never).HTTPS_PROXY, global.proxy.url);
 });
 
 // ───────────── processes ─────────────
@@ -173,9 +240,47 @@ test('RpcPeer: a child that exits without closing its pipes still rejects what i
   const pending = peer.request('session/prompt');
   proc.exitCode = 1;
   proc.emit('exit', 1, null);
+  assert.equal(peer.alive, false);
   await assert.rejects(pending, /agent exited with code 1 while waiting for session\/prompt/);
+  assert.ok(proc.stdout.destroyed && proc.stderr.destroyed && proc.stdin.destroyed);
   proc.emit('close', 1);
   assert.equal(exits, 1);
+});
+
+test('RpcPeer: a final response in the pipe after exit wins before close, even on repeated shutdown', async () => {
+  const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), exitCode: null as number | null });
+  let exits = 0;
+  const peer = new RpcPeer(proc as never, { name: 'agent', onNotification: () => {}, onRequest: () => null, onExit: () => void exits++ });
+  const pending = peer.request('session/prompt');
+  peer.close();
+  peer.close();
+  await assert.rejects(peer.request('after-close'), /not running/);
+  proc.exitCode = 0;
+  proc.emit('exit', 0, null);
+  proc.stdout.write('{"id":1,"result":"done"}\n');
+  proc.emit('close', 0);
+  assert.equal(await pending, 'done');
+  assert.equal(exits, 1);
+});
+
+test('POSIX: timed-out probes and closed RPC launchers stop their grandchildren', { skip: process.platform === 'win32', timeout: 15_000 }, async () => {
+  const cli = { file: process.execPath, prefix: [], resolved: process.execPath };
+  for (const mode of ['probe', 'rpc']) {
+    const marker = path.join(tmp, `stopped-${mode}`);
+    const child = `process.on('SIGTERM', () => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'stopped'); process.exit(); });
+      console.log(JSON.stringify({ method: 'ready' })); setTimeout(() => process.exit(), 8000);`;
+    const launcher = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(child)}], { stdio: ['ignore', 'inherit', 'inherit'] });`;
+    if (mode === 'probe') {
+      const r = await runCli(cli, ['-e', launcher], { timeoutMs: 1500 });
+      assert.match(r.out, /ready/);
+    } else {
+      const proc = spawnCli(cli, ['-e', launcher]);
+      await new Promise<void>((resolve) => {
+        const peer = new RpcPeer(proc, { name: 'wrapper', onNotification: () => peer.close(), onExit: () => resolve(), onRequest: () => null });
+      });
+    }
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'stopped');
+  }
 });
 
 test('cmd.exe fallback: a batch file in a folder with spaces gets its arguments intact', { skip: process.platform !== 'win32' }, async () => {

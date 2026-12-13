@@ -1,9 +1,9 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
+import path from 'node:path';
 import { buildApi } from './api.ts';
 import { Auth } from './auth.ts';
 import { EngineManager } from './engines/manager.ts';
@@ -24,13 +24,12 @@ import { Store } from './store.ts';
 import { SystemProxyFollower } from './sysproxy.ts';
 import type { ProxyInUse } from './sysproxy.ts';
 import { UsageLog } from './usage.ts';
-import { HttpError, errMessage, isWindows, localIPs, readJsonSync, writeFileAtomic } from './util.ts';
+import { HttpError, errMessage, localIPs, readJsonSync, writeFileAtomic } from './util.ts';
 
 interface Args {
   port?: number;
   host?: string;
   lan?: boolean;
-  open: boolean;
   dataDir?: string;
   requireAuth: boolean;
   cert?: string;
@@ -46,7 +45,7 @@ class ArgError extends Error {}
  * that is more open than the one asked for.
  */
 function parseArgs(argv: string[]): Args {
-  const a: Args = { open: false, requireAuth: false, help: false };
+  const a: Args = { requireAuth: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
@@ -80,10 +79,6 @@ function parseArgs(argv: string[]): Args {
         flag();
         a.lan = false;
         break;
-      case '--open':
-        flag();
-        a.open = true;
-        break;
       case '--data-dir':
         a.dataDir = value();
         break;
@@ -111,6 +106,48 @@ function parseArgs(argv: string[]): Args {
 
 /** Exit code when another server already holds the data directory (the launchers know it). */
 const ALREADY_RUNNING = 3;
+
+// Publish a nonempty directory in one rename. A contender may remove only the marker
+// of a dead owner, never the marker of the process that won a concurrent recovery.
+function claimDirectory(): boolean {
+  const lock = dataDir('server.lock');
+  const stage = fs.mkdtempSync(dataDir('starting-'));
+  const owner = String(process.pid);
+  const marker = path.join(stage, owner);
+  try {
+    fs.writeFileSync(marker, '');
+    for (let i = 0; i < 3; i++) {
+      try {
+        fs.renameSync(stage, lock);
+        process.once('exit', () => {
+          try { fs.unlinkSync(path.join(lock, owner)); fs.rmdirSync(lock); } catch { /* stale lock recovered on startup */ }
+        });
+        return true;
+      } catch (e) {
+        let entries: string[];
+        try { entries = fs.readdirSync(lock); }
+        catch (err) {
+          // The previous owner (or another contender) removed it after the rename failed.
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT' && i < 2) continue;
+          throw e;
+        }
+        for (const id of entries) {
+          if (!/^\d+$/.test(id)) return false;
+          // Our own PID can only be a stale marker left before the OS reused that PID.
+          if (id !== owner) {
+            try { process.kill(Number(id), 0); return false; }
+            catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return false; }
+          }
+          fs.rmSync(path.join(lock, id), { force: true });
+        }
+        try { fs.rmdirSync(lock); } catch { /* another starter won */ }
+      }
+    }
+    return false;
+  } finally {
+    if (fs.existsSync(stage)) { fs.rmSync(marker, { force: true }); fs.rmdirSync(stage); }
+  }
+}
 
 /** True when something answers HTTP at `url` within `timeoutMs` (any status will do). */
 function answers(url: string, timeoutMs: number): Promise<boolean> {
@@ -162,7 +199,6 @@ Usage: super-codex [options]
       --lan           Accept connections from other devices on the network
       --no-lan        Listen on this computer only
       --host <addr>   Bind to a specific address
-      --open          Open the app in a browser window when ready
       --require-auth  Require pairing even for connections from this computer
       --cert/--key    TLS certificate and key (PEM files) to serve over HTTPS
       --data-dir <d>  Where to keep settings and conversations (default: ~/.super-codex)
@@ -189,6 +225,10 @@ async function main(): Promise<void> {
   const other = await runningServer();
   if (other) {
     console.log(`Super Codex is already running at ${other.url} (pid ${other.pid})`);
+    process.exit(ALREADY_RUNNING);
+  }
+  if (!claimDirectory()) {
+    console.error('Super Codex is already starting or running in this data directory.');
     process.exit(ALREADY_RUNNING);
   }
 
@@ -348,7 +388,7 @@ async function main(): Promise<void> {
   };
 
   const serverFile = dataDir('server.json');
-  /** Where this server is, for launchers and the desktop shell (`<dataDir>/server.json`). */
+  /** Where this server is, for the launchers (`<dataDir>/server.json`). */
   const advertise = () => {
     const h = listeningHost;
     const shown = !h || h === '0.0.0.0' || h === '::' || h === '127.0.0.1' || h === '::1' ? 'localhost' : h.includes(':') ? `[${h}]` : h;
@@ -382,7 +422,7 @@ async function main(): Promise<void> {
         listeningPort = addr && typeof addr === 'object' ? addr.port : port;
         listeningHost = host;
         boundWant = want;
-        banner(listeningPort, host, !!tls, auth.currentCode().code, store.settings.lan.enabled || !!args.host, args.requireAuth, sysProxy.inUse());
+        banner(listeningPort, host, !!tls, args.requireAuth ? auth.currentCode().code : '', store.settings.lan.enabled || !!args.host, args.requireAuth, sysProxy.inUse());
         advertise();
         return true;
       }
@@ -398,9 +438,24 @@ async function main(): Promise<void> {
     const host = args.host ?? (store.settings.lan.enabled ? '0.0.0.0' : '127.0.0.1');
     const old = server;
     if (old) {
-      if (want === boundWant && host === listeningHost) {
+      if ((want === boundWant || want === listeningPort) && host === listeningHost) {
+        // Saving the fallback port we already occupy must not close the PATCH socket.
+        boundWant = want;
         // A --port or --host given at start-up wins over the setting.
         if (args.port !== undefined || args.host !== undefined) console.log('[server] Started with --port/--host: the network setting applies when the server is started without them.');
+        return;
+      }
+      // Port changes can be bound first. Let the PATCH response on the old socket
+      // deliver the actual port even when the requested one was already taken.
+      if (want !== listeningPort && want !== boundWant) {
+        if (!(await bind(want, host))) throw new HttpError(409, 'Could not open the requested port.');
+        retiring = old;
+        sse.closeAll();
+        old.close(() => { if (retiring === old) retiring = undefined; });
+        old.closeIdleConnections();
+        const cut = setTimeout(() => old.closeAllConnections(), 5000);
+        cut.unref();
+        old.once('close', () => clearTimeout(cut));
         return;
       }
       const before = { port: listeningPort, host: listeningHost };
@@ -428,7 +483,7 @@ async function main(): Promise<void> {
 
   await listen();
   // Only this process's own file goes, and only when it stops.
-  process.on('exit', () => {
+  process.prependOnceListener('exit', () => {
     try {
       if (JSON.parse(fs.readFileSync(serverFile, 'utf8'))?.pid === process.pid) fs.rmSync(serverFile, { force: true });
     } catch {
@@ -437,22 +492,18 @@ async function main(): Promise<void> {
   });
   void engines.sync();
 
-  if (args.open) openBrowser(`${tls ? 'https' : 'http'}://localhost:${listeningPort}`);
-
   let closing = false;
   const shutdown = async (code = 0) => {
     if (closing) return;
     closing = true;
     console.log('\nShutting down…');
-    scheduler.stop();
+    // Drain independent writes even if another component fails while stopping.
+    const report = (e: unknown) => console.error(errMessage(e));
+    const schedulesSaved = scheduler.stop().catch(report);
     providerAccounts.shutdown();
-    try {
-      await Promise.race([Promise.all([runtime.shutdown(), mcp.shutdown()]), new Promise((r) => setTimeout(r, 5000))]);
-      killAllJobs();
-      await Promise.all([store.flush(), registry.flush()]);
-    } catch (e) {
-      console.error(errMessage(e));
-    }
+    await Promise.race([Promise.all([runtime.shutdown().catch(report), mcp.shutdown().catch(report)]), new Promise((r) => setTimeout(r, 5000))]);
+    await killAllJobs().catch(report);
+    await Promise.all([schedulesSaved, store.flush().catch(report), registry.flush().catch(report), auth.flush().catch(report)]);
     store.flushSync();
     process.exit(code);
   };
@@ -461,7 +512,7 @@ async function main(): Promise<void> {
   process.on('SIGHUP', () => void shutdown(0));
   // One stray error must not take the running conversations down with it, but state is saved at
   // once in case the process is in a bad way, and a server that keeps failing stops cleanly
-  // (the desktop app then offers to restart it) instead of limping on.
+  // instead of limping on.
   let failures: number[] = [];
   process.on('uncaughtException', (e) => {
     console.error('[uncaught]', e);
@@ -478,7 +529,7 @@ async function main(): Promise<void> {
     }
   });
   process.on('unhandledRejection', (e) => console.error('[unhandled]', e));
-  // A parent (desktop shell, launcher) can ask us to stop by closing our stdin.
+  // A parent launcher can ask us to stop by closing our stdin.
   if (process.env.SUPER_CODEX_EXIT_ON_STDIN_CLOSE === '1') process.stdin.on('end', () => void shutdown(0)).resume();
 }
 
@@ -489,22 +540,13 @@ function banner(port: number, host: string, tls: boolean, code: string, lan: boo
   lines.push('', `  This computer:   ${scheme}://localhost:${port}`);
   if (lan && host !== '127.0.0.1') {
     for (const ip of localIPs()) lines.push(`  Phone / tablet:  ${scheme}://${ip}:${port}`);
-    lines.push(`  Pairing code:    ${code}   (also shown, with a QR code, under Remote access in the app)`);
+    lines.push(code ? `  Pairing code:    ${code}` : '  Pair a device in Settings > Remote access.');
   } else {
     lines.push('  Network access is off (start with --lan or enable it under Remote access).');
     // With --require-auth even this computer must pair, so the code has to be shown somewhere.
     if (requireAuth) lines.push(`  Pairing code:    ${code}`);
   }
   console.log(lines.join('\n') + '\n');
-}
-
-function openBrowser(url: string): void {
-  try {
-    if (isWindows) spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    else spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
-  } catch {
-    /* the URL is printed in the banner */
-  }
 }
 
 main().catch((e) => {

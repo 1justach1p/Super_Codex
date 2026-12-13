@@ -1,16 +1,16 @@
-import { Archive, CalendarClock, ChevronRight, CircleGauge, CircleHelp, Copy, Ellipsis, FolderInput, FolderOpen, FolderPlus, GitBranch, GitBranchPlus, History, MessageSquare, PanelLeft, Pencil, Pin, Plus, Rows2, Search, Server, Settings, Settings2, Trash2 } from 'lucide-react';
+import { Archive, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleGauge, CircleHelp, Copy, Ellipsis, FolderInput, FolderOpen, FolderPlus, GitBranch, GitBranchPlus, Globe, History, MessageSquare, PanelLeft, Pencil, Pin, Plus, Rows2, Search, Server, Settings, Settings2, SquarePen, Trash2 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { memo, useMemo, useRef, useState } from 'react';
 import type { ID, Session, Thread, Workspace } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import { CentredText } from '../centred.tsx';
-import { useT } from '../i18n/index.ts';
-import { actions, projectOf, run, toast, topWorkspaces, useStore } from '../store.ts';
+import '../i18n/settings.ts';
+import { LOCALES, useT } from '../i18n/index.ts';
+import { actions, activeWorkspaceId, projectOf, run, toast, topWorkspaces, useStore } from '../store.ts';
 import type { View } from '../store.ts';
 import { Collapse, Dropdown, IconButton, MenuList, ModelGlyph, Popover, useNow } from '../ui.tsx';
 import type { MenuEntry } from '../ui.tsx';
 import { compact, copyText, cx, initial, load, relTime, save } from '../util.ts';
-import { TrafficLights } from './TitleBar.tsx';
 import { worktreeName } from './Worktree.tsx';
 
 type SessionState = 'running' | 'waiting' | 'error' | 'idle';
@@ -125,7 +125,6 @@ function WorkspaceGroup({ ws, sessions, activeId, threads, now, byId }: { ws: Wo
       icon: Copy,
       onClick: () => void copyText(ws.path).then((ok) => ok && toast(t('common.copied'), 'success', 1500)),
     },
-    ...(window.scDesktop ? [{ label: t('ws.reveal'), icon: FolderOpen, onClick: () => window.scDesktop!.showInFolder(ws.path) } as MenuEntry] : []),
     { type: 'sep' },
     {
       label: t('ws.remove'),
@@ -168,7 +167,7 @@ function WorkspaceGroup({ ws, sessions, activeId, threads, now, byId }: { ws: Wo
 function NavItem({ icon: I, label, active, onClick }: { icon: LucideIcon; label: string; active?: boolean; onClick: () => void }) {
   return (
     <button type="button" className={cx('side-nav', active && 'active')} onClick={onClick}>
-      <I size={13} strokeWidth={1.75} />
+      <I size={17} strokeWidth={1.75} />
       <span className="ellipsis">{label}</span>
     </button>
   );
@@ -199,6 +198,40 @@ function UsageMeter() {
   );
 }
 
+/** The app menu also puts language selection one click away from the shell. */
+function AppMenu() {
+  const t = useT();
+  const locale = useStore((s) => s.locale);
+  const [languages, setLanguages] = useState(false);
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLButtonElement>(null);
+  const close = () => { setOpen(false); setLanguages(false); };
+  const items: MenuEntry[] = [
+    { icon: Settings, label: t('nav.settings'), hint: /Mac/.test(navigator.userAgent) ? '⌘,' : 'Ctrl+,', onClick: () => actions.modal({ type: 'settings' }) },
+    { icon: CircleGauge, label: t('nav.usage'), onClick: () => actions.modal({ type: 'settings', tab: 'usage' }) },
+    { icon: Globe, label: t('settings.language'), hint: <ChevronRight size={15} />, onClick: () => { setOpen(true); setLanguages(true); } },
+    { icon: CircleHelp, label: t('nav.help'), onClick: () => actions.modal({ type: 'help' }) },
+    { type: 'sep' },
+    { icon: Server, label: t('nav.remote'), onClick: () => actions.modal({ type: 'settings', tab: 'remote' }) },
+    { icon: FolderInput, label: t('imp.entry'), onClick: () => actions.modal({ type: 'import-sessions' }) },
+  ];
+  const choices: MenuEntry[] = [
+    { icon: ChevronLeft, label: t('settings.language'), onClick: () => setOpen(true) },
+    { type: 'sep' },
+    ...LOCALES.map(({ id, label }) => ({ label, checked: id === locale, onClick: () => actions.setLocale(id) })),
+  ];
+  return (
+    <>
+      <button type="button" ref={ref} className={cx('app-menu-trigger', open && 'open')} aria-haspopup="menu" aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>
+        <img src="/icon.svg" alt="" width={24} height={24} />Super Codex<ChevronDown size={14} />
+      </button>
+      <Popover open={open} onClose={close} anchor={ref} width={264} className="app-menu">
+        <MenuList items={languages ? choices : items} onClose={close} />
+      </Popover>
+    </>
+  );
+}
+
 export function Sidebar() {
   const t = useT();
   const all = useStore((s) => s.workspaces);
@@ -207,6 +240,7 @@ export function Sidebar() {
   const sessions = useStore((s) => s.sessions);
   const threads = useStore((s) => s.threads);
   const activeId = useStore((s) => s.activeSessionId);
+  const activeWorkspace = useStore(activeWorkspaceId) ?? workspaces[0]?.id;
   const view = useStore((s) => s.view);
   const isMobile = useStore((s) => s.isMobile);
   const now = useNow(30_000);
@@ -242,13 +276,15 @@ export function Sidebar() {
 
   return (
     <aside className="sidebar" aria-label={t('nav.sidebar')}>
-      <div className="side-top drag">
-        <TrafficLights />
-        {!isMobile ? <IconButton icon={PanelLeft} iconSize={14} label={t('nav.toggleSidebar')} className="no-drag" onClick={() => actions.toggleSidebar(false)} /> : null}
+      <div className="side-top">
+        <AppMenu />
+        <span className="grow" />
+        {!isMobile ? <IconButton icon={PanelLeft} iconSize={17} label={t('nav.toggleSidebar')} onClick={() => actions.toggleSidebar(false)} /> : null}
       </div>
 
       <nav className="side-navs">
-        <NavItem icon={Plus} label={t('nav.newWorkspace')} onClick={() => void actions.pickWorkspace()} />
+        {activeWorkspace ? <NavItem icon={SquarePen} label={t('ws.newSession')} onClick={() => void actions.newSession(activeWorkspace)} /> : null}
+        <NavItem icon={FolderPlus} label={t('nav.openFolder')} onClick={() => void actions.pickWorkspace()} />
         <NavItem icon={History} label={t('nav.history')} active={view === 'history'} onClick={go('history')} />
         <NavItem icon={Search} label={t('nav.search')} active={view === 'search'} onClick={go('search')} />
         <NavItem icon={CalendarClock} label={t('nav.plans')} active={view === 'plans'} onClick={go('plans')} />
@@ -275,12 +311,12 @@ export function Sidebar() {
       <div className="side-bottom">
         <UsageMeter />
         <div className="side-tools">
-          <IconButton icon={FolderPlus} iconSize={14} label={t('nav.openFolder')} onClick={() => void actions.pickWorkspace()} />
-          <IconButton icon={CircleGauge} iconSize={14} label={t('nav.usage')} onClick={() => actions.modal({ type: 'settings', tab: 'usage' })} />
-          <IconButton icon={Server} iconSize={14} label={t('nav.remote')} onClick={() => actions.modal({ type: 'settings', tab: 'remote' })} />
+          <IconButton icon={FolderPlus} iconSize={16} label={t('nav.openFolder')} onClick={() => void actions.pickWorkspace()} />
+          <IconButton icon={CircleGauge} iconSize={16} label={t('nav.usage')} onClick={() => actions.modal({ type: 'settings', tab: 'usage' })} />
+          <IconButton icon={Server} iconSize={16} label={t('nav.remote')} onClick={() => actions.modal({ type: 'settings', tab: 'remote' })} />
           <span className="grow" />
-          <IconButton icon={CircleHelp} iconSize={14} label={t('nav.help')} onClick={() => actions.modal({ type: 'help' })} />
-          <IconButton icon={Settings} iconSize={14} label={t('nav.settings')} onClick={() => actions.modal({ type: 'settings' })} />
+          <IconButton icon={CircleHelp} iconSize={16} label={t('nav.help')} onClick={() => actions.modal({ type: 'help' })} />
+          <IconButton icon={Settings} iconSize={16} label={t('nav.settings')} onClick={() => actions.modal({ type: 'settings' })} />
         </div>
       </div>
     </aside>

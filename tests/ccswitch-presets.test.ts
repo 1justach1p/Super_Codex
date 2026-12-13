@@ -87,6 +87,19 @@ test('hand-written presets win on the same protocol + endpoint and keep their id
   for (const id of ['codex', 'claude-code', 'gemini-cli', 'kimi-cli', 'opencode', 'qwen-code', 'ollama', 'lmstudio', 'custom-chat']) assert.ok(byId(id), id);
 });
 
+test('plan-specific catalogues sharing a URL stay distinct; missing app labels do not create copies', () => {
+  const lite = byId('ccs-codex-tencent-token-plan-enterprise-lite-intl')!;
+  const same = ccs().filter((p) => p.type === lite.type && normEndpoint(p.baseUrl!) === normEndpoint(lite.baseUrl!));
+  assert.deepEqual(same.map((p) => p.plan).sort(), ['enterpriseLite', 'enterprisePro', 'tokenPlan']);
+  assert.equal(new Set(same.map((p) => p.editionLabel)).size, 3);
+  assert.ok(lite.models!.length < same.find((p) => p.plan === 'enterprisePro')!.models!.length);
+  const go = byId('ccs-codex-opencode-go')!;
+  assert.equal(ccs().filter((p) => p.type === go.type && normEndpoint(p.baseUrl!) === normEndpoint(go.baseUrl!)).length, 1);
+  const kimi = byId('ccs-claude-kimi-for-coding-global')!;
+  assert.equal(kimi.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '262144');
+  assert.equal(kimi.env?.ANTHROPIC_AUTH_TOKEN, undefined);
+});
+
 test('spot checks: Kimi, DeepSeek, Zhipu', () => {
   const kimi = byId('ccs-claude-kimi')!;
   assert.equal(kimi.type, 'anthropic');

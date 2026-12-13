@@ -1,6 +1,6 @@
 # Super Codex
 
-Super Codex is a multi-model coding agent with the same interface on desktop and phone. Its built-in engine connects to GPT, Claude, Gemini, Grok, Kimi, DeepSeek, GLM, and other models through official account authorization, API keys, or compatible endpoints.
+Super Codex is a multi-model coding agent with a native Windows client and an optional mobile web interface sharing the same service. Its built-in engine connects to GPT, Claude, Gemini, Grok, Kimi, DeepSeek, GLM, and other models through official account authorization, API keys, or compatible endpoints.
 
 [简体中文](../README.md) · [Français](README.fr.md)
 
@@ -40,9 +40,9 @@ npm run build
 npm start
 ```
 
-Then open <http://localhost:4680>. On Windows you can also double-click `start.cmd` or use the **Super Codex** desktop shortcut (created by `npm run shortcut`; it opens the desktop window).
+On Windows, `npm start`, `npm run app` and `start.cmd` open **Super Codex.exe**. `npm run shortcut` creates or updates a direct desktop shortcut to the executable.
 
-The desktop app is built on Electron; if there is no executable under `node_modules/electron/dist` yet, run `npm run desktop:install` once, then start it with `npm run desktop` or the shortcut.
+The Windows client is written in C# and WPF. It does not require Electron, WebView2, Chromium, or a browser window. `npm run build:desktop` uses the system .NET Framework 4.8 compiler and no NuGet packages. `npm run server` runs the service alone, as does `npm start` on macOS and Linux.
 
 Useful options: `--port 4700`, `--no-lan` (listen on this computer only), `--require-auth` (require pairing even locally), `--cert x.pem --key y.pem` (HTTPS), `--data-dir <folder>`.
 
@@ -159,7 +159,8 @@ When you add a provider, the edition selected by default among a vendor's severa
 
 - Search, filter by project folder and preview before importing; by default each conversation goes to the workspace of its original folder.
 - A single file can be dropped in as well: a Codex or Claude Code session file, or a ChatGPT / Claude.ai data export (`conversations.json`).
-- **Continuing**: a conversation imported from Codex and continued with the official Codex CLI forks the original session, so Codex keeps its full native context and the original is untouched; the same goes for Claude Code (in the original folder). Continued with any other model, the earlier turns are handed over as context.
+- **Continuing**: imported conversations use their local snapshot, including when you return to Codex or Claude Code. Later messages in the external session are not silently included. Handoffs use text, which may be shortened to the most recent part of long conversations.
+- Uploads are limited to 200 MiB (400 MiB decompressed). A single JSON document that cannot be processed in parts is limited to 32 MiB; split larger files first.
 - Everything is parsed on this computer; nothing is uploaded and the other agents' data is never modified.
 
 ## Standing goals and background commands
@@ -228,35 +229,22 @@ Approval requests appear on every connected device, and any of them can answer.
 
 The "Scheduled" page creates timed tasks (every N minutes, daily, weekly, once at a given time). Each run opens a new session in the chosen workspace and sends the saved prompt. Super Codex has to be running.
 
-## Desktop app and font rendering
+## App window and composer
 
-The desktop app is a frameless Electron window; see [desktop.md](desktop.md). The interface uses only fonts installed on the system (no bundled web fonts) and by default enables the Chromium setting MacType needs to render the text; you can also choose your own fonts under Settings → General.
+The [Windows desktop app](desktop.md) remembers its position and per-conversation drafts. Use the Super Codex menu for providers, usage, imports and remote access. The native app supports Chinese, English and French. Use the profile menu → Language, or Ctrl+, for language, light/dark/system appearance, UI font, chat font and code font. The context ring opens a conversation-only popover; the Usage menu shows global totals.
+
+- Start a session and choose the workspace, worktree and branch below the composer. In a conversation, use the workspace menu for hand-off.
+- Type `/` for commands and `@` for files and conversations. Use arrows to navigate, Tab to complete and Esc to dismiss. Shift+Tab toggles planning without changing permissions.
+- Press Alt+M in the composer or use `/model` to search providers and models. `/model provider/model-id` switches on a unique match and shows a picker for ambiguous names.
+- `/compact` summarises the current conversation. `/autocompact on` and `/autocompact off` change the built-in engine’s global automatic compaction setting.
 
 ## Network proxy
 
-Settings → General → **Outbound proxy** defaults to "System": `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` are followed when they are set; when they are not (an app started from a desktop shortcut does not get a terminal's variables), the proxy configured in the operating system is used (Windows system proxy, macOS network proxy). The built-in engine's requests and the outside clients that are switched on take the same route, and the settings page shows the address in use. The system setting is not polled on a timer: it is read again whenever something is about to go out (a message, a provider test) and the last look is more than half a minute old, so an idle app does nothing in the background. Each provider can still be set to connect directly or through a proxy of its own.
+Settings → General → **Outbound proxy** defaults to "System": `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` are followed when they are set; when they are not (an app started from a desktop shortcut does not get a terminal's variables), the proxy configured in the operating system is used (Windows system proxy, macOS network proxy). The built-in engine's requests and the outside clients that are switched on take the same route, and the settings page shows the address in use. The system setting is not polled on a timer: it is read again whenever something is about to go out (a message, a provider test) and the last look is more than half a minute old, so an idle app does nothing in the background. Each provider can still be set to connect directly or through a proxy of its own.
 
 ## Footprint
 
-By default Super Codex runs nothing but itself: the desktop window (Electron's four processes) and one server process. The figures below are from a Windows 10 machine with a 4K display at 200% scaling, window open and idle on a conversation (`npm run footprint` measures it on your computer):
-
-| State | Processes | Working set | Private memory |
-|---|---|---|---|
-| Before, after pressing Refresh on the "Official login" page (every CLI left running) | 21 | 1864 MB | 2090 MB |
-| Before, just started (every start launched the Codex CLI) | 8 | 677 MB | 397 MB |
-| Now, window open | 6 | about 560 MB | about 311 MB |
-| Now, one minute after closing to the tray | 5 | about 439 MB | about 266 MB |
-
-The first row is what was actually found running: one press on Refresh, and the processes of Codex, Gemini CLI, Kimi Code, opencode and Qwen Code stayed for good — about 1.27 GB of working set for them alone. None of them is started by default any more.
-
-What was done:
-
-- **No outside client is started by default**, and one that is switched on runs only while it is used (see "Outside clients" above).
-- **The server is built ahead of time** into JavaScript (`server-dist`) instead of converting two hundred TypeScript files at every start; packages only some people need — the Anthropic SDK, the MCP protocol library, the QR-code drawing — are loaded the first time they are used. The server process went from about 118 MB to about 73 MB of private memory.
-- **The window is released in the tray**: with "Close to tray" on, a window that has been hidden for a minute is let go (the server keeps running, phones stay connected) and rebuilt when you open it again, with your drafts and current session.
-- **Nothing happens in the background while idle**: no program is started every minute to ask for the system proxy any more, and an idle window has no animation running.
-
-What remains is mostly Electron / Chromium itself (the window, graphics and network processes; on a 4K display the graphics process alone is about 100 MB). To go lower, skip the desktop window: run `npm start` and open <http://localhost:4680> in a browser you already have open — that adds a single server process.
+The native window connects to the Node.js service over local HTTP and SSE. It only stops a service that it started. Run `npm run server` first to keep schedules or phone access alive independently. `npm run footprint` measures the Windows process tree. `npm run test:desktop` runs GUI tests on a separate desktop.
 
 ## Data and security
 
@@ -326,5 +314,5 @@ To work out a compatibility problem with a relay or a CLI, the raw traffic can b
 - Gemini CLI refuses to switch to its auto-approving modes in a folder it does not trust; it then keeps asking before each step, and under "Full access" / "Auto" Super Codex answers for you, with the same result.
 - When a conversation continues with another agent and cannot be resumed natively (across vendors, or when the original session is gone), the new model receives a text record of the earlier turns rather than its own memory of them; for very long conversations only the most recent part is kept.
 - Remote MCP servers are authenticated with request headers only; OAuth sign-in flows are not supported yet.
-- Dictation needs a secure context (localhost or HTTPS). The browser's speech recognition is used where it exists; where it does not (the desktop app, for one), the recording is transcribed by a configured OpenAI-compatible provider (`/audio/transcriptions`), which you can pick in Settings.
+- Dictation needs a secure context (localhost or HTTPS). The browser's speech recognition is used where it exists; where it does not, the recording is transcribed by a configured OpenAI-compatible provider (`/audio/transcriptions`), which you can pick in Settings.
 - The Shell tool is not a full interactive terminal: commands run with standard input closed; ask the agent to start long-running programs in the background.

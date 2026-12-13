@@ -23,8 +23,6 @@ defineStrings(
   {
     'fileref.preview': 'Preview',
     'fileref.openPanel': 'Open in file panel',
-    'fileref.openDefault': 'Open with default app',
-    'fileref.showInFolder': 'Show in folder',
     'fileref.copyPath': 'Copy path',
     'fileref.copyRelPath': 'Copy relative path',
     'fileref.pathCopied': 'Path copied',
@@ -40,8 +38,6 @@ defineStrings(
     'zh-CN': {
       'fileref.preview': '预览',
       'fileref.openPanel': '在文件面板中打开',
-      'fileref.openDefault': '用默认应用打开',
-      'fileref.showInFolder': '在文件夹中显示',
       'fileref.copyPath': '复制路径',
       'fileref.copyRelPath': '复制相对路径',
       'fileref.pathCopied': '已复制路径',
@@ -56,8 +52,6 @@ defineStrings(
     fr: fr({
       'fileref.preview': 'Aperçu',
       'fileref.openPanel': 'Ouvrir dans le panneau des fichiers',
-      'fileref.openDefault': 'Ouvrir avec l’application par défaut',
-      'fileref.showInFolder': 'Afficher dans le dossier',
       'fileref.copyPath': 'Copier le chemin',
       'fileref.copyRelPath': 'Copier le chemin relatif',
       'fileref.pathCopied': 'Chemin copié',

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import type { Settings } from '../shared/types.ts';
+import { environmentProxies, maskProxy } from './proxy-url.ts';
 
 // The operating system's proxy setting, for when the environment names none.
 //
@@ -16,7 +17,6 @@ export interface SystemProxy {
   noProxy: string[];
 }
 
-const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
 const ALWAYS_DIRECT = ['localhost', '127.0.0.1', '::1'];
 
 /** NO_PROXY understands host names and domain suffixes; wildcard address ranges (`192.168.*`) have no equivalent. */
@@ -72,12 +72,8 @@ export function parseScutilProxy(out: string): SystemProxy | undefined {
 }
 
 function run(file: string, args: string[]): Promise<string> {
-  return new Promise((resolve) => {
-    try {
-      execFile(file, args, { timeout: 4000, windowsHide: true, encoding: 'utf8' }, (err, stdout) => resolve(err ? '' : String(stdout)));
-    } catch {
-      resolve('');
-    }
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: 4000, windowsHide: true, encoding: 'utf8' }, (err, stdout) => err ? reject(err) : resolve(String(stdout)));
   });
 }
 
@@ -114,14 +110,32 @@ export class SystemProxyFollower {
     this.settings = settings;
     this.read = opts.read ?? readSystemProxy;
     this.env = opts.env ?? process.env;
-    this.fromEnv = PROXY_VARS.map((k) => this.env[k]).find((v) => v);
+    const { httpProxy, httpsProxy } = environmentProxies(this.env);
+    this.fromEnv = httpsProxy || httpProxy;
   }
 
   /** Bring the environment in line with the system setting (or undo it when the mode no longer asks for it). */
   async sync(): Promise<void> {
     if (this.fromEnv) return;
+    if (this.settings().proxy.mode !== 'env') {
+      this.apply(undefined);
+      this.lastRead = 0;
+      return;
+    }
+    this.reading ??= this.refresh().finally(() => { this.reading = undefined; });
+    return this.reading;
+  }
+
+  private async refresh(): Promise<void> {
+    let want: SystemProxy | undefined;
+    try { want = await this.read(); }
+    catch { console.warn('[proxy] System settings unavailable. Keeping the last known route.'); return; }
+    if (this.settings().proxy.mode !== 'env') return; // switched while the system query was in flight
     this.lastRead = Date.now();
-    const want = this.settings().proxy.mode === 'env' ? await this.read().catch(() => undefined) : undefined;
+    this.apply(want);
+  }
+
+  private apply(want: SystemProxy | undefined): void {
     if (want?.url === this.applied?.url && want?.noProxy.join() === this.applied?.noProxy.join()) return;
     if (want) {
       if (!this.applied) this.hadNoProxy = !!(this.env.NO_PROXY || this.env.no_proxy);
@@ -144,11 +158,9 @@ export class SystemProxyFollower {
    */
   fresh(maxAgeMs = 30_000): Promise<void> {
     if (this.fromEnv || this.settings().proxy.mode !== 'env') return Promise.resolve();
+    if (this.reading) return this.reading;
     if (Date.now() - this.lastRead < maxAgeMs) return Promise.resolve();
-    this.reading ??= this.sync().finally(() => {
-      this.reading = undefined;
-    });
-    return this.reading;
+    return this.sync();
   }
 
   /** Check on a timer as well (not used by the app itself any more; kept for callers that want it). */
@@ -166,9 +178,9 @@ export class SystemProxyFollower {
   inUse(): ProxyInUse {
     const s = this.settings().proxy;
     if (s.mode === 'none') return { source: 'none' };
-    if (s.mode === 'custom' && s.url) return { source: 'custom', url: s.url };
-    if (this.fromEnv) return { source: 'env', url: this.fromEnv };
-    if (this.applied) return { source: 'system', url: this.applied.url };
+    if (s.mode === 'custom' && s.url) return { source: 'custom', url: maskProxy(s.url) };
+    if (this.fromEnv) return { source: 'env', url: maskProxy(this.fromEnv) };
+    if (this.applied) return { source: 'system', url: maskProxy(this.applied.url) };
     return { source: 'none' };
   }
 }

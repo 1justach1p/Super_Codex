@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
 import type { ModelInfo, Provider, ProviderType, ServerEvent } from '../shared/types.ts';
 import { dataDir, ensureDataDirs, setDataHome } from '../server/paths.ts';
+import { MASK } from '../server/providers/fields.ts';
 import { ProviderRegistry, engineOf, externalRuntimeOf, isLocalUrl, isNativeType, publicProvider } from '../server/providers/registry.ts';
 import { Store } from '../server/store.ts';
 import { HttpError } from '../server/util.ts';
@@ -123,6 +124,30 @@ test('update: only whitelisted fields change; models are enriched; unknown provi
   assert.equal(out.baseUrl, 'http://x/v1');
   assert.equal(out.models[0].contextWindow, 1_050_000);
   rejectsHttp(() => reg.update('pv_missing', { name: 'x' }), 404);
+});
+
+test('a failed update publishes nothing, including nested endpoint stamps, model edits and earlier fields', async () => {
+  const p = reg.create({ type: 'openai-chat', name: 'Before', baseUrl: 'https://first.example', apiKey: 'original',
+    headers: { Authorization: 'stored', 'X-Team': 'plain' }, env: { MY_TOKEN: 'stored' },
+    endpoints: [{ url: 'https://second.example', addedAt: 1 }], models: [{ id: 'm' }] });
+  await reg.flush();
+  const persisted = fs.readFileSync(dataDir('providers.json'), 'utf8');
+  const before = structuredClone(p);
+  events.length = 0;
+  const updates: Partial<Provider>[] = [
+    { apiKey: `${MASK}new` }, { env: { NEW_TOKEN: MASK } }, { env: { MY_TOKEN: `new${MASK}` } },
+    { headers: { 'X-Team': MASK } }, { headers: { Authorization: MASK, authorization: 'other' } },
+    { headers: { Authorization: `${MASK}new` } }, { keyUrl: 'ftp://bad.example' },
+  ];
+  for (const bad of updates) {
+    rejectsHttp(() => reg.update(p.id, { name: 'After', baseUrl: 'https://second.example', models: [{ id: 'm', name: 'new' }], ...bad }), 400);
+    assert.equal(reg.get(p.id), p);
+    assert.deepEqual(p, before);
+  }
+  rejectsHttp(() => reg.create({ type: 'openai-chat', apiKey: `${MASK}new` }), 400);
+  assert.deepEqual(events, []);
+  await reg.flush();
+  assert.equal(fs.readFileSync(dataDir('providers.json'), 'utf8'), persisted);
 });
 
 test('remove drops the provider', () => {
@@ -371,6 +396,17 @@ test('ensureBuiltin creates the official entry once and refreshes its models aft
   const c = reg.ensureBuiltin('claude-code', []);
   assert.equal(c.type, 'claude-code');
   assert.equal(c.models[0].id, 'default');
+});
+
+test('builtin model updates retain custom entries exactly once and merge genuine edits', () => {
+  const p = reg.ensureBuiltin('codex', [{ id: 'catalogue', contextWindow: 10000 }]);
+  reg.update(p.id, { models: [{ ...p.models[0], name: 'My label' }, { id: 'manual', custom: true }] });
+  reg.ensureBuiltin('codex', [{ id: 'catalogue', contextWindow: 20000 }]);
+  assert.deepEqual(p.models.map((m) => m.id), ['catalogue', 'manual']);
+  assert.equal(p.models[0].name, 'My label');
+  assert.equal(p.models[0].contextWindow, 20000);
+  reg.ensureBuiltin('codex', [{ id: 'manual', contextWindow: 50000 }]);
+  assert.deepEqual(p.models.map((m) => [m.id, m.custom, m.contextWindow]), [['manual', true, 50000]]);
 });
 
 test('setModels replaces and enriches models; providers persist to disk and reload', async () => {

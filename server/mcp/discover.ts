@@ -196,8 +196,9 @@ function ccSwitchServers(home: string): FoundServer[] {
 }
 
 /** Every MCP server found in the other harnesses on this machine (and in the given workspaces). */
-export function discoverServers(opts: { home?: string; workspaces?: string[] } = {}): FoundServer[] {
+export function discoverServers(opts: { home?: string; workspaces?: string[]; platform?: NodeJS.Platform } = {}): FoundServer[] {
   const home = opts.home ?? os.homedir();
+  const platform = opts.platform ?? process.platform;
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const found: FoundServer[] = [];
   const std = (source: string, label: string, file: string, key = 'mcpServers') => {
@@ -213,7 +214,7 @@ export function discoverServers(opts: { home?: string; workspaces?: string[] } =
   if (isObj(claudeDoc) && isObj(claudeDoc.projects)) for (const proj of Object.values(claudeDoc.projects)) if (isObj(proj)) found.push(...fromStandardMap('claude-code', 'Claude Code', proj.mcpServers));
   for (const ws of opts.workspaces ?? []) std('claude-code', 'Claude Code', path.join(ws, '.mcp.json'));
   std('claude-desktop', 'Claude Desktop', path.join(appData, 'Claude', 'claude_desktop_config.json'));
-  if (process.platform === 'darwin') std('claude-desktop', 'Claude Desktop', path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'));
+  if (platform === 'darwin') std('claude-desktop', 'Claude Desktop', path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'));
   found.push(...codexServers(home));
   std('gemini-cli', 'Gemini CLI', path.join(home, '.gemini', 'settings.json'));
   std('qwen-code', 'Qwen Code', path.join(home, '.qwen', 'settings.json'));
@@ -221,7 +222,9 @@ export function discoverServers(opts: { home?: string; workspaces?: string[] } =
   std('kimi-code', 'Kimi Code', path.join(home, '.kimi-code', 'mcp.json'));
   std('kimi-code', 'Kimi Code', path.join(home, '.kimi', 'mcp.json'));
   std('cursor', 'Cursor', path.join(home, '.cursor', 'mcp.json'));
-  std('vscode', 'VS Code', path.join(appData, 'Code', 'User', 'mcp.json'), 'servers');
+  const configRoot = platform === 'darwin' ? path.join(home, 'Library', 'Application Support')
+    : platform === 'win32' ? appData : process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  std('vscode', 'VS Code', path.join(configRoot, 'Code', 'User', 'mcp.json'), 'servers');
   std('copilot-cli', 'Copilot CLI', path.join(home, '.copilot', 'mcp-config.json'));
   found.push(...ccSwitchServers(home));
 

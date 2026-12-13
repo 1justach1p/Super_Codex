@@ -12,11 +12,6 @@ export function ChatGptUsageLink({ className }: { className?: string }) {
       href={CHATGPT_USAGE_URL}
       target="_blank"
       rel="noopener noreferrer"
-      onClick={(e) => {
-        if (!window.scDesktop) return;
-        e.preventDefault();
-        window.scDesktop.openExternal(CHATGPT_USAGE_URL);
-      }}
     >
       {t('official.chatgpt.usage')} <ExternalLink size={12} strokeWidth={1.75} aria-hidden />
     </a>

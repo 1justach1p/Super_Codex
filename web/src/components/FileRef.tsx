@@ -42,12 +42,6 @@ function copyPath(p: string, t: T): void {
   void copyText(p).then((ok) => ok && toast(t('fileref.pathCopied'), 'success', 1800));
 }
 
-async function openWithApp(p: string, t: T): Promise<void> {
-  const why = await window.scDesktop?.openPath?.(p);
-  if (!why) return;
-  toast(why === 'missing' ? t('fileref.missing') : why === 'runnable' ? t('fileref.runnable') : t('fileref.cannotOpen', { reason: why }), 'warn', 5000);
-}
-
 function download(url: string, name: string): void {
   const a = document.createElement('a');
   a.href = url;
@@ -62,8 +56,6 @@ function fileActions(file: HostFile, ws: Workspace | undefined, t: T, preview: (
   // An attachment without a path on the host has nothing to copy, reveal or open with an app.
   const { abs, rel } = file.path ? locate(file.path, ws?.path) : { abs: '', rel: null };
   const name = file.name || basename(abs);
-  // The shell opens and reveals files only on the computer the server runs on.
-  const desk = useStore.getState().local ? window.scDesktop : undefined;
   const panel = !file.attachment && rel !== null && ws ? () => actions.openFile(rel) : null;
   return {
     abs,
@@ -71,8 +63,6 @@ function fileActions(file: HostFile, ws: Workspace | undefined, t: T, preview: (
     name,
     panel,
     preview,
-    openApp: desk?.openPath && isAbsolutePath(abs) ? () => void openWithApp(abs, t) : null,
-    reveal: desk && isAbsolutePath(abs) ? () => desk.showInFolder(abs) : null,
     copy: abs ? () => copyPath(abs, t) : null,
     copyRel: rel && rel !== abs ? () => copyPath(rel, t) : null,
     download: file.url ? () => download(file.url!, name) : null,
@@ -83,8 +73,6 @@ function menuOf(a: ReturnType<typeof fileActions>, t: T): MenuEntry[] {
   const out: MenuEntry[] = [];
   if (a.panel) out.push({ label: t('fileref.openPanel'), icon: PanelRight, onClick: a.panel });
   if (a.preview) out.push({ label: t('fileref.preview'), icon: Eye, onClick: a.preview });
-  if (a.openApp) out.push({ label: t('fileref.openDefault'), icon: ExternalLink, onClick: a.openApp });
-  if (a.reveal) out.push({ label: t('fileref.showInFolder'), icon: FolderOpen, onClick: a.reveal });
   if (out.length && (a.copy || a.download)) out.push({ type: 'sep' });
   if (a.copy) out.push({ label: t('fileref.copyPath'), icon: Copy, onClick: a.copy });
   if (a.copyRel) out.push({ label: t('fileref.copyRelPath'), icon: Copy, onClick: a.copyRel });
@@ -224,8 +212,6 @@ export function FilePreview({ file, onClose }: { file: HostFile; onClose: () => 
   const tools: { icon: LucideIcon; label: string; onClick: () => void; active?: boolean }[] = [
     ...(isMd && data?.kind === 'text' ? [{ icon: rendered ? Code : BookOpen, label: t(rendered ? 'files.source' : 'files.preview'), onClick: () => setRendered((r) => !r) }] : []),
     ...(acts.panel ? [{ icon: PanelRight, label: t('fileref.openPanel'), onClick: () => (onClose(), acts.panel!()) }] : []),
-    ...(acts.openApp ? [{ icon: ExternalLink, label: t('fileref.openDefault'), onClick: acts.openApp }] : []),
-    ...(acts.reveal ? [{ icon: FolderOpen, label: t('fileref.showInFolder'), onClick: acts.reveal }] : []),
     ...(acts.copy ? [{ icon: Copy, label: t('fileref.copyPath'), onClick: acts.copy }] : []),
     ...(acts.download ? [{ icon: Download, label: t('fileref.download'), onClick: acts.download }] : []),
   ];
@@ -247,18 +233,8 @@ export function FilePreview({ file, onClose }: { file: HostFile; onClose: () => 
     );
   } else if (data.kind === 'binary' || data.kind === 'too_large')
     body = (
-      <EmptyState icon={FileX} title={t('fileref.noPreview')} text={`${t(data.kind === 'binary' ? 'files.binaryText' : 'files.tooLargeText', { size: formatSize(data.size) })} ${acts.openApp || acts.reveal ? t('fileref.noPreviewText') : ''}`}>
+      <EmptyState icon={FileX} title={t('fileref.noPreview')} text={`${t(data.kind === 'binary' ? 'files.binaryText' : 'files.tooLargeText', { size: formatSize(data.size) })}`}>
         <div className="fp-actions">
-          {acts.openApp ? (
-            <Button size="sm" variant="primary" icon={ExternalLink} onClick={acts.openApp}>
-              {t('fileref.openDefault')}
-            </Button>
-          ) : null}
-          {acts.reveal ? (
-            <Button size="sm" icon={FolderOpen} onClick={acts.reveal}>
-              {t('fileref.showInFolder')}
-            </Button>
-          ) : null}
           {acts.download ? (
             <Button size="sm" icon={Download} onClick={acts.download}>
               {t('fileref.download')}

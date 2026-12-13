@@ -15,6 +15,13 @@ test('a rate limit that names its wait is waited out as asked', async () => {
   assert.equal(capped.retryAfterMs, 120_000, 'never more than two minutes at a time');
 });
 
+test('a zero, negative or expired Retry-After leaves the normal back-off in place', async () => {
+  for (const v of ['0', '-1', '0.0', 'Sun, 06 Nov 1994 08:49:37 GMT']) {
+    const err = await errorFromResponse(res(429, 'retry later', { 'retry-after': v }));
+    assert.equal(err.retryAfterMs, undefined, v);
+  }
+});
+
 test('a gateway that is down may ask for a minute; it gets twenty seconds', async () => {
   for (const status of [500, 502, 503, 504]) {
     const e = await errorFromResponse(res(status, '<html><body>Bad Gateway</body></html>', { 'retry-after': '60' }));

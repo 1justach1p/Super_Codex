@@ -11,6 +11,7 @@ import { Collapse, IconButton, MenuList, Popover, Spinner } from '../../ui.tsx';
 import type { MenuEntry } from '../../ui.tsx';
 import { copyText, cx, dirname, load, save } from '../../util.ts';
 import { FileViewer } from './FileViewer.tsx';
+import { visibleDirs } from './files.ts';
 import { FileGlyph, StatusLetter, absPath, repoPrefix, repoToWs, statusOf, statusOfLetter, usePresence } from './common.tsx';
 import type { StatusTone } from './common.tsx';
 
@@ -131,7 +132,7 @@ function NameInput(props: { depth: number; dir: boolean; initial?: string; place
           }}
           onKeyDown={(e) => {
             e.stopPropagation();
-            if (e.nativeEvent.isComposing) return;
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             if (e.key === 'Enter') {
               e.preventDefault();
               void submit(false);
@@ -199,22 +200,16 @@ export function FilesTab({ ws }: { ws: Workspace }) {
   );
 
   /** Refetch the root and every open folder that is currently visible, without collapsing anything. */
-  const refreshAll = useCallback(async () => {
-    const visible = [...c.open].filter((d) => {
-      const parts = d.split('/');
-      for (let i = 1; i < parts.length; i++) if (!c.open.has(parts.slice(0, i).join('/'))) return false;
-      return true;
-    });
-    await Promise.all(['', ...visible].map((d) => fetchDir(d, c.kids.has(d))));
+  const refreshAll = useCallback(async (root = '') => {
+    await Promise.all(visibleDirs(c.open, root).map((d) => fetchDir(d, c.kids.has(d))));
   }, [c, fetchDir]);
 
   useEffect(() => {
-    if (!c.kids.has('')) void fetchDir('');
-    else void refreshAll();
+    void refreshAll();
     const set = listeners.get(ws.id) ?? new Set();
     listeners.set(ws.id, set);
     const onNotify = () => {
-      for (const d of c.open) if (!c.kids.has(d) && !c.loading.has(d)) void fetchDir(d);
+      void refreshAll();
       force();
     };
     set.add(onNotify);
@@ -325,7 +320,7 @@ export function FilesTab({ ws }: { ws: Workspace }) {
     const next = open ?? !c.open.has(e.path);
     if (next) {
       c.open.add(e.path);
-      void fetchDir(e.path, c.kids.has(e.path));
+      void refreshAll(e.path);
     } else c.open.delete(e.path);
     force();
   };
@@ -345,7 +340,7 @@ export function FilesTab({ ws }: { ws: Workspace }) {
   const startCreate = (dir: boolean, parent = targetDir()) => {
     if (parent && !c.open.has(parent)) {
       c.open.add(parent);
-      void fetchDir(parent, c.kids.has(parent));
+      void refreshAll(parent);
     }
     setEdit({ kind: 'create', parent, dir });
     if (!parent) treeRef.current?.scrollTo({ top: 0 });

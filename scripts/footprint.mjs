@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 // What the app costs while it sits idle: every process it runs, with memory and CPU.
 //
-//   node scripts/footprint.mjs --desktop [--home <data dir>] [--port n] [--settle 25] [--sample 10] [--keep] [--tray]
-//       starts the desktop app (with its own data folder when --home is given), waits for it
-//       to settle, measures, and closes it again. With --tray (and "close to tray" switched on
-//       in that data folder) the window is then closed and the app is measured a second time,
-//       sitting in the notification area.
+//   npm run footprint -- [--home <test data dir>] [--port n] [--settle 25] [--sample 10]
+//       starts the Windows app (with its own data folder when --home is given), waits for it
+//       to settle, measures, and closes it again.
 //   node scripts/footprint.mjs --pid <pid> [--sample 10]
 //       measures a process that is already running, and everything it started
 //
@@ -15,6 +13,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import desktopEntry from '../bin/desktop-entry.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,7 +76,7 @@ function family(all, rootPid) {
   return out;
 }
 
-/** What a process is, in a few words (the names alone are all "electron.exe" and "node.exe"). */
+/** A short label for each process. */
 function role(p) {
   const c = p.cmd;
   const type = /--type=([\w-]+)/.exec(c)?.[1];
@@ -87,7 +86,9 @@ function role(p) {
   if (type === 'crashpad-handler') return 'crash reporter';
   if (type) return type;
   if (/server(-dist)?[\\/]main\.(ts|mjs)/.test(c)) return 'server';
-  if (/electron/i.test(p.name)) return 'desktop shell';
+  if (/^Super Codex\.exe$/i.test(p.name)) return 'desktop window';
+  if (/^(msedge|chrome|chromium|electron)/i.test(p.name)) return 'unexpected browser process';
+  if (/bin[\\/]super-codex\.mjs/.test(c)) return 'server';
   if (/codex/i.test(c) && /app-server/.test(c)) return 'Codex CLI (app-server)';
   if (/claude/i.test(c)) return 'Claude Code CLI';
   if (/gemini-cli|[\\/]gemini(\.js)?\b/i.test(c)) return 'Gemini CLI';
@@ -126,22 +127,14 @@ if (flag('pid')) {
   const rows = await measure(Number(flag('pid')), sample);
   if (has('json')) console.log(JSON.stringify(rows));
   else print(rows);
-} else if (has('desktop')) {
-  const electron = path.join(ROOT, 'node_modules', 'electron', 'dist', process.platform === 'win32' ? 'electron.exe' : process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : 'electron');
-  if (!fs.existsSync(electron)) {
-    console.error('Electron is not installed (npm run desktop:install).');
-    process.exit(1);
-  }
+} else if (has('app') || has('desktop')) {
   const env = { ...process.env };
   if (flag('home')) env.SUPER_CODEX_HOME = path.resolve(flag('home'));
   if (flag('port')) env.SUPER_CODEX_PORT = flag('port');
-  delete env.ELECTRON_RUN_AS_NODE;
-  // Without --home this is the user's own app. Only one copy of it runs at a time, so when it is
-  // already open, that is the one to measure (and to leave alone afterwards) — a second copy
-  // would only hand over to it and quit.
+  // Measure an existing instance without activating it; launch a fresh test instance otherwise.
   if (!flag('home')) {
-    const desktopDir = path.join(ROOT, 'desktop').toLowerCase();
-    const running = snapshot().find((p) => /electron/i.test(p.name) && !/--type=/.test(p.cmd) && p.cmd.toLowerCase().includes(desktopDir));
+    const exe = desktopEntry.ensureDesktop().toLowerCase();
+    const running = snapshot().find((p) => /^Super Codex\.exe$/i.test(p.name) && p.cmd.toLowerCase().includes(exe));
     if (running) {
       console.log(`Super Codex is already open (pid ${running.pid}); measuring it as it is, for ${sample}s…`);
       const rows = await measure(running.pid, sample);
@@ -150,33 +143,30 @@ if (flag('pid')) {
       process.exit(0);
     }
   }
-  // --switches "--a --b=c": extra Chromium switches for this run, to see what one costs or saves.
-  const extra = String(flag('switches', '')).split(/\s+/).filter(Boolean);
-  const child = spawn(electron, [...extra, path.join(ROOT, 'desktop')], { cwd: ROOT, env, stdio: 'ignore', windowsHide: false });
+  if (!process.env.SC_TEST_DESKTOP) throw new Error('Use npm run footprint to launch in isolation.');
+  if (!flag('home')) env.SUPER_CODEX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-memory-'));
+  const child = spawn(desktopEntry.ensureDesktop(), ['--no-lan', '--port', flag('port', '0')], { cwd: ROOT, env, stdio: 'ignore' });
   const settle = Number(flag('settle', 25));
-  console.log(`started the desktop app (pid ${child.pid}); settling for ${settle}s, then sampling for ${sample}s…`);
+  console.log(`started the Windows app (pid ${child.pid}); settling for ${settle}s, then sampling for ${sample}s…`);
   await sleep(settle * 1000);
+  if (child.exitCode !== null) throw new Error('The window exited; use --pid to measure an already open app.');
   const rows = await measure(child.pid, sample);
   if (has('json')) console.log(JSON.stringify(rows));
   else print(rows);
-  if (has('tray')) {
-    // Close the window the way its close button does, wait for the app to let the window go
-    // (see RELEASE_AFTER_MS in desktop/main.cjs), and look again.
-    const release = Number(env.SUPER_CODEX_TRAY_RELEASE_MS ?? 60_000);
-    if (process.platform === 'win32') spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$null = (Get-Process -Id ${child.pid}).CloseMainWindow()`], { windowsHide: true, stdio: 'ignore' });
-    else child.kill('SIGHUP');
-    console.log(`\nwindow closed; waiting ${Math.round(release / 1000) + 8}s for the app to settle in the tray…`);
-    await sleep(release + 8000);
-    const parked = await measure(child.pid, sample);
-    if (!parked.length) console.log('the app has quit: "close to tray" is not switched on in this data folder');
-    else if (has('json')) console.log(JSON.stringify(parked));
-    else print(parked);
+  {
+    // Let the host close stdin and the server flush conversations, rather than killing the process tree.
+    if (child.exitCode === null) {
+      const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'scripts', 'close-test-window.ps1'), '-WindowPid', String(child.pid), '-ExpectedExe', desktopEntry.ensureDesktop()], { windowsHide: true, stdio: 'inherit' });
+      if (result.status !== 0) throw new Error('Could not close the isolated measurement window.');
+      if (child.exitCode === null) await new Promise(resolve => child.once('exit', resolve));
+    }
+    const home = env.SUPER_CODEX_HOME;
+    if (!flag('home') && path.dirname(home) === path.resolve(os.tmpdir()) && path.basename(home).startsWith('sc-memory-')) {
+      await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 180 });
+    }
   }
-  if (!has('keep')) {
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    else child.kill('SIGTERM');
-  }
+  child.unref();
 } else {
-  console.log('usage: node scripts/footprint.mjs --desktop [--home <dir>] [--port n] [--settle 25] [--sample 10] [--keep] [--tray] | --pid <pid>');
+  console.log('usage: npm run footprint -- [--home <dir>] [--port n] [--settle 25] [--sample 10] | --pid <pid>');
   console.log(`(${os.platform()} ${os.release()}, ${os.cpus().length} logical CPUs, ${Math.round(os.totalmem() / 2 ** 30)} GB)`);
 }

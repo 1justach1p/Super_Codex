@@ -9,7 +9,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { ProviderPreset } from '../../../../shared/types.ts';
 import { useT } from '../../i18n/index.ts';
 import { toast, useStore } from '../../store.ts';
-import { Button, Dropdown, EmptyState, IconButton } from '../../ui.tsx';
+import { Button, Dropdown, EmptyState, IconButton, useEscape } from '../../ui.tsx';
 import { cx } from '../../util.ts';
 import { OfficialAccounts } from './OfficialAccounts.tsx';
 import { DeepLinkImport } from './provider/DeepLinkImport.tsx';
@@ -73,6 +73,11 @@ function ProviderList({ presets, onAdd }: { presets: ProviderPreset[] | null; on
   const [officialHits, setOfficialHits] = useState<number | null>(null);
   const nothingFound = searching && shown.length === 0 && officialHits === 0;
   const searchRef = useRef<HTMLInputElement>(null);
+  const onTop = useStore((s) => s.modal?.type === 'settings');
+  useEscape(onTop && !!q, () => {
+    setProviderQuery('');
+    searchRef.current?.focus();
+  });
 
   // ⌘F / Ctrl+F goes to the search field — only while Settings itself is on top (not under the editor or a confirmation).
   useEffect(() => {
@@ -151,14 +156,6 @@ function ProviderList({ presets, onAdd }: { presets: ProviderPreset[] | null; on
             spellCheck={false}
             autoComplete="off"
             enterKeyHint="search"
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && q) {
-                // Clear first; a second Escape closes Settings as usual.
-                e.stopPropagation();
-                e.preventDefault();
-                setProviderQuery('');
-              }
-            }}
           />
           {q ? (
             <button

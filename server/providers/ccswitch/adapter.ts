@@ -4,10 +4,11 @@
 //
 // Each CC Switch app lists the same vendor once in its own config format. Every entry is
 // mapped to one of the four wire protocols the built-in engine speaks; entries that end up
-// on the same protocol + endpoint are merged (model metadata from all of them), and all
+// on the same protocol + endpoint + edition are merged (metadata from all of them), and all
 // protocol / plan / region editions of a vendor share a `vendor` key.
 
 import type { ModelInfo, ProviderPreset, ProviderType } from '../../../shared/types.ts';
+import { isClaudeTransportEnv } from '../fields.ts';
 import { providerPresets as claudePresets } from './claudeProviderPresets.ts';
 import type { ProviderPreset as ClaudePreset } from './claudeProviderPresets.ts';
 import { codexProviderPresets } from './codexProviderPresets.ts';
@@ -354,7 +355,7 @@ function fromClaude(p: ClaudePreset): Result {
   // Non-secret Claude Code settings (model aliases…) for the official-CLI runner.
   const keep: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
-    if (typeof v !== 'string' || !v.trim() || /TOKEN|API_KEY|BASE_URL|SECRET|ACCESS_KEY|^AWS_/.test(k)) continue;
+    if (typeof v !== 'string' || !v.trim() || isClaudeTransportEnv(k) || /SECRET|ACCESS_KEY|^AWS_/i.test(k)) continue;
     keep[k] = v;
   }
   return {
@@ -587,15 +588,27 @@ export function convertCatalog(existing: readonly ProviderPreset[] = []): Conver
   stats.apps.universal = { total: uni.total, converted: uni.drafts.length, excluded: uni.excluded };
   drafts.push(...uni.drafts);
 
-  // Same protocol + endpoint from several apps → one preset carrying everyone's model metadata.
+  // Apps often omit an edition label. Don't split the same endpoint into copies just because
+  // only one app labels it; do split when there are genuinely different plans or regions.
   // Metadata priority per field follows the order below (opencode carries the richest limits).
   const RANK: CcApp[] = ['opencode', 'codex', 'kimi', 'dsh', 'claude', 'gemini', 'universal'];
-  const byKey = new Map<string, Draft[]>();
+  const byEndpoint = new Map<string, Draft[]>();
   for (const d of drafts) {
     const key = `${d.type}|${normEndpoint(d.baseUrl)}`;
-    const list = byKey.get(key);
+    const list = byEndpoint.get(key);
     if (list) list.push(d);
-    else byKey.set(key, [d]);
+    else byEndpoint.set(key, [d]);
+  }
+  const byKey = new Map<string, Draft[]>();
+  for (const [endpoint, entries] of byEndpoint) {
+    const splitPlan = new Set(entries.map((d) => d.plan).filter(Boolean)).size > 1;
+    const splitRegion = new Set(entries.map((d) => d.region).filter(Boolean)).size > 1;
+    for (const d of entries) {
+      const key = `${endpoint}|${splitPlan ? d.plan ?? '' : ''}|${splitRegion ? d.region ?? '' : ''}`;
+      const list = byKey.get(key);
+      if (list) list.push(d);
+      else byKey.set(key, [d]);
+    }
   }
   const merged: Draft[] = [];
   for (const group of byKey.values()) {
@@ -625,9 +638,9 @@ export function convertCatalog(existing: readonly ProviderPreset[] = []): Conver
   const kept: Draft[] = [];
   for (const d of merged) {
     const own = ownKeys.get(`${d.type}|${normEndpoint(d.baseUrl)}`);
-    if (own) {
+    if (own && !adoptRaw.has(own.id) && (!own.plan || own.plan === d.plan) && (!own.region || own.region === d.region)) {
       stats.shadowed++;
-      if (!adoptRaw.has(own.id)) adoptRaw.set(own.id, d);
+      adoptRaw.set(own.id, d);
       continue;
     }
     kept.push(d);

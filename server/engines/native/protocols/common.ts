@@ -14,13 +14,16 @@ export const USER_AGENT = `SuperCodex/${appVersion()} (${process.platform}; ${pr
  * otherwise), then the provider's extra headers.
  */
 export function providerHeaders(provider: Pick<Provider, 'headers' | 'options'>, base: Record<string, string> = {}): Record<string, string> {
-  const extra: Record<string, string> = {};
+  const merged = new Map<string, [string, string]>();
   let own = provider.options?.userAgent?.trim() || '';
+  for (const [k, v] of [...Object.entries(base), ...Object.entries(provider.headers ?? {})]) {
+    if (k.toLowerCase() === 'user-agent') continue;
+    merged.set(k.toLowerCase(), [k, v]);
+  }
   for (const [k, v] of Object.entries(provider.headers ?? {})) {
     if (k.toLowerCase() === 'user-agent') own ||= String(v).trim();
-    else extra[k] = v;
   }
-  return { ...base, 'user-agent': own || USER_AGENT, ...extra };
+  return { ...Object.fromEntries(merged.values()), 'user-agent': own || USER_AGENT };
 }
 
 /** Bytes of base64 kept for images re-sent with every request. */

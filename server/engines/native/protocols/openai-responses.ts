@@ -299,11 +299,27 @@ async function* parse(res: Response, req: ModelRequest, access?: OfficialAccess)
     }
   };
 
-  events: for await (const msg of sseEvents(res, { signal: req.signal, redactTrace: access && redactOfficialToken(access) })) {
-    if (!msg.data || msg.data === '[DONE]') continue;
-    const ev = safeJsonParse<any>(msg.data);
-    if (!ev) continue;
-    const type: string = ev.type ?? msg.event ?? '';
+  // Feed a non-streaming relay reply through the same final-item, usage and stop logic.
+  async function* messages(): AsyncGenerator<{ type: string; ev: any }> {
+    if (/application\/(?:[\w.+-]+\+)?json\b/i.test(res.headers.get('content-type') ?? '')) {
+      let response: any;
+      try {
+        response = await res.json();
+      } catch (e) {
+        if (req.signal.aborted) throw e;
+        throw new ProviderError('STREAM', 'Invalid Responses JSON.');
+      }
+      if (!response?.error && response?.status !== 'failed' && !Array.isArray(response?.output)) throw new ProviderError('STREAM', 'Invalid Responses JSON.');
+      yield { type: 'response.completed', ev: { response } };
+      return;
+    }
+    for await (const msg of sseEvents(res, { signal: req.signal, redactTrace: access && redactOfficialToken(access) })) {
+      if (!msg.data || msg.data === '[DONE]') continue;
+      const ev = safeJsonParse<any>(msg.data);
+      if (ev) yield { type: ev.type ?? msg.event ?? '', ev };
+    }
+  }
+  events: for await (const { type, ev } of messages()) {
     switch (type) {
       case 'response.output_item.added': {
         const item = ev.item ?? {};
@@ -358,7 +374,8 @@ async function* parse(res: Response, req: ModelRequest, access?: OfficialAccess)
       case 'response.done':
       case 'response.incomplete': {
         const r = ev.response ?? {};
-        if (access && r.status === 'failed') throw fail(r.error, 'The provider reported a failed response');
+        if (r.error || r.status === 'failed') throw fail(r.error, 'The provider reported a failed response');
+        if (r.status && !['completed', 'incomplete'].includes(r.status)) throw new ProviderError('STREAM', `The response did not complete (${r.status}).`);
         if (access && type === 'response.done') break;
         completed = !access || type === 'response.completed';
         // Some gateways only deliver the final output here; the others repeat it.

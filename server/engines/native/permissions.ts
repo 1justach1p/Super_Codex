@@ -68,12 +68,15 @@ export type ShellKind = ShellInfo['kind'];
  */
 const AT = String.raw`(?:^|[;&|({\n\r\x60]|\$\()\s*(?:(?:sudo|doas|exec|nohup|time|nice|command|builtin|busybox|env|xargs|then|do|else|!)(?:\s+-\S+)*\s+|[A-Za-z_]\w*=\S*\s+)*(?:[^\s;&|]*[\\/])?`;
 const at = (program: string, rest: string, flags = '') => new RegExp(`${AT}(?:${program})${rest}`, flags);
+const RECURSIVE = String.raw`(?:-[fidv]*r[a-z]*|--recursive|\/s)`;
+const ROOT_OR_HOME = String.raw`(?:[a-z]:|(?:[a-z]:)?[\\/]+\*?|(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?:[\\/]+\*?)?)`;
+/** One argument anywhere in this command, without crossing a command boundary. */
+const hasArg = (pattern: string) => String.raw`(?=[^;&|\r\n]*[ \t]${pattern}(?=\s|$|[;&|)]))`;
 
 /** Commands that must be confirmed even in full-access mode, matched where they run as a command. */
 const CATASTROPHIC: RegExp[] = [
-  // Short or long options in any order (`-rf`, `--recursive --force`, `--no-preserve-root`), then the root, home or a drive.
-  at('rm', String.raw`\s+(?:--?[a-zA-Z][\w-]*\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:--?[a-zA-Z][\w-]*\s+)*(?:\/|~\/?|\$HOME\/?|\$\{HOME\}\/?|\/\*|~\/\*|\$HOME\/\*|\$\{HOME\}\/\*|[a-zA-Z]:[\\/]?)(?:\s|$)`),
-  at('Remove-Item', String.raw`\b[^;&|\n]*-Recurse[^;&|\n]*\s(?:[a-zA-Z]:[\\/]?|~|\$HOME|\$env:USERPROFILE)(?:\s|$)`, 'i'),
+  // Check the target and recursive switch independently of argument order.
+  at('rm|ri|Remove-Item|del|erase|rd|rmdir', String.raw`(?:\.exe)?(?=\s)${hasArg(RECURSIVE)}${hasArg(ROOT_OR_HOME)}`, 'i'),
   at(String.raw`mkfs(?:\.\w+)?|fdisk|diskpart|format`, String.raw`(?:\.(?:exe|com))?\s+(?:\/dev\/|[a-zA-Z]:)`, 'i'),
   at('dd', String.raw`\s[^;&|\n]*\bof=\/dev\/(?:sd|nvme|hd|disk)`),
   /:\(\)\s*\{\s*:\|:&\s*\}/,
@@ -83,7 +86,6 @@ const CATASTROPHIC: RegExp[] = [
   at('Restart-Computer|Stop-Computer', String.raw`\b`, 'i'),
   at('git', String.raw`\s[^;&|\n]*\bpush\b[^;&|\n]*\s(?:--force|-f)\b[^;&|\n]*\b(?:main|master)\b`),
   at('git', String.raw`\s[^;&|\n]*\bpush\b[^;&|\n]*\b(?:main|master)\b[^;&|\n]*\s(?:--force|-f)\b`),
-  at('del|erase|rd|rmdir', String.raw`(?:\.exe)?\s+\/s\b[^;&|\n]*\s[a-zA-Z]:\\?(?:\s|$)`, 'i'),
   at('reg', String.raw`(?:\.exe)?\s+delete\s+HK(?:LM|CR)\b`, 'i'),
 ];
 
@@ -121,7 +123,7 @@ function commandTexts(text: string, shell?: ShellKind, depth = 0): string[] {
     // A command substitution runs inside double quotes.
     else if (double && /\$\(|`/.test(content)) nested.push(...commandTexts(content, shell, depth + 1));
     // A plain word (`"$HOME"`, `'C:\'`) stays an argument; anything longer is data.
-    bare += /^[^\s;&|(){}<>`]*$/.test(content) ? content : '_';
+    bare += /^[^\s;&|()<>`]*$/.test(content) ? content : '_';
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -200,45 +202,66 @@ function plainScriptBlock(body: string): boolean {
  * them: cmd.exe has no single quotes, only POSIX shells escape with a backslash, and a line
  * whose quoting is unbalanced or ambiguous (shell unknown) is not split at all.
  */
-function splitSegments(command: string, shell?: ShellKind): string[] | null {
-  if (/`|\$\(|<\(|>\(|\$'|\$"/.test(command)) return null;
+function splitSegments(line: string, shell?: ShellKind): string[][] | null {
+  if (/`|\$\(|<\(|>\(|\$'|\$"/.test(line)) return null;
   const posix = shell === 'bash' || shell === 'sh';
   const cmd = shell === 'cmd';
   // PowerShell script blocks are checked unless the shell is known to be another one.
   const ps = shell === 'powershell' || shell === undefined;
-  // Redirections that only silence output (a path must end there: `NUL\..\x` is a file).
-  const line = command.replace(/\s2>&1(?=$|[\s;&|])/g, ' ').replace(/\s[12]?>\s*(\/dev\/null|\$null|NUL)(?=$|[\s;&|])/gi, ' ');
-  const segments: string[] = [];
+  const segments: string[][] = [];
+  let words: string[] = [];
   let cur = '';
+  let inWord = false;
   let quote = '';
-  const cut = () => {
-    if (cur.trim()) segments.push(cur.trim());
+  // Split and unquote in the same pass. An adjacent quoted piece belongs to the same
+  // argument, and an empty quoted argument still occupies a position (e.g. git -C '').
+  const word = () => {
+    if (inWord) words.push(cur);
     cur = '';
+    inWord = false;
+  };
+  const cut = () => {
+    word();
+    if (words.length) segments.push(words);
+    words = [];
   };
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     const next = line[i + 1] ?? '';
+    // Expansions can change both options and word boundaries. Don't guess their values.
+    if (cmd && (c === '%' || c === '!')) return null;
+    if (!cmd && quote !== "'" && c === '$' && /[\w{?#*@!-]/.test(next)) return null;
     if (quote) {
-      cur += c;
-      if (c === '\\' && quote === '"') {
-        if (posix) {
-          cur += next;
-          i++;
-          continue;
-        }
-        // A backslash before a quote escapes it in POSIX shells only.
-        if (!shell && next === '"') return null;
-      }
       if (c === quote) quote = '';
+      else if (posix && quote === '"' && c === '\\' && /["\\$\n]/.test(next)) {
+        if (next !== '\n') cur += next;
+        i++;
+      } else if (!shell && c === '\\' && quote === '"' && next === '"') return null;
+      else cur += c;
       continue;
+    }
+    // Only a standalone redirect to this shell's null device is harmless. Never strip
+    // text from a quoted argument or consume a newline separating two commands.
+    if (!inWord && (c === '>' || c === '1' || c === '2')) {
+      const redirect = /^(?:2>&1|[12]?>[ \t]*(\/dev\/null|\$null|NUL))(?=$|[\s;&|])/i.exec(line.slice(i));
+      if (redirect) {
+        const dest = redirect[1];
+        if (dest && shell && !(posix ? dest === '/dev/null' : cmd ? /^nul$/i.test(dest) : /^\$null$/i.test(dest))) return null;
+        i += redirect[0].length - 1;
+        continue;
+      }
     }
     if (c === '"' || (c === "'" && !cmd)) {
       quote = c;
-      cur += c;
+      inWord = true;
     } else if (c === '\\' && posix) {
-      cur += c + next;
+      if (!next) return null;
+      if (next !== '\n') {
+        cur += next;
+        inWord = true;
+      }
       i++;
-    } else if (c === '\\' && !shell && (next === '"' || next === "'")) {
+    } else if (c === '\\' && !shell && (next === '"' || next === "'" || next === '-' || cur.startsWith('-'))) {
       return null;
     } else if (c === '^' && cmd) {
       return null;
@@ -258,6 +281,7 @@ function splitSegments(command: string, shell?: ShellKind): string[] | null {
       }
       if (end >= line.length || !plainScriptBlock(line.slice(i + 1, end))) return null;
       cur += line.slice(i, end + 1);
+      inWord = true;
       i = end;
     } else if (c === '}' && ps) {
       return null;
@@ -271,7 +295,12 @@ function splitSegments(command: string, shell?: ShellKind): string[] | null {
       cut();
     } else if (c === ';' || c === '\n' || c === '\r') {
       cut();
-    } else cur += c;
+    } else if (c === ' ' || c === '\t') word();
+    else if (/\s/.test(c)) return null; // Non-ASCII separators are shell-dependent.
+    else {
+      cur += c;
+      inWord = true;
+    }
   }
   if (quote) return null;
   cut();
@@ -282,20 +311,15 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 /** Variables that change how a command formats its output, not which program runs or what it loads. */
 const HARMLESS_ENV = /^(LC_[A-Z]+|LANG|LANGUAGE|TZ|COLUMNS|LINES|NO_COLOR|FORCE_COLOR|CLICOLOR|CLICOLOR_FORCE)=/;
 
-function rawTokens(segment: string): string[] {
-  return Array.from(segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []);
-}
-
-function tokens(segment: string): string[] {
-  const out = rawTokens(segment);
-  // Drop leading VAR=value assignments.
-  while (out.length && ASSIGNMENT.test(out[0])) out.shift();
-  return out.map((t) => t.replace(/^["']|["']$/g, ''));
+function tokens(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+  return words.slice(i);
 }
 
 /** Leading assignments that can change what a command runs or loads (`GIT_EXTERNAL_DIFF=…`, `LD_PRELOAD=…`). */
-function riskyAssignments(segment: string): boolean {
-  for (const t of rawTokens(segment)) {
+function riskyAssignments(segment: string[]): boolean {
+  for (const t of segment) {
     if (!ASSIGNMENT.test(t)) return false;
     if (!HARMLESS_ENV.test(t)) return true;
   }
@@ -305,7 +329,7 @@ function riskyAssignments(segment: string): boolean {
 /** `git -c` settings that only change how output looks (no program, hook or path in them). */
 const SAFE_GIT_CONFIG = /^(color\.[\w.-]+|core\.pager=cat|core\.quotepath|core\.abbrev|log\.\w+|status\.\w+|i18n\.\w+|diff\.(noprefix|mnemonicprefix|renames|algorithm|context|relative))(=|$)/i;
 /** Options that make a reading git command write a file or start a program. */
-const GIT_RISKY_OPTION = /^(--output|--open-files-in-pager|-O|--upload-pack|--receive-pack|--exec\b|--ext-diff|--textconv)/;
+const GIT_RISKY_OPTION = /^(--out|--open-files-in-pager|-O|--upload-pack|--receive-pack|--exec\b|--ext-diff|--textconv)/;
 /** A `sed -n` script that only prints: `5p`, `1,20p`, `/re/p`, `$=`, `s/a/b/gp`. */
 const SED_PRINT = /^((\d+|\$|\/(?:[^/\\]|\\.)*\/)(,(\d+|\$|\/(?:[^/\\]|\\.)*\/))?)?([p=]|s\/(?:[^/\\]|\\.)*\/(?:[^/\\]|\\.)*\/[gpiI\d]*)$/;
 
@@ -313,7 +337,20 @@ function baseName(tok: string): string {
   return (tok.split(/[\\/]/).pop() ?? tok).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
 }
 
-function segmentIsReadOnly(seg: string): boolean {
+/** A read-only classification and a remembered grant must agree on the actual git action. */
+function gitAction(args: string[]): number | undefined {
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    const option = args[i++];
+    if (option === '-c' || option === '-C') {
+      if (i === args.length || (option === '-c' && !SAFE_GIT_CONFIG.test(args[i]))) return;
+      i++;
+    } else if (!/^(?:-P|--no-pager|--no-optional-locks|--no-replace-objects|--literal-pathspecs|--(?:no)?glob-pathspecs|--icase-pathspecs|--version|-v|--help|-h|--bare|--(?:git-dir|work-tree)=.+)$/.test(option)) return;
+  }
+  return i;
+}
+
+function segmentIsReadOnly(seg: string[]): boolean {
   if (riskyAssignments(seg)) return false;
   const t = tokens(seg);
   if (!t.length) return true;
@@ -325,22 +362,22 @@ function segmentIsReadOnly(seg: string): boolean {
   const operands = () => args.filter((a) => !a.startsWith('-'));
   if (cmd === 'git') {
     // Skip global options such as `-C dir` or `--no-pager`; settings can name programs to run.
-    let i = 0;
-    while (i < args.length && args[i].startsWith('-')) {
-      if (args[i] === '-c' && !SAFE_GIT_CONFIG.test(args[i + 1] ?? '')) return false;
-      if (/^--(config-env|exec-path=)/.test(args[i])) return false;
-      i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
-    }
+    const i = gitAction(args);
+    if (i === undefined) return false;
     const sub = args[i];
     if (!sub) return true;
     const rest = args.slice(i + 1);
     if (rest.some((a) => GIT_RISKY_OPTION.test(a) || (sub === 'ls-remote' && /^-u/.test(a)))) return false;
     // `git reflog` lists; `reflog expire` / `reflog delete` throw history away.
-    if (sub === 'reflog') return !/^(expire|delete|drop)$/.test(rest[0] ?? '');
+    if (sub === 'reflog') return !rest.length || /^(show|list|exists)$/.test(rest[0]) || rest.every((a) => a.startsWith('-'));
     if (GIT_READ_ONLY.has(sub)) return true;
     // `git branch <name>` creates a branch; a bare name is only a filter together with a listing flag.
     if (sub === 'branch' && !rest.some((a) => /^(-l|--list|--contains|--no-contains|--merged|--no-merged|--points-at)$/.test(a)) && rest.some((a) => !a.startsWith('-'))) return false;
-    if (sub === 'branch' || sub === 'tag' || sub === 'remote') return rest.every((a) => ['-a', '-r', '-v', '-vv', '--list', '-l', '--show-current', '--all', 'show', 'get-url', '-n'].includes(a) || !a.startsWith('-')) && !rest.some((a) => /^(add|remove|rm|rename|set-url|prune|-d|-D|-m|-M|--delete)$/.test(a)) && (sub !== 'tag' || rest.length === 0 || rest[0].startsWith('-'));
+    if (sub === 'remote') {
+      const action = rest.find((arg) => arg !== '-v' && arg !== '--verbose');
+      return action === undefined || action === 'show' || action === 'get-url';
+    }
+    if (sub === 'branch' || sub === 'tag') return rest.every((a) => ['-a', '-r', '-v', '-vv', '--list', '-l', '--show-current', '--all', 'show', 'get-url', '-n'].includes(a) || !a.startsWith('-')) && !rest.some((a) => /^(add|remove|rm|rename|set-url|prune|-d|-D|-m|-M|--delete)$/.test(a)) && (sub !== 'tag' || rest.length === 0 || rest[0].startsWith('-'));
     if (sub === 'config') return (rest.includes('--get') || rest.includes('--list') || rest.includes('-l')) && !rest.some((a) => /^(--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section|-e|--edit)$/.test(a));
     if (sub === 'stash') return rest[0] === 'list' || rest[0] === 'show';
     return false;
@@ -353,9 +390,9 @@ function segmentIsReadOnly(seg: string): boolean {
     const script = operands()[0];
     return !!script && SED_PRINT.test(script);
   }
-  if (cmd === 'sort') return !args.some((a) => /^-[a-zA-Z]*o/.test(a) || a.startsWith('--output') || a.startsWith('--compress-program'));
+  if (cmd === 'sort') return !args.some((a) => /^\/o(?:$|:|=)/i.test(a) || /^-[a-zA-Z]*o/.test(a) || /^--(?:ou|comp)/.test(a));
   if (cmd === 'tree') return !args.some((a) => /^-o/.test(a));
-  if (cmd === 'rg') return !args.some((a) => a === '--pre' || a.startsWith('--pre='));
+  if (cmd === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));
   if (cmd === 'ag') return !args.some((a) => a.startsWith('--pager'));
   if (cmd === 'fd') return !args.some((a) => a.startsWith('--exec') || /^-[a-zA-Z]*[xX]/.test(a));
   if (cmd === 'less') return !args.some((a) => a.startsWith('+') || /^-[a-zA-Z]*[oO]/.test(a) || /^--log-file|^--LOG-FILE/.test(a));
@@ -380,6 +417,11 @@ function segmentIsReadOnly(seg: string): boolean {
 
 /** The reusable part of a command for "allow for this session / always" (e.g. `npm test`, `git commit`). */
 export function commandPrefix(segment: string): string {
+  const parsed = splitSegments(segment);
+  return parsed?.length === 1 ? prefixOf(parsed[0]) : '';
+}
+
+function prefixOf(segment: string[]): string {
   const t = tokens(segment);
   if (!t.length) return '';
   // A program in the project (`./cat`, `.\build.cmd`) is not the one on the PATH it is named after.
@@ -391,13 +433,9 @@ export function commandPrefix(segment: string): string {
     let sub = t.slice(1).find((a) => !a.startsWith('-'));
     if (cmd === 'git') {
       // Skip global options (and the values of `-C dir` / `-c key=value`) to reach the real sub-command.
-      let i = 1;
-      while (i < t.length && t[i].startsWith('-')) {
-        // A setting that can name a program to run: "git <sub>" allowed before does not cover it.
-        if ((t[i] === '-c' && !SAFE_GIT_CONFIG.test(t[i + 1] ?? '')) || /^--(config-env|exec-path)/.test(t[i])) return '';
-        i += t[i] === '-C' || t[i] === '-c' ? 2 : 1;
-      }
-      sub = t[i];
+      const i = gitAction(t.slice(1));
+      if (i === undefined) return '';
+      sub = t[i + 1];
     }
     if (sub && /^[\w:.@/-]+$/.test(sub)) {
       // `npm run build` and `python -m pytest` are identified by their third word.
@@ -425,7 +463,15 @@ export function analyzeCommand(command: string, shell?: ShellKind): CommandAnaly
   const changing = segs.filter((s) => !segmentIsReadOnly(s));
   // A remembered prefix never covers a command whose environment can change what it runs, and
   // a line is covered whole or not at all (a part with no reusable prefix leaves it to the user).
-  const each = changing.some(riskyAssignments) ? [] : changing.map(commandPrefix);
+  const each = changing.map((seg) => {
+    if (riskyAssignments(seg)) return '';
+    const prefix = prefixOf(seg);
+    // Don't turn one exception for a normally read-only utility into approval for
+    // every other option that writes a file or launches another program.
+    if (READ_ONLY.has(prefix) || prefix === 'find' || prefix === 'sed') return '';
+    if (prefix === 'git remote' || (prefix.startsWith('git ') && GIT_READ_ONLY.has(prefix.slice(4)))) return '';
+    return prefix;
+  });
   const prefixes = each.includes('') ? [] : [...new Set(each)];
   return { readOnly: !catastrophic && !changing.length, prefixes, catastrophic };
 }

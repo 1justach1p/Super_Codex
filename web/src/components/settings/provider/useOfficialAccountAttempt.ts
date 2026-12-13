@@ -20,7 +20,6 @@ export function httpsUrl(value?: string): string | undefined {
 }
 
 function reserveAuthTab(): Window | null {
-  if (window.scDesktop) return null;
   // Reserve the tab during the click. The authorization URL comes back asynchronously.
   let tab: Window | null = null;
   try {
@@ -37,10 +36,6 @@ function reserveAuthTab(): Window | null {
 }
 
 function openAuthorization(attempt: Attempt, url: string): void {
-  if (window.scDesktop) {
-    openUrl(url);
-    return;
-  }
   const tab = attempt.popup;
   attempt.popup = null;
   if (!tab || tab.closed) return;

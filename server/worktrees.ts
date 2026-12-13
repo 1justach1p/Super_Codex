@@ -57,7 +57,21 @@ async function must(cwd: string, args: string[], opts: { input?: string | Buffer
  * merely out of reach (on a drive not plugged in).
  */
 async function forgetMissing(top: string, root: string): Promise<void> {
-  if (!fs.existsSync(root)) await git(top, ['worktree', 'remove', '--force', '--force', root], { timeoutMs: LONG });
+  // `existsSync` also returns false on access errors and broken junctions.
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })) await git(top, ['worktree', 'remove', '--force', root], { timeoutMs: LONG });
+}
+
+async function sameFolder(a: string, b: string): Promise<boolean> {
+  const [left, right] = await Promise.all([fsp.realpath(a), fsp.realpath(b)]);
+  return normPath(left) === normPath(right);
+}
+
+/** Older versions could die after updating the ref but before saving its id in state.json. */
+async function savedSnapshot(top: string, id: ID): Promise<string | undefined> {
+  const r = await git(top, ['rev-parse', '--verify', '-q', `${snapshotRef(id)}^{commit}`]);
+  if (r.code === 1) return undefined;
+  if (r.code !== 0) throw new HttpError(409, 'Could not check the worktree snapshot.', 'SNAPSHOT_MISSING');
+  return r.out.trim();
 }
 
 /**
@@ -69,20 +83,19 @@ export async function stateTree(dir: string): Promise<string> {
   const env = { GIT_INDEX_FILE: index };
   try {
     // Starting from a copy of the real index spares hashing every unchanged file again.
-    const real = (await git(dir, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).out.trim();
+    const real = (await must(dir, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).out.trim();
     // (With its times too: Git trusts an entry's stat data against the index file's own time,
     // and a copy elsewhere than Windows would get a fresh one, hiding a same-second edit.)
-    const copied =
-      real &&
-      (await fsp.copyFile(real, index).then(
-        async () => {
-          const st = await fsp.stat(real);
-          await fsp.utimes(index, st.atime, st.mtime);
-          return true;
-        },
-        () => false,
-      ));
-    if (!copied) await must(dir, ['read-tree', 'HEAD'], { env });
+    try {
+      await fsp.copyFile(real, index);
+      const st = await fsp.stat(real);
+      await fsp.utimes(index, st.atime, st.mtime);
+    } catch (e) {
+      // A missing index can be rebuilt. A locked/unreadable one may contain the
+      // only record of a force-added ignored file: never assume it is empty.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      await must(dir, ['read-tree', 'HEAD'], { env });
+    }
     await must(dir, ['add', '-A', '--', ':/'], { env });
     return (await must(dir, ['write-tree'], { env })).out.trim();
   } finally {
@@ -146,6 +159,7 @@ export interface CreateOptions {
 export class Worktrees {
   /** One Git operation at a time per repository (worktree commands lock its admin folder). */
   private chains = new Map<string, Promise<unknown>>();
+  private removing = new Set<ID>();
 
   private store: Store;
 
@@ -168,6 +182,10 @@ export class Worktrees {
     return [...this.store.workspaces.values()].filter((w) => w.worktree?.parentId === projectId);
   }
 
+  isRemoving(id: ID): boolean {
+    return this.removing.has(id);
+  }
+
   private serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.chains.get(key) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -182,6 +200,12 @@ export class Worktrees {
     const parent = ws.worktree ? this.store.workspaces.get(ws.worktree.parentId) : undefined;
     if (!parent || !fs.existsSync(parent.path)) throw new HttpError(409, 'The project this worktree was made from is gone.', 'WORKTREE_PARENT_GONE');
     return parent;
+  }
+
+  /** Re-read after waiting for the repository lock: a hand-off can reuse the same id. */
+  private current(ws: Workspace): WorktreeInfo {
+    if (!ws.worktree || this.store.workspaces.get(ws.id) !== ws) throw new HttpError(409, 'The worktree changed.', 'WORKTREE_GONE');
+    return ws.worktree;
   }
 
   private async topOf(project: Workspace): Promise<string> {
@@ -226,10 +250,18 @@ export class Worktrees {
     }
 
     const id = opts.reuse?.id ?? newId('ws');
-    const reuse = opts.reuse?.worktree;
+    const reuse = opts.reuse && this.current(opts.reuse);
+    if (reuse) {
+      const saved = await savedSnapshot(top, id);
+      const completed = reuse.removedWhy === 'handoff' && reuse.removedAt && saved === reuse.snapshot;
+      if (reuse.parentId !== project.id || reuse.deletionPending || fs.lstatSync(reuse.root, { throwIfNoEntry: false }) || (!completed && (saved || reuse.snapshot))) {
+        throw new HttpError(409, 'Restore the existing worktree first.', 'WORKTREE_GONE');
+      }
+    }
+    const sub = path.relative(await fsp.realpath(top), await fsp.realpath(project.path));
+    if (path.isAbsolute(sub) || sub === '..' || sub.startsWith('..' + path.sep)) throw new HttpError(409, 'The project path changed.', 'WORKTREE_PARENT_GONE');
     let root = reuse?.root;
-    // A folder still there (deleted by hand only in part, say) is not written into: a new place.
-    if (!root || fs.existsSync(root)) {
+    if (!root) {
       do root = path.join(this.home(), randomBytes(4).toString('hex'), path.basename(top));
       while (fs.existsSync(path.dirname(root)));
     }
@@ -275,19 +307,18 @@ export class Worktrees {
       throw new HttpError(500, `Could not bring the local changes into the worktree: ${errMessage(e)}`, 'WORKTREE_ADD_FAILED');
     }
 
-    const sub = path.relative(top, project.path);
     const info: WorktreeInfo = { parentId: project.id, root, baseBranch, baseCommit, startCommit, createdAt: now() };
     const ws: Workspace = {
       id,
       name: project.name,
-      path: sub && !sub.startsWith('..') ? path.join(root, sub) : root,
+      path: path.join(root, sub),
       color: project.color,
       createdAt: opts.reuse?.createdAt ?? now(),
       order: project.order,
       worktree: info,
     };
-    // A snapshot from before is of the worktree that was; this one starts afresh.
-    if (reuse?.snapshot) await git(top, ['update-ref', '-d', snapshotRef(ws.id)]).catch(() => {});
+    // Only a completed handoff has already applied (or explicitly discarded) its changes.
+    if (reuse?.snapshot && reuse.removedWhy === 'handoff') await git(top, ['update-ref', '-d', snapshotRef(ws.id), reuse.snapshot]);
     this.store.putWorkspace(ws);
     return { workspace: ws, warnings };
   }
@@ -302,85 +333,130 @@ export class Worktrees {
     return sha;
   }
 
-  /**
-   * Delete a worktree's folder, which the app made. Git's own removal first; when that fails
-   * (a file held open on Windows, say) the folder is deleted, but only one that is a worktree
-   * (its `.git` is a file pointing into a repository's `worktrees/`) or lies in the app's place.
-   */
+  /** A folder under the configured worktree home is not, by itself, proof of ownership. */
+  private async ownsCheckout(root: string, top: string): Promise<boolean> {
+    if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || !fs.lstatSync(path.join(root, '.git'), { throwIfNoEntry: false })?.isFile()) return false;
+    const [own, parent] = await Promise.all([
+      git(root, ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir']),
+      git(top, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    ]);
+    if (own.code !== 0 || parent.code !== 0) return false;
+    const [actual, common] = own.out.trimEnd().split(/\r?\n/);
+    return !!common && await sameFolder(actual, root) && await sameFolder(common, parent.out.trimEnd());
+  }
+
+  private checkFolder(root: string): void {
+    const project = [...this.store.workspaces.values()].some((w) => !w.worktree && isInside(root, w.path));
+    if (project || normPath(root) === normPath(path.parse(root).root) || !fs.lstatSync(root).isDirectory()) {
+      throw new HttpError(409, `Not a managed worktree folder: ${root}`, 'WORKTREE_NOT_OURS');
+    }
+  }
+
+  /** Check *before* Git can remove anything. On failure keep the remainder for recovery;
+   * never fall back to recursively deleting an unverified folder or pruning other records. */
   private async deleteFolder(root: string, top: string | null): Promise<void> {
-    // Also when the folder is gone already: Git still has it registered.
-    if (top) await git(top, ['worktree', 'remove', '--force', '--force', root], { timeoutMs: LONG });
-    if (fs.existsSync(root)) {
-      const marker = await fsp.readFile(path.join(root, '.git'), 'utf8').catch(() => '');
-      const isWorktree = /^gitdir:.*[\\/]worktrees[\\/]/m.test(marker);
-      const project = [...this.store.workspaces.values()].some((w) => !w.worktree && isInside(root, w.path));
-      if ((!isWorktree && !isInside(this.home(), root)) || project || normPath(root) === normPath(path.parse(root).root)) {
-        throw new HttpError(500, `Refusing to delete a folder that is not a worktree: ${root}`, 'WORKTREE_NOT_OURS');
-      }
-      await fsp.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 });
-      if (top) await git(top, ['worktree', 'prune']);
+    if (fs.lstatSync(root, { throwIfNoEntry: false })) {
+      this.checkFolder(root);
+      if (!top || !(await this.ownsCheckout(root, top))) throw new HttpError(409, `Not a managed worktree: ${root}`, 'WORKTREE_NOT_OURS');
+      await must(top, ['worktree', 'remove', '--force', root]);
+    } else if (top) {
+      await forgetMissing(top, root);
     }
     // The folder above it was made for it alone.
     await fsp.rmdir(path.dirname(root)).catch(() => {});
   }
 
   /** Remove the folder, keeping a snapshot to restore it from (unless `snapshot: false`). */
-  remove(ws: Workspace, why: NonNullable<WorktreeInfo['removedWhy']>, opts: { snapshot?: string | false } = {}): Promise<Workspace> {
-    const key = ws.worktree?.parentId ?? ws.id;
-    return this.serial(key, async () => {
-      const info = ws.worktree!;
-      let snapshot = opts.snapshot === false ? info.snapshot : opts.snapshot;
-      if (fs.existsSync(info.root)) {
-        if (opts.snapshot === undefined) snapshot = await this.snapshot(ws);
-        const parent = this.store.workspaces.get(info.parentId);
-        const top = parent && fs.existsSync(parent.path) ? await repoRoot(parent.path) : null;
-        await this.deleteFolder(info.root, top);
+  async remove(ws: Workspace, why: NonNullable<WorktreeInfo['removedWhy']>, opts: { snapshot?: string | false } = {}): Promise<Workspace> {
+    if (!ws.worktree) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
+    if (this.removing.has(ws.id)) throw new HttpError(409, 'Worktree removal in progress.', 'HANDOFF_BUSY');
+    this.removing.add(ws.id);
+    return this.serial(ws.worktree.parentId, async () => {
+      const info = this.current(ws);
+      // A failed deletion may have left an incomplete checkout, or someone may have
+      // put new files at the old path. A repeated request must not touch either.
+      if (info.removedAt || info.deletionPending) return ws;
+      if (!fs.lstatSync(info.root, { throwIfNoEntry: false })) {
+        this.markMissing(ws);
+        return ws;
       }
-      const next: WorktreeInfo = { ...info, removedAt: now(), removedWhy: why };
-      if (snapshot) next.snapshot = snapshot;
-      ws.worktree = next;
+      const top = await this.topOf(this.parentOf(ws));
+      if (!(await this.ownsCheckout(info.root, top))) throw new HttpError(409, 'Worktree path is occupied.', 'WORKTREE_NOT_OURS');
+      const snapshot = opts.snapshot === false ? info.snapshot : opts.snapshot ?? await this.snapshot(ws);
+      ws.worktree = { ...info, snapshot, removedAt: now(), removedWhy: why, deletionPending: true };
+      try {
+        await this.store.checkpointWorkspace(ws);
+      } catch (e) {
+        // Nothing has been removed. The intact checkout remains usable and a later
+        // attempt must take a fresh snapshot, not reuse this one after more edits.
+        ws.worktree = { ...info, snapshot };
+        this.store.putWorkspace(ws);
+        throw e;
+      }
+      await this.deleteFolder(info.root, top);
+      delete ws.worktree.deletionPending;
       this.store.putWorkspace(ws);
       return ws;
-    });
+    }).finally(() => this.removing.delete(ws.id));
   }
 
   /** For good: the folder, its refs (snapshot, start) and the record (the conversation is being deleted). */
   async discard(ws: Workspace): Promise<void> {
-    const info = ws.worktree;
-    if (!info || !this.store.workspaces.has(ws.id)) return;
-    await this.serial(info.parentId, async () => {
+    if (!ws.worktree || !this.store.workspaces.has(ws.id)) return;
+    await this.serial(ws.worktree.parentId, async () => {
+      const info = this.current(ws);
       const parent = this.store.workspaces.get(info.parentId);
       const top = parent && fs.existsSync(parent.path) ? await repoRoot(parent.path) : null;
-      await this.deleteFolder(info.root, top).catch((e) => console.error('[worktree] could not delete', info.root, errMessage(e)));
+      // Never drop the recovery ref after a failed removal, nor erase a replacement
+      // folder that appeared at a path previously removed by the app.
+      if (!info.removedAt || !fs.lstatSync(info.root, { throwIfNoEntry: false })) await this.deleteFolder(info.root, top);
+      else if (info.deletionPending) throw new HttpError(409, 'Worktree deletion incomplete.', 'WORKTREE_GONE');
       if (top) for (const ref of [snapshotRef(ws.id), startRef(ws.id)]) await git(top, ['update-ref', '-d', ref]);
+      await this.store.deleteWorkspace(ws.id);
     });
-    await this.store.deleteWorkspace(ws.id);
   }
 
   /** Bring a removed worktree back, from its snapshot when there is one. */
   restore(ws: Workspace): Promise<Workspace> {
-    const info = ws.worktree;
-    if (!info) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
-    return this.serial(info.parentId, async () => {
+    if (!ws.worktree) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
+    return this.serial(ws.worktree.parentId, async () => {
+      const info = this.current(ws);
       const done = () => {
         const next: WorktreeInfo = { ...ws.worktree! };
         delete next.removedAt;
         delete next.removedWhy;
+        delete next.deletionPending;
         ws.worktree = next;
         this.store.putWorkspace(ws);
         return ws;
       };
-      if (fs.existsSync(info.root)) {
-        // Still a checkout of its own (a drive that was away is back): nothing to make.
-        const own = await git(info.root, ['rev-parse', '--show-toplevel']);
-        if (own.code === 0 && normPath(own.out.trim()) === normPath(info.root)) return done();
-      }
       const top = await this.topOf(this.parentOf(ws));
-      // What a deletion that failed half-way left behind (see `bringBack`) is cleared first.
-      if (fs.existsSync(info.root)) await this.deleteFolder(info.root, top);
-      const snap = info.snapshot && (await git(top, ['cat-file', '-e', `${info.snapshot}^{commit}`])).code === 0 ? info.snapshot : undefined;
+      const present = fs.lstatSync(info.root, { throwIfNoEntry: false });
+      const own = present && await this.ownsCheckout(info.root, top);
+      if (own && !info.deletionPending && (!info.removedAt || info.removedWhy === 'missing')) {
+        return done(); // The drive came back, possibly via a symlink or junction.
+      }
+      const snap = info.snapshot ?? await savedSnapshot(top, ws.id);
+      if ((snap && (await git(top, ['cat-file', '-e', `${snap}^{commit}`])).code !== 0) || (!snap && info.deletionPending)) {
+        throw new HttpError(409, 'Worktree snapshot unavailable.', 'SNAPSHOT_MISSING');
+      }
       let start = snap ? (await must(top, ['rev-parse', `${snap}^`])).out.trim() : info.baseCommit;
       if ((await git(top, ['cat-file', '-e', `${start}^{commit}`])).code !== 0) start = (await must(top, ['rev-parse', 'HEAD'])).out.trim();
+      if (present) {
+        // Git may have refused the removal without touching anything (e.g. a locked
+        // worktree). Keep its index, branch and ignored files in place in that case.
+        if (own && info.deletionPending && snap) {
+          const head = (await must(info.root, ['rev-parse', 'HEAD'])).out.trim();
+          const tree = (await must(top, ['rev-parse', `${snap}^{tree}`])).out.trim();
+          if (head === start && await stateTree(info.root) === tree) return done();
+        }
+        // A legacy interrupted removal can have just the Git ref, without any state
+        // record. Save all remnants, including edits made since the failed deletion.
+        const legacy = !info.snapshot && !info.removedAt && !fs.existsSync(path.join(info.root, '.git'));
+        if (!snap || (!info.deletionPending && !legacy)) throw new HttpError(409, 'Worktree path is occupied.', 'WORKTREE_NOT_OURS');
+        this.checkFolder(info.root);
+        await fsp.rename(info.root, info.root + '.partial-' + randomBytes(6).toString('hex'));
+      }
       await fsp.mkdir(path.dirname(info.root), { recursive: true });
       // Before looking at the branches: a folder deleted by hand still has its own checked out.
       await forgetMissing(top, info.root);
@@ -393,9 +469,18 @@ export class Worktrees {
       }
       const add = await git(top, branch ? ['worktree', 'add', info.root, branch] : ['worktree', 'add', '--detach', info.root, start], { timeoutMs: LONG });
       if (add.code !== 0) throw new HttpError(500, `Could not make the worktree: ${lastLines(add.err || add.out)}`, 'WORKTREE_ADD_FAILED');
-      if (snap) await materialize(info.root, `${snap}^{tree}`);
+      if (snap) {
+        try {
+          await materialize(info.root, `${snap}^{tree}`);
+        } catch (e) {
+          // An added checkout without its changes must not pass as restored on retry.
+          ws.worktree = { ...info, snapshot: snap, removedAt: info.removedAt ?? now(), deletionPending: true };
+          await this.store.checkpointWorkspace(ws);
+          throw e;
+        }
+      }
       await copyIncluded(top, info.root).catch(() => 0);
-      ws.worktree = { ...info, ...(branch ? { branch } : {}) };
+      ws.worktree = { ...info, snapshot: snap, ...(branch ? { branch } : {}) };
       if (!branch) delete ws.worktree.branch;
       return done();
     });
@@ -403,8 +488,13 @@ export class Worktrees {
 
   /** Codex's "Create branch here": the worktree leaves its detached HEAD for a new branch. */
   async branch(ws: Workspace, name: string): Promise<Workspace> {
-    const info = ws.worktree;
-    if (!info || !fs.existsSync(info.root)) throw new HttpError(409, 'The worktree folder is gone.', 'WORKTREE_GONE');
+    if (!ws.worktree) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
+    return this.serial(ws.worktree.parentId, () => this.branchNow(ws, name));
+  }
+
+  private async branchNow(ws: Workspace, name: string): Promise<Workspace> {
+    const info = this.current(ws);
+    if (info.removedAt || !fs.existsSync(info.root)) throw new HttpError(409, 'The worktree folder is gone.', 'WORKTREE_GONE');
     const ok = await git(info.root, ['check-ref-format', '--branch', name.trim()]);
     if (ok.code !== 0 || !name.trim()) throw new HttpError(400, `Not a valid branch name: ${name}`, 'WORKTREE_BAD_BRANCH');
     const branch = ok.out.trim();
@@ -422,11 +512,16 @@ export class Worktrees {
    * on either side when the changes do not apply cleanly.
    */
   bringBack(ws: Workspace, opts: { discard?: boolean } = {}): Promise<{ applied: boolean; warnings?: string[] }> {
-    const info = ws.worktree;
-    if (!info) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
-    return this.serial(info.parentId, async () => {
-      if (!fs.existsSync(info.root)) return { applied: false };
+    if (!ws.worktree) throw new HttpError(400, 'Not a worktree', 'WORKTREE_NOT_FOUND');
+    return this.serial(ws.worktree.parentId, async () => {
+      const info = this.current(ws);
       const top = await this.topOf(this.parentOf(ws));
+      const present = fs.lstatSync(info.root, { throwIfNoEntry: false });
+      // Preserve the escape hatch for a folder deleted by hand with no recovery ref.
+      if (!present && !info.snapshot && !info.deletionPending && (!info.removedWhy || info.removedWhy === 'missing') && !(await savedSnapshot(top, ws.id))) return { applied: false };
+      if (info.removedAt || info.deletionPending || !present || !(await this.ownsCheckout(info.root, top))) {
+        throw new HttpError(409, 'Restore the worktree before handing it back.', 'WORKTREE_GONE');
+      }
       const snap = await this.snapshot(ws);
       let applied = false;
       if (!opts.discard) {
@@ -441,15 +536,17 @@ export class Worktrees {
           applied = true;
         }
       }
-      const parent = this.store.workspaces.get(info.parentId);
       // The changes are in the local checkout now: a folder that cannot be deleted (a file held
-      // open on Windows) must not undo the hand-off, or it would be applied a second time. It is
-      // tried again at start-up (see `tidy`).
+      // open on Windows) must not undo the hand-off, or it would be applied a second time.
       const warnings: string[] = [];
-      await this.deleteFolder(info.root, parent ? top : null).catch((e) => {
+      ws.worktree = { ...info, removedAt: now(), removedWhy: 'handoff', snapshot: snap, deletionPending: true };
+      try {
+        await this.store.checkpointWorkspace(ws);
+        await this.deleteFolder(info.root, top);
+        delete ws.worktree.deletionPending;
+      } catch (e) {
         warnings.push(`The worktree folder could not be deleted (${info.root}): ${errMessage(e)}`);
-      });
-      ws.worktree = { ...info, removedAt: now(), removedWhy: 'handoff', snapshot: snap };
+      }
       this.store.putWorkspace(ws);
       return warnings.length ? { applied, warnings } : { applied };
     });
@@ -489,19 +586,12 @@ export class Worktrees {
    */
   async tidy(busy: (ws: Workspace) => boolean): Promise<void> {
     for (const w of [...this.store.workspaces.values()]) {
-      if (!w.worktree) continue;
+      // A path can be reused after removal. Even a pending folder may contain new
+      // edits or the last copy of an ignored file: leave it for explicit recovery.
+      if (!w.worktree || w.worktree.deletionPending || busy(w)) continue;
       const used = [...this.store.sessions.values()].some((s) => s.workspaceId === w.id || s.worktreeId === w.id);
       if (!used) await this.discard(w).catch(() => {});
       else if (!w.worktree.removedAt && !fs.existsSync(w.worktree.root)) this.markMissing(w);
-      else if (w.worktree.removedAt && w.worktree.removedWhy !== 'missing' && fs.existsSync(w.worktree.root)) {
-        // Removed, but its folder could not be deleted then (see `bringBack`): another try.
-        const info = w.worktree;
-        await this.serial(info.parentId, async () => {
-          const parent = this.store.workspaces.get(info.parentId);
-          const top = parent && fs.existsSync(parent.path) ? await repoRoot(parent.path) : null;
-          await this.deleteFolder(info.root, top);
-        }).catch((e) => console.error('[worktree] could not delete', info.root, errMessage(e)));
-      }
     }
     await this.enforceLimit(busy);
   }

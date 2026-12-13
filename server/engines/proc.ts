@@ -108,7 +108,33 @@ export function spawnCli(cli: ResolvedCli, args: string[], opts: SpawnOptions = 
     const line = [cli.viaCmd.replace(CMD_META, '^$1'), ...args.map(cmdArg)].join(' ');
     return spawn(cli.file, ['/d', '/s', '/c', `"${line}"`], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], ...opts, windowsVerbatimArguments: true });
   }
-  return spawn(cli.file, [...cli.prefix, ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], ...opts });
+  // killTree targets a process group on POSIX. Include short-lived probes and app-servers
+  // as well as interactive agents: any of them can run through a launcher.
+  return spawn(cli.file, [...cli.prefix, ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], detached: !isWindows, ...opts });
+}
+
+/** Also reap descendants that closed their pipes before the launcher exited. Don't schedule
+ * killTree's escalation timer for a process group which is already gone. */
+function stopCli(proc: ChildProcess): void {
+  if (!isWindows && proc.pid && (proc.exitCode !== null || proc.signalCode)) {
+    try {
+      process.kill(-proc.pid, 0);
+    } catch {
+      return; // no remaining process group
+    }
+  }
+  killTree(proc);
+}
+
+/** Even a descendant that detached from our process group may still hold the pipes. */
+function drainTimeout(proc: ChildProcess, finish: () => void): NodeJS.Timeout {
+  // Keep the deadline referenced: there may be pending requests but no other live handles.
+  return setTimeout(() => {
+    finish();
+    proc.stdin?.destroy();
+    proc.stdout?.destroy();
+    proc.stderr?.destroy();
+  }, 2000);
 }
 
 /** Run a CLI briefly and capture its output (version checks and the like). */
@@ -124,22 +150,49 @@ export function runCli(cli: ResolvedCli, args: string[], opts: { timeoutMs?: num
       return;
     }
     let settled = false;
+    let stopping = false;
+    let drain: NodeJS.Timeout | undefined;
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      stopCli(proc);
+    };
     const done = (r: { code: number | null; out: string; err: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(drain);
+      if (!isWindows) stop();
       resolve(r);
     };
     // A wrapper (cmd.exe, a Node launcher) must not leave the real program running.
-    const timer = setTimeout(() => killTree(proc), opts.timeoutMs ?? 15_000);
-    proc.stdout?.on('data', (d: Buffer) => (out += d.toString('utf8')));
-    proc.stderr?.on('data', (d: Buffer) => (err += d.toString('utf8')));
+    const timer = setTimeout(stop, opts.timeoutMs ?? 15_000);
+    proc.stdout?.setEncoding('utf8').on('data', (d: string) => (out += d));
+    proc.stderr?.setEncoding('utf8').on('data', (d: string) => (err += d));
     proc.on('error', (e) => done({ code: null, out, err: err + e.message }));
     proc.on('close', (code) => done({ code, out, err }));
     // A child that inherited the pipes can hold them open after the process itself has gone, so
     // 'close' may never come: give the output a moment to drain, then answer with what arrived.
-    proc.on('exit', (code) => setTimeout(() => done({ code, out, err }), 2000).unref());
+    proc.once('exit', (code) => {
+      if (settled) return;
+      drain = drainTimeout(proc, () => {
+        stop();
+        done({ code, out, err });
+      });
+    });
   });
+}
+
+/** An explicit provider route takes precedence over the app and inherited proxy variables. */
+export function providerProxyEnv(proxy?: string): Record<string, string | undefined> {
+  if (!proxy || proxy === 'auto') return {};
+  const vars = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+  const extra: Record<string, string | undefined> = Object.fromEntries(vars.map((v) => [v, undefined]));
+  if (proxy !== 'direct') {
+    extra.NO_PROXY = extra.no_proxy = undefined;
+    extra.HTTP_PROXY = extra.HTTPS_PROXY = proxy;
+  }
+  return extra;
 }
 
 /**
@@ -149,17 +202,17 @@ export function runCli(cli: ResolvedCli, args: string[], opts: { timeoutMs?: num
 export function childEnv(settings: Settings, extra: Record<string, string | undefined> = {}, strip: RegExp[] = []): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined || strip.some((re) => re.test(k))) continue;
+    if (v === undefined || strip.some((re) => re.test(isWindows ? k.toUpperCase() : k))) continue;
     env[k] = v;
   }
-  const proxyVars = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
-  if (settings.proxy.mode === 'none') for (const k of proxyVars) delete env[k];
-  else if (settings.proxy.mode === 'custom' && settings.proxy.url) {
-    for (const k of proxyVars) delete env[k];
-    env.HTTP_PROXY = settings.proxy.url;
-    env.HTTPS_PROXY = settings.proxy.url;
+  const proxy = settings.proxy.mode === 'none' ? 'direct' : settings.proxy.mode === 'custom' ? settings.proxy.url : undefined;
+  const overrides = { ...providerProxyEnv(proxy), ...extra };
+  if (isWindows) {
+    // Windows resolves names case-insensitively; the JS object passed to spawn does not.
+    const replaced = new Set(Object.keys(overrides).map((key) => key.toUpperCase()));
+    for (const key of Object.keys(env)) if (replaced.has(key.toUpperCase())) delete env[key];
   }
-  for (const [k, v] of Object.entries(extra)) {
+  for (const [k, v] of Object.entries(overrides)) {
     if (v === undefined) delete env[k];
     else env[k] = v;
   }
@@ -233,6 +286,8 @@ export class RpcPeer {
   private buf = '';
   private stderrTail = '';
   private closed = false;
+  private closing?: NodeJS.Timeout;
+  private stopped = false;
   readonly proc: ChildProcess;
   private readonly opts: RpcPeerOptions;
 
@@ -254,9 +309,13 @@ export class RpcPeer {
       this.stderrTail = (this.stderrTail + s).slice(-4000);
       if (opts.onStderr) for (const l of s.split(/\r?\n/)) if (l.trim()) opts.onStderr(l);
     });
+    let drain: NodeJS.Timeout | undefined;
     const end = (code: number | null) => {
       if (this.closed) return;
+      clearTimeout(drain);
+      clearTimeout(this.closing);
       this.closed = true;
+      if (!isWindows) this.stop();
       for (const p of this.pending.values()) {
         if (p.timer) clearTimeout(p.timer);
         p.reject(new Error(`${opts.name} exited${code === null ? '' : ` with code ${code}`} while waiting for ${p.method}${this.stderrTail.trim() ? `: ${this.stderrTail.trim().split('\n').slice(-3).join(' | ')}` : ''}`));
@@ -271,12 +330,18 @@ export class RpcPeer {
     proc.on('close', (code) => end(code));
     // A child that inherited stdout can keep the pipe open after the agent itself crashed, and then
     // 'close' never comes: let what is already in the pipe arrive, then end anyway (once).
-    proc.on('exit', (code) => setTimeout(() => end(code), 2000).unref());
+    proc.once('exit', (code) => {
+      if (this.closed) return;
+      drain = drainTimeout(proc, () => {
+        this.stop();
+        end(code);
+      });
+    });
     proc.stdin?.on('error', () => {});
   }
 
   get alive(): boolean {
-    return !this.closed && this.proc.exitCode === null;
+    return !this.closed && !this.closing && this.proc.exitCode === null && !this.proc.signalCode;
   }
 
   private handleLine(line: string): void {
@@ -339,19 +404,21 @@ export class RpcPeer {
     this.write(params === undefined ? { method } : { method, params });
   }
 
+  private stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    stopCli(this.proc);
+  }
+
   /** Stop the child; pending requests are rejected through the exit handler. */
   close(): void {
-    if (this.proc.exitCode !== null) return;
+    if (!this.alive) return;
+    this.closing = setTimeout(() => this.stop(), 1500);
     try {
       this.proc.stdin?.end();
     } catch {
       /* already closed */
     }
-    const t = setTimeout(() => {
-      // The whole tree: through a wrapper (cmd.exe, a Node launcher) the real program is a grandchild.
-      if (this.proc.exitCode === null) killTree(this.proc);
-    }, 1500);
-    t.unref();
   }
 }
 

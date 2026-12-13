@@ -22,6 +22,24 @@ export function fromFileUrl(p: string): string {
   return /^[A-Za-z]:/.test(rest) ? rest : `/${rest}`;
 }
 
+/** Use the same decoded spelling for link checks, preview and download. */
+export function isHostPath(href: string): boolean {
+  const p = decodePath(href).trim();
+  if (!p || /^(?:https?:|mailto:|data:|blob:|#)/i.test(p)) return false;
+  // Only file:/// has a local three-slash form. Other double or mixed separators
+  // indicate a network location or a device namespace, even when percent-encoded.
+  if (/^file:\/\/\/(?![\\/])/i.test(p)) return true;
+  return !/^(?:file:)?[\\/]{2}/i.test(p);
+}
+
+/** Keep literal '#' in host folders (e.g. C#/chart.png). Strip a trailing media
+ * fragment or query before decoding so an escaped '#' stays part of the filename. */
+export function mediaPath(href: string): string | null {
+  if (!isFileHref(href)) return null;
+  const clean = href.trim().replace(/([.][a-z\d]{2,5})[?#][^/\\]*$/i, '$1');
+  return fromFileUrl(decodePath(clean).trim());
+}
+
 export const isAbsolutePath = (p: string) => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('/') || p.startsWith('\\');
 
 /**
@@ -29,8 +47,10 @@ export const isAbsolutePath = (p: string) => /^[A-Za-z]:[\\/]/.test(p) || p.star
  * Web addresses are told apart before this (`isHostPath`). `a.ts:12` is a file and a line.
  */
 export function isFileHref(href: string): boolean {
-  if (/^file:/i.test(href) || /^[A-Za-z]:[\\/]/.test(href)) return true;
-  return !/^[a-z][\w+.-]*:(?!\d)/i.test(href);
+  if (!isHostPath(href)) return false;
+  const p = decodePath(href).trim();
+  if (/^file:/i.test(p) || /^[A-Za-z]:[\\/]/.test(p)) return true;
+  return !/^[a-z][\w+.-]*:(?!\d)/i.test(p);
 }
 
 /**
@@ -38,6 +58,7 @@ export function isFileHref(href: string): boolean {
  * inside the workspace — null when it is outside, or there is no workspace to go by.
  */
 export function locate(raw: string, root: string | undefined): { abs: string; rel: string | null } {
+  if (!isHostPath(raw)) return { abs: raw.trim(), rel: null };
   const p = fromFileUrl(raw.trim());
   if (!isAbsolutePath(p)) {
     if (p.startsWith('~') || !root) return { abs: p, rel: null };
@@ -48,7 +69,7 @@ export function locate(raw: string, root: string | undefined): { abs: string; re
     // `../x` leaves the workspace.
     return { abs, rel: rel.split('/').includes('..') ? null : rel };
   }
-  if (!root) return { abs: p, rel: null };
+  if (!root || p.split(/[\\/]/).includes('..')) return { abs: p, rel: null };
   const norm = p.replace(/\\/g, '/');
   const top = root.replace(/\\/g, '/').replace(/\/+$/, '');
   const inside = /^[A-Za-z]:/.test(top) ? norm.toLowerCase().startsWith(`${top.toLowerCase()}/`) : norm.startsWith(`${top}/`);

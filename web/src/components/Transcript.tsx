@@ -1131,15 +1131,23 @@ export function Transcript({ thread, items, empty }: { thread: Thread; items: It
     if (!el) return;
     const onScroll = () => {
       const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-      stick.current = gap < 48;
+      // Only allow rounding error between CSS pixels and scrollTop. Even a short
+      // deliberate scroll up must pause the next streaming update.
+      stick.current = gap <= 1;
       setAway(gap > 280);
     };
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0 && el.scrollHeight > el.clientHeight) stick.current = false;
+    };
+    el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('scroll', onScroll, { passive: true });
+    let holdTimer: number | undefined;
     const onHold = () => {
       stick.current = false;
       holdUntil.current = Date.now() + 1200;
       // Still at the end once there (the call was already in view): keep following.
-      window.setTimeout(onScroll, 1250);
+      window.clearTimeout(holdTimer);
+      holdTimer = window.setTimeout(onScroll, 1250);
     };
     el.addEventListener('sc:hold', onHold);
     // Content can grow without a scroll event (images, expanding rows).
@@ -1164,6 +1172,8 @@ export function Transcript({ thread, items, empty }: { thread: Thread; items: It
     document.addEventListener('selectionchange', selChange);
     return () => {
       el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', onWheel);
+      window.clearTimeout(holdTimer);
       el.removeEventListener('sc:hold', onHold);
       ro.disconnect();
       el.removeEventListener('pointerdown', down);

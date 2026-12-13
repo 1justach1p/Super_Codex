@@ -10,10 +10,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { FileDiff, ToolKind, ToolStatus } from '../../../shared/types.ts';
 import { oneLine } from '../../util.ts';
+import { databaseStamp } from '../sqlite.ts';
+import { readDatabase } from '../worker-client.ts';
 import { ConvBuilder } from '../builder.ts';
 import { changeDiffs, commandText, describeGeneric, displayCommand, parseTodos, patchDiffs, patchTitle, stripOutputHeader } from '../describe.ts';
 import type { Candidate, ImportEnv, Importer, NImage, NRow, NTool, ParsedConversation, SessionMeta } from '../types.ts';
-import { envDir, existsSync, headLines, imageFromDataUrl, isCompressedName, isWrappedInTag, num, parseArgs, parseJson, readLines, sniffType, str, titleLine, toMs, walkFiles, zstdContentSize, zstdFrames } from '../util.ts';
+import { envDir, existsSync, headLines, imageFromDataUrl, isCompressedName, isWrappedInTag, num, parseArgs, parseJson, readLines, sniffType, str, tailLines, titleLine, toMs, walkFiles, zstdContentSize, zstdFrames } from '../util.ts';
 
 const INJECTED_PREFIXES = ['# AGENTS.md instructions', '<environment_context>', '<user_instructions>', '<turn_aborted>', '<permissions instructions>', '<collaboration_mode>'];
 const IDE_PREFIX = '# Context from my IDE setup:';
@@ -188,7 +190,6 @@ export class CodexParser {
   lastTs?: number;
   subagent = false;
   contextWindow?: number;
-  private seenMeta = false;
   private taskKey?: string;
   private pending = new Map<string, Pending>();
   private finished = new Map<string, Pending>();
@@ -202,7 +203,6 @@ export class CodexParser {
     if (!raw || raw.length < 2) return;
     const top = sniffType(raw);
     if (top && SKIP_TOP.has(top)) return;
-    if (top === 'session_meta' && this.seenMeta) return;
     const o = parseJson<any>(raw);
     if (!o || typeof o !== 'object') return;
     const ts = toMs(o.timestamp);
@@ -210,17 +210,17 @@ export class CodexParser {
     const p = o.payload ?? {};
     switch (o.type) {
       case 'session_meta':
-        if (this.seenMeta) return;
-        this.seenMeta = true;
-        this.nativeId = str(p.id) ?? str(p.session_id);
-        this.cwd = str(p.cwd);
-        this.createdAt = toMs(p.timestamp) ?? ts;
+        // A rollout may resume an older segment in another folder. Keep the original
+        // creation time but follow the active segment when resolving its paths.
+        this.nativeId = str(p.id) ?? str(p.session_id) ?? this.nativeId;
+        this.cwd = str(p.cwd) ?? this.cwd;
+        this.createdAt ??= toMs(p.timestamp) ?? ts;
         this.subagent = !!(p.source && typeof p.source === 'object' && 'subagent' in p.source);
         if (num(p.context_window)) this.contextWindow = p.context_window;
         return;
       case 'turn_context':
         this.b.noteModel(str(p.model));
-        this.cwd ??= str(p.cwd);
+        this.cwd = str(p.cwd) ?? this.cwd;
         if (str(p.turn_id)) this.taskKey = p.turn_id;
         return;
       case 'response_item':
@@ -795,36 +795,34 @@ export function codexMetaFromLines(lines: string[]): (SessionMeta & { subagent: 
   for (const raw of lines) {
     const top = sniffType(raw);
     if (top && SKIP_TOP.has(top)) continue;
-    if (top === 'session_meta' && id) continue;
     const o = parseJson<any>(raw);
     if (!o) continue;
     any = true;
     const p = o.payload ?? {};
     createdAt ??= toMs(o.timestamp);
-    if (o.type === 'session_meta' && !id) {
-      id = str(p.id) ?? str(p.session_id) ?? '';
-      cwd = str(p.cwd);
-      createdAt = toMs(p.timestamp) ?? createdAt;
+    if (o.type === 'session_meta') {
+      if (!id) createdAt = toMs(p.timestamp) ?? createdAt;
+      id = str(p.id) ?? str(p.session_id) ?? id ?? '';
+      cwd = str(p.cwd) ?? cwd;
       subagent = !!(p.source && typeof p.source === 'object' && 'subagent' in p.source);
     } else if (o.type === 'turn_context') {
       model ??= str(p.model);
-      cwd ??= str(p.cwd);
+      cwd = str(p.cwd) ?? cwd;
     } else if (!first && o.type === 'response_item' && p.type === 'message' && p.role === 'user') {
       const u = codexUserContent(p.content);
       if (u.text) first = u.text;
     }
-    if (id !== undefined && model && first) break;
   }
   if (!any) return null;
   return { title: titleLine(first, 80), preview: first ? oneLine(first, 240) : undefined, cwd, createdAt, updatedAt: createdAt ?? 0, model, nativeId: id || undefined, subagent };
 }
 
-function threadNames(home: string): Map<string, string> {
+let titleCache: { file: string; stamp: string; titles: Map<string, string> } | undefined;
+
+async function threadNames(home: string): Promise<Map<string, string>> {
   const m = new Map<string, string>();
   try {
-    const fs = process.getBuiltinModule('node:fs') as typeof import('node:fs');
-    const text = fs.readFileSync(path.join(home, 'session_index.jsonl'), 'utf8');
-    for (const line of text.split('\n')) {
+    for await (const line of readLines(path.join(home, 'session_index.jsonl'))) {
       const o = parseJson<any>(line.trim());
       if (o && typeof o.id === 'string' && typeof o.thread_name === 'string' && o.thread_name.trim()) m.set(o.id, o.thread_name.trim());
     }
@@ -832,17 +830,14 @@ function threadNames(home: string): Map<string, string> {
     /* no index */
   }
   try {
-    const fs = process.getBuiltinModule('node:fs') as typeof import('node:fs');
-    const dbs = fs.readdirSync(home).filter((n) => /^state_\d+\.sqlite$/.test(n)).sort((a, b) => Number(b.match(/\d+/)![0]) - Number(a.match(/\d+/)![0]));
-    const sqlite = process.getBuiltinModule?.('node:sqlite') as typeof import('node:sqlite') | undefined;
-    if (dbs.length && sqlite) {
-      const db = new sqlite.DatabaseSync(path.join(home, dbs[0]), { readOnly: true });
-      try {
-        const rows = db.prepare("SELECT id, title FROM threads WHERE title <> '' AND (first_user_message IS NULL OR TRIM(title) <> TRIM(first_user_message))").all() as { id: string; title: string }[];
-        for (const r of rows) if (r.id && r.title?.trim()) m.set(r.id, r.title.trim());
-      } finally {
-        db.close();
+    const dbs = (await fsp.readdir(home)).filter((n) => /^state_\d+\.sqlite$/.test(n)).sort((a, b) => Number(b.match(/\d+/)![0]) - Number(a.match(/\d+/)![0]));
+    if (dbs.length) {
+      const file = path.join(home, dbs[0]);
+      const stamp = databaseStamp(file);
+      if (titleCache?.file !== file || titleCache.stamp !== stamp) {
+        titleCache = { file, stamp, titles: await readDatabase({ kind: 'codex-titles', file }) };
       }
+      for (const [id, title] of titleCache.titles) m.set(id, title);
     }
   } catch {
     /* locked or another schema */
@@ -850,15 +845,15 @@ function threadNames(home: string): Map<string, string> {
   return m;
 }
 
-/** The rollout files found by the last walk, reused by `load` for a short while. */
-let rolloutList: { home: string; at: number; paths: Promise<string[]> } | undefined;
+/** The rollout files found by the last scan, reused when loading a batch of continuations. */
+let rolloutList: { home: string; paths: string[] } | undefined;
 
 export const codexImporter: Importer = {
   id: 'codex',
   label: 'Codex',
   icon: 'openai',
   protocol: 'openai-responses',
-  version: 2,
+  version: 3,
   locate: (env) => codexHome(env),
   async discover(env) {
     const home = codexHome(env);
@@ -873,16 +868,25 @@ export const codexImporter: Importer = {
         out.push({ ref: f.path, path: f.path, stamp: `${f.size}:${Math.floor(f.mtimeMs)}`, size: f.size, mtimeMs: f.mtimeMs, archived });
       }
     }
+    rolloutList = { home, paths: out.map((c) => c.path) };
     return out;
   },
   async meta(_env, cand) {
-    const m = codexMetaFromLines(await headLines(cand.path, 80, 8 * 1024 * 1024));
+    const head = await headLines(cand.path, 80, 8 * 1024 * 1024);
+    // A long plain rollout can resume in place, well beyond the first 80 records.
+    if (head.length === 80 && !isCompressedName(cand.path)) {
+      for (const line of await tailLines(cand.path)) {
+        const type = sniffType(line);
+        if (type === 'turn_context' || type === 'session_meta') head.push(line);
+      }
+    }
+    const m = codexMetaFromLines(head);
     if (!m || m.subagent) return null;
     const { subagent: _s, ...meta } = m;
     return { ...meta, updatedAt: cand.mtimeMs ?? meta.updatedAt, sizeBytes: cand.size, archived: cand.archived || undefined, title: meta.title || (meta.cwd ? path.basename(meta.cwd) : 'Codex conversation') };
   },
   async decorate(env, entries) {
-    const names = threadNames(codexHome(env));
+    const names = await threadNames(codexHome(env));
     if (!names.size) return;
     for (const e of entries) {
       const t = e.meta.nativeId ? names.get(e.meta.nativeId) : undefined;
@@ -892,15 +896,10 @@ export const codexImporter: Importer = {
   async load(env, cand) {
     // Importing a batch loads conversation after conversation: walk the rollouts once for all of them.
     const home = codexHome(env);
-    if (!rolloutList || rolloutList.home !== home || Date.now() - rolloutList.at > 30_000) {
-      rolloutList = { home, at: Date.now(), paths: codexImporter.discover(env).then((list) => list.map((c) => c.path)) };
-      rolloutList.paths.catch(() => (rolloutList = undefined));
-    }
-    const all = await rolloutList.paths;
+    const all = rolloutList?.home === home ? rolloutList.paths : (await codexImporter.discover(env)).map((c) => c.path);
     const segs = await codexSegments(cand.path, all);
-    const own = codexMetaFromLines(await headLines(cand.path, 4, 16 * 1024 * 1024));
     const conv = await parseCodexLines(segs.length > 1 ? segmentLines(segs) : readLines(cand.path));
     const { subagent: _s, ...rest } = conv;
-    return { ...rest, nativeId: own?.nativeId ?? rest.nativeId, path: cand.path };
+    return { ...rest, path: cand.path };
   },
 };

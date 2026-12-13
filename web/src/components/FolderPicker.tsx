@@ -6,7 +6,7 @@ import { ApiError, api } from '../api.ts';
 import type { BrowseResult } from '../api.ts';
 import { useT } from '../i18n/index.ts';
 import { actions, useStore } from '../store.ts';
-import { Button, EmptyState, IconButton, Modal, Spinner } from '../ui.tsx';
+import { Button, EmptyState, IconButton, Modal, Spinner, isComposing } from '../ui.tsx';
 import { cx } from '../util.ts';
 import { useEscapeFirst } from './panel/common.tsx';
 
@@ -234,7 +234,7 @@ function FolderPicker() {
   }, [sel]);
 
   const onListKey = (e: React.KeyboardEvent) => {
-    if (e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
+    if (e.target !== e.currentTarget || isComposing(e.nativeEvent)) return;
     const i = sel ? entries.findIndex((x) => x.path === sel) : -1;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const n = entries.length;
@@ -315,7 +315,7 @@ function FolderPicker() {
                 setCreateErr(null);
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !isComposing(e.nativeEvent)) {
                   e.preventDefault();
                   void createFolder();
                 }

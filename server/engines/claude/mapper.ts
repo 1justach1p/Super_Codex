@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { AssistantItem, CompactionItem, FileDiff, ID, Item, NoticeItem, ReasoningItem, TodoEntry, ToolItem, ToolKind } from '../../../shared/types.ts';
-import { oneLine, toPosix, truncateMiddle } from '../../util.ts';
+import { oneLine, truncateMiddle } from '../../util.ts';
 import { makeDiff } from '../native/tools/core.ts';
 import type { NewItem } from '../types.ts';
 import type { SdkMessage } from './sdk.ts';
@@ -43,9 +43,12 @@ const UI_OUTPUT_CAP = 30_000;
 function relPath(cwd: string, p: unknown): string {
   if (typeof p !== 'string' || !p) return '';
   try {
-    const abs = path.resolve(cwd, p);
-    const r = path.relative(cwd, abs);
-    return r && !r.startsWith('..') && !path.isAbsolute(r) ? toPosix(r) : toPosix(abs);
+    // A recorded transcript may come from another OS. Interpret it in its own path dialect.
+    const paths = /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd) ? path.win32 : cwd.startsWith('/') ? path.posix : path;
+    const abs = paths.resolve(cwd, p);
+    const r = paths.relative(cwd, abs);
+    const shown = r && r !== '..' && !r.startsWith(`..${paths.sep}`) && !paths.isAbsolute(r) ? r : abs;
+    return shown.split(paths.sep).join('/');
   } catch {
     return p;
   }

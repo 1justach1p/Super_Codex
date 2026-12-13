@@ -54,4 +54,34 @@ How Gemini CLI classifies quota errors and treats empty or malformed model answe
 
 ## Runtime dependencies
 
-Installed through npm and not copied into this repository; see each package for its license: `@anthropic-ai/sdk`, `@anthropic-ai/claude-agent-sdk`, `@openai/codex`, `diff`, `qrcode`, `sharp` (optional; its prebuilt package carries libvips, LGPL-3.0), `smol-toml`, `undici`, and for the interface `react`, `zustand`, `marked`, `highlight.js`, `lucide-react`, `electron`.
+Installed through npm and not copied into this repository; see each package for its license: `@anthropic-ai/sdk`, `@anthropic-ai/claude-agent-sdk`, `@openai/codex`, `diff`, `iconv-lite`, `qrcode`, `sharp` (optional; its prebuilt package carries libvips, LGPL-3.0), `smol-toml`, `undici`, and for the optional web interface `react`, `zustand`, `marked`, `highlight.js`, `lucide-react`.
+
+The native desktop UI uses the .NET Framework WPF libraries installed with Windows. No separate rendering engine or SDK binaries are distributed.
+
+## WPF typography and motion
+
+`desktop/Fonts` contains regular (400), bold (700) and italic (400) desktop TTF instances of the Latin subset of Atkinson Hyperlegible Next, converted from the existing `web/public/fonts/atkinson-hyperlegible-next` variable WOFF2 files. The copyright notice and SIL Open Font License 1.1 are included in `desktop/Fonts/OFL.txt`. Anthropic fonts are used only when already installed; none are redistributed.
+
+The WPF motion and interaction design is informed by the Open Claude UI reference (`Caho1/open-claude-ui`, revision `c89e1b38cfe49412964b567f762ced95b82ab3a7`), notably `ClaudeMotionPresets.ts`, `SegmentedControl.tsx`, `StatusIndicators.tsx` and `cds-theme.css`. The desktop renderer is native C# and does not depend on React or Framer Motion.
+
+MIT License
+
+Copyright (c) 2026 Caho1
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

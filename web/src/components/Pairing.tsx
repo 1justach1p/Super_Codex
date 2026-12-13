@@ -21,7 +21,7 @@ export function PairingScreen() {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(0);
   const [focused, setFocused] = useState(false);
-  const [tooMany, setTooMany] = useState(false);
+  const error = useStore((s) => s.pairingError);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -40,8 +40,6 @@ export function PairingScreen() {
     setBusy(true);
     const ok = await actions.pair(value);
     if (ok) return;
-    // The store reports the reason as a toast, which this screen does not show: surface a lockout inline.
-    setTooMany(useStore.getState().toasts.some((x) => x.text === t('pair.tooMany')));
     setBusy(false);
     setCode('');
     setFailed((n) => n + 1);
@@ -112,9 +110,9 @@ export function PairingScreen() {
               <span className="spinner" />
               {t('pairing.checking')}
             </span>
-          ) : failed > 0 ? (
+          ) : error ? (
             <span key={failed} className="pr-error">
-              {tooMany ? t('pair.tooMany') : t('pairing.wrong')}
+              {t(error)}
             </span>
           ) : (
             <span className="pr-hint">

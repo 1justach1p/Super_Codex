@@ -1,14 +1,14 @@
-import { Folder, GitBranch, Laptop, PanelLeft, PanelRight, SquareTerminal } from 'lucide-react';
+import { BookOpen, Bug, ChevronDown, FileCode2, GitBranch, Laptop, PanelLeft, PanelRight, TestTubeDiagonal } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { Item, Workspace } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import { useT } from '../i18n/index.ts';
 import { actions, run, topWorkspaces, useStore } from '../store.ts';
-import { Dropdown, IconButton, Spinner } from '../ui.tsx';
+import { Dropdown, IconButton } from '../ui.tsx';
 import type { MenuEntry } from '../ui.tsx';
 import { cx } from '../util.ts';
 import { Composer } from './Composer.tsx';
-import { TrafficLights } from './TitleBar.tsx';
+import { WorktreeToggle } from './Worktree.tsx';
 
 const NO_ITEMS: Item[] = [];
 
@@ -49,30 +49,31 @@ export function StartPage({ workspace }: { workspace: Workspace }) {
   }, [worktree, git, branches]);
   if (!draft || draft.workspaceId !== workspace.id) return null;
 
-  // The workspace's name sits inside the sentence, where each language puts it.
-  const MARK = '\u0000';
-  const [before, after = ''] = t('start.title', { ws: MARK }).split(MARK);
+  const starters = [
+    { icon: BookOpen, text: t('chat.suggest1') },
+    { icon: Bug, text: t('chat.suggest2') },
+    { icon: TestTubeDiagonal, text: t('chat.suggest3') },
+    { icon: FileCode2, text: t('chat.suggest4') },
+  ];
   const picker = (
     <Dropdown
       items={workspaces.map((w) => ({ label: w.name, checked: w.id === workspace.id, onClick: () => actions.showStart(w.id, kind) }))}
-      placement="bottom-start"
+      placement="top-start"
       width={260}
     >
       {({ ref, toggle, open }) => (
-        <button ref={ref} type="button" className={cx('start-ws', open && 'open')} title={t('start.pickWorkspace')} aria-label={t('start.pickWorkspace')} aria-expanded={open} onClick={toggle}>
-          {workspace.name}
+        <button ref={ref} type="button" className={cx('start-ws', open && 'open')} title={workspace.path} aria-label={`${t('start.pickWorkspace')}: ${workspace.name}`} aria-expanded={open} onClick={toggle}>
+          <Laptop size={16} strokeWidth={1.8} />
+          <span className="ellipsis">{workspace.name}</span>
+          <ChevronDown size={13} strokeWidth={2} />
         </button>
       )}
     </Dropdown>
   );
 
   const strip = (
-    <div className="start-strip">
-      <span className="start-strip-folder ellipsis" title={workspace.path}>
-        <Folder size={13} strokeWidth={1.7} />
-        <span className="ellipsis">{workspace.name}</span>
-      </span>
-      <span className="grow" />
+    <>
+      {picker}
       {kind !== 'chat' && git && !git.isRepo ? (
         <button
           type="button"
@@ -88,7 +89,7 @@ export function StartPage({ workspace }: { workspace: Workspace }) {
       ) : kind !== 'chat' && git?.isRepo ? (
         <WhereMenu worktree={worktree} busy={busy} current={branches?.current || git.branch || ''} branches={branches?.branches ?? []} hasCommits={branches?.hasCommits ?? true} />
       ) : null}
-    </div>
+    </>
   );
 
   return (
@@ -106,28 +107,34 @@ export function StartPage({ workspace }: { workspace: Workspace }) {
           {kind !== 'chat' ? <IconButton icon={PanelRight} size="lg" label={t('nav.togglePanel')} onClick={() => actions.togglePanel(true)} /> : null}
         </header>
       ) : (
-        <header className="titlebar drag">
+        <header className="titlebar">
           {!sidebarOpen ? (
             <>
-              <TrafficLights />
-              <IconButton icon={PanelLeft} iconSize={14} label={t('nav.toggleSidebar')} className="no-drag" onClick={() => actions.toggleSidebar(true)} />
+              <IconButton icon={PanelLeft} iconSize={14} label={t('nav.toggleSidebar')} onClick={() => actions.toggleSidebar(true)} />
             </>
           ) : null}
           <span className="grow" />
-          {!panelOpen && kind !== 'chat' ? <IconButton icon={PanelRight} iconSize={14} label={t('nav.togglePanel')} className="no-drag" onClick={() => actions.togglePanel(true)} /> : null}
+          {!panelOpen && kind !== 'chat' ? <IconButton icon={PanelRight} iconSize={14} label={t('nav.togglePanel')} onClick={() => actions.togglePanel(true)} /> : null}
         </header>
       )}
       <div className="start-body">
         <div className="start-hero">
-          <SquareTerminal className="start-mark" size={isMobile ? 40 : 44} strokeWidth={1.15} aria-hidden />
-          <h1 className="start-title">
-            {before}
-            {picker}
-            {after}
-          </h1>
+          <img src="/icon.svg" width={46} height={46} alt="" />
+          <h1 className="start-title">{t('chat.emptyTitle')}</h1>
         </div>
+        <Composer thread={draft} workspace={workspace} items={NO_ITEMS} git={git} chatOnly={kind === 'chat'} placeholder={t('start.placeholder')} workspaceTools={strip} />
+        {kind !== 'chat' ? (
+          <div className="welcome-chips">
+            {starters.map(({ icon: Icon, text }) => (
+              <button key={text} type="button" className="welcome-chip" onClick={() => {
+                window.dispatchEvent(new CustomEvent('sc:append-draft', { detail: { threadId: draft.id, text } }));
+              }}>
+                <Icon size={15} strokeWidth={1.75} />{text}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
-      <Composer thread={draft} workspace={workspace} items={NO_ITEMS} git={git} chatOnly={kind === 'chat'} placeholder={t('start.placeholder')} header={strip} />
     </div>
   );
 }
@@ -154,13 +161,17 @@ function WhereMenu({ worktree, busy, current, branches, hasCommits }: { worktree
       : []),
   ];
   return (
-    <Dropdown items={items} placement="top-end" width={280}>
-      {({ ref, toggle, open }) => (
-        <button ref={ref} type="button" className={cx('start-strip-where', worktree && 'on', open && 'open')} aria-expanded={open} onClick={toggle} title={worktree ? t('wt.worktreeHint') : t('wt.localHint')}>
-          {busy ? <Spinner size={12} /> : worktree ? <GitBranch size={13} strokeWidth={1.7} /> : <Laptop size={13} strokeWidth={1.7} />}
-          <span className="ellipsis">{busy ? t('wt.creating') : worktree ? t('wt.worktreeFrom', { branch: base || t('wt.head') }) : current ? `${t('wt.local')} · ${current}` : t('wt.local')}</span>
-        </button>
-      )}
-    </Dropdown>
+    <div className="start-where">
+      <WorktreeToggle checked={!!worktree} disabled={!hasCommits} busy={busy} title={hasCommits ? t('wt.worktreeHint') : t('wt.noCommitsShort')}
+        onClick={() => actions.setStartWorktree(worktree ? null : { base: '' })} />
+      <Dropdown items={items} placement="top-start" width={280}>
+        {({ ref, toggle, open }) => (
+          <button ref={ref} type="button" disabled={busy} className={cx('start-branch', open && 'open')} aria-expanded={open} onClick={toggle} title={t('wt.fromBranch')}>
+            {worktree ? <span className="ellipsis">{base || t('wt.head')}</span> : null}
+            <ChevronDown size={13} strokeWidth={2} />
+          </button>
+        )}
+      </Dropdown>
+    </div>
   );
 }

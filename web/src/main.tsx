@@ -17,6 +17,6 @@ createRoot(document.getElementById('root')!).render(
 );
 
 // Installable as an app where the origin is a secure context (localhost, or HTTPS on the LAN).
-if ('serviceWorker' in navigator && window.isSecureContext && !window.scDesktop) {
+if ('serviceWorker' in navigator && window.isSecureContext) {
   window.addEventListener('load', () => void navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }

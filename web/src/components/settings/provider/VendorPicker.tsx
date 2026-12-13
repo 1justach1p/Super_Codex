@@ -11,12 +11,12 @@ import type { CSSProperties } from 'react';
 import type { ProviderPreset } from '../../../../../shared/types.ts';
 import { useT } from '../../../i18n/index.ts';
 import { useStore } from '../../../store.ts';
-import { Button, EmptyState, IconButton } from '../../../ui.tsx';
+import { Button, EmptyState, IconButton, useEscape } from '../../../ui.tsx';
 import { cx, presetIdOf } from '../../../util.ts';
 import { Pane } from '../shared.tsx';
 import { ProviderIconBox } from './ProviderIcon.tsx';
 import type { PickCategory, VendorRow } from './presetGroups.ts';
-import { CATEGORY_ORDER, buildRows, matchRow, sortByName } from './presetGroups.ts';
+import { buildRows, vendorSections } from './presetGroups.ts';
 import { localName } from '../../../presetNames.ts';
 
 type Visible = { row: VendorRow; hits: number[] };
@@ -41,6 +41,11 @@ export function VendorPicker({ presets, onBack, onPick }: { presets: ProviderPre
   const [q, setQ] = useState('');
   const query = useDeferredValue(q);
   const searchRef = useRef<HTMLInputElement>(null);
+  const onTop = useStore((s) => s.modal?.type === 'settings');
+  useEscape(onTop && !!q, () => {
+    setQ('');
+    searchRef.current?.focus();
+  });
   const added = useMemo(() => new Set(providers.map(presetIdOf).filter(Boolean) as string[]), [providers]);
 
   // ⌘F / Ctrl+F goes back to the search field — only while Settings itself is on top (not under the editor or a confirmation).
@@ -57,16 +62,8 @@ export function VendorPicker({ presets, onBack, onPick }: { presets: ProviderPre
   }, []);
 
   const rows = useMemo(() => buildRows(presets ?? []), [presets]);
-  const visible = useMemo<Visible[]>(() => {
-    const found = rows.flatMap((row) => {
-      const m = matchRow(row, query, t);
-      return m ? [{ row, hits: m.hits }] : [];
-    });
-    return sortByName(found, (x) => x.row.name);
-    // `locale` changes edition labels used by the search.
-  }, [rows, query, t, locale]);
-  const sections = useMemo(() => CATEGORY_ORDER.map((c) => ({ c, items: visible.filter((v) => v.row.category === c) })).filter((s) => s.items.length), [visible]);
-  const shown = useProgressive(visible.length);
+  const sections = useMemo(() => vendorSections(rows, query, t), [rows, query, t, locale]);
+  const shown = useProgressive(sections.reduce((n, s) => n + s.items.length, 0));
 
   const searching = query.trim().length > 0;
   const pickRow = (v: Visible) => onPick(v.row.editions[v.hits[0] ?? 0].id);
@@ -89,14 +86,11 @@ export function VendorPicker({ presets, onBack, onPick }: { presets: ProviderPre
           autoComplete="off"
           enterKeyHint="search"
           onKeyDown={(e) => {
-            if (e.key === 'Escape' && q) {
-              e.stopPropagation();
-              e.preventDefault();
-              setQ('');
-            } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && searching && visible.length) {
-              e.preventDefault();
-              pickRow(visible[0]);
-            }
+            if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229 || !q.trim()) return;
+            e.preventDefault();
+            // A fast Enter can arrive before React has rendered the deferred search.
+            const first = (query === q ? sections : vendorSections(rows, q, t))[0]?.items[0];
+            if (first) pickRow(first);
           }}
         />
         {q ? (
@@ -126,7 +120,7 @@ export function VendorPicker({ presets, onBack, onPick }: { presets: ProviderPre
           <div className="pv-rows pv-pinned">
             <PickRow icon={<span className="pv-ibox"><SlidersHorizontal size={15} strokeWidth={1.7} /></span>} name={t('pv.pick.custom')} detail={t('pv.pick.customDetail')} onClick={() => onPick(null)} i={0} />
           </div>
-          {searching && visible.length === 0 ? (
+          {searching && sections.length === 0 ? (
             <EmptyState icon={Search} title={t('pv.pick.noResults', { query: query.trim() })} text={t('pv.pick.noResultsHint')}>
               <Button size="sm" onClick={() => onPick(null)}>
                 {t('pv.pick.useCustom')}

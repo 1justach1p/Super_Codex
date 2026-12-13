@@ -484,8 +484,7 @@
 
 /* ───────────── Markdown ───────────── */
 .md {
-  /* Between what the two desktop references measure (17.9px and 18.2px a line at 13px). */
-  line-height: 1.39;
+  line-height: 1.62;
   overflow-wrap: anywhere;
   color: var(--text);
 }
@@ -498,7 +497,7 @@
 .md p {
   margin: 0 0 1.06em;
 }
-/* Section headings are a soft green, barely larger than the text (references). */
+/* Keep headings close in size to the conversation. */
 .md h1,
 .md h2,
 .md h3,
@@ -1234,7 +1233,7 @@
 /* ───────────── Composer ───────────── */
 .composer-wrap {
   flex: none;
-  padding: 0 14px calc(13.5px + var(--safe-bottom));
+  padding: 0 clamp(12px, 2.6vw, 36px) calc(9px + var(--safe-bottom));
 }
 .composer-col {
   position: relative;
@@ -1492,19 +1491,38 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 13.5px 9px 7.5px 7px;
-  border-radius: 13px;
-  background: var(--bg-elev);
-  /* One and a half pixels: two whole device pixels on the zoomed screen of the reference. */
-  box-shadow: inset 0 0 0 1.5px var(--border-input);
-  transition: box-shadow var(--t-med) ease, background var(--t-med) ease;
+  gap: 5px;
+  padding: 6px 7px;
+  border-radius: 15px;
+  background: var(--composer-bg);
+  box-shadow: inset 0 0 0 1px var(--composer-edge), 0 2px 5px #0001;
+  transition: box-shadow var(--t-med) ease;
 }
-/* The reference keeps the box quiet while typing: measured on it, the outline is the same with
-   and without focus (the caret is the only sign). */
 .composer:focus-within {
-  box-shadow: inset 0 0 0 1.5px var(--border-input);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--composer-edge), var(--text) 6%), 0 2px 5px #0001;
 }
+.composer-line {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  min-height: 32px;
+}
+.composer-line .icon-btn, .composer-line .action-slot {
+  width: 32px;
+  height: 32px;
+  color: var(--text);
+  border-radius: 9px;
+}
+.composer-line .icon-btn.active { background: var(--bg-active); }
+.composer-line .action-slot .send-btn:not(.stop) {
+  width: 100%;
+  height: 100%;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+}
+.composer-line .action-slot .send-btn:not(.stop):hover { background: var(--bg-active); }
+.composer-line .send-btn.queue-btn { align-self: center; }
 .composer.plan {
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 60%, var(--border-strong));
 }
@@ -1545,53 +1563,52 @@
   text-decoration: underline;
 }
 .composer .attach-row {
-  padding: 0 4px 2px;
+  padding: 6px 6px 0;
 }
 .composer-input {
-  width: 100%;
-  min-height: 44px;
-  padding: 0 7px;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 3px;
   border: 0;
   outline: 0;
   resize: none;
-  /* Opaque, so text keeps subpixel rendering on scaled screens (see .chat-scroll). */
-  background: var(--bg-elev);
+  background: var(--composer-bg);
   color: var(--text);
   font-family: var(--font-ui);
-  /* Half a pixel above the transcript's text, as measured on the reference. */
-  font-size: var(--font-size);
-  line-height: 1.5;
+  font-size: max(15px, var(--font-size));
+  line-height: 1.47;
   overflow-y: auto;
 }
-.composer-input::placeholder {
-  color: var(--text-3);
-}
+.composer-input.command { color: var(--accent); }
+.composer-input::placeholder { color: var(--text-3); }
 .composer-bar {
   display: flex;
   align-items: center;
-  gap: 1px;
-  min-height: 32px;
+  padding: 5px 5px 0;
   min-width: 0;
-}
-.composer-bar .icon-btn {
-  width: 26px;
-  height: 26px;
-  /* Quieter than other icon buttons: measured on the reference, they are a fifth dimmer. */
-  color: color-mix(in srgb, var(--text-2) 78%, var(--bg-elev));
-}
-.composer-bar .icon-btn:hover:not(:disabled) {
+  gap: 2px;
+  font-size: 13px;
   color: var(--text);
+  container-type: inline-size;
 }
-.composer-bar .icon-btn.active {
+.composer-location {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 46%;
+}
+.composer-bar .grow { min-width: 0; }
+.composer-location svg { flex: none; }
+.mode-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
   color: var(--accent);
+  border-radius: 7px;
 }
-.composer-bar .icon-btn.round {
-  border-radius: 50%;
-}
-.composer-bar > .icon-btn.round:first-child {
-  margin-left: 2.25px;
-  margin-right: 0.5px;
-}
+.mode-indicator:hover { background: var(--bg-hover); }
 .chip {
   display: inline-flex;
   align-items: center;
@@ -1599,18 +1616,13 @@
   height: 26px;
   padding: 0 7px;
   border-radius: 7px;
-  color: color-mix(in srgb, var(--text-2) 92%, var(--bg));
-  font-size: 13px;
+  color: inherit;
+  font-size: inherit;
   min-width: 0;
   flex: 0 1 auto;
-  transition: background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) var(--ease-out);
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
 }
-.chip + .chip {
-  margin-left: 2.5px;
-}
-.chip + .icon-btn {
-  margin-left: 2px;
-}
+.chip-perm { margin-inline: 5px; }
 .chip:hover,
 .chip.open {
   background: var(--bg-hover);
@@ -1628,17 +1640,22 @@
 .chip-fixed {
   flex-shrink: 0;
 }
-.composer-bar {
-  container-type: inline-size;
+@container (min-width: 551px) {
+  .chip-perm > svg { display: none; }
 }
-@container (max-width: 440px) {
-  .chip-perm > .ellipsis,
-  .chip-perm > .chip-caret {
-    display: none;
-  }
+@container (max-width: 550px) {
+  .chip-perm > .ellipsis { display: none; }
+  .chip-perm { margin-inline: 0; }
+  .start-branch .ellipsis { display: none; }
 }
-.chip-sub {
-  color: inherit;
+@container (max-width: 480px) {
+  .composer-location .start-where { gap: 1px; }
+  .composer-location .start-toggle { font-size: 0; gap: 0; }
+}
+@container (max-width: 365px) {
+  .composer-location .start-branch, .chip-model .chip-effort { display: none; }
+  .composer-location .start-toggle { padding-inline: 2px; }
+  .chip.chip-fixed { min-width: 0; flex-shrink: 1; }
 }
 .chip-caret {
   color: inherit;
@@ -1647,10 +1664,6 @@
   transition: transform var(--t-med) var(--ease-out);
 }
 /* A chip's own icon is a little quieter than its label. */
-.chip > svg:not(.chip-caret),
-.chip .model-logo {
-  opacity: 0.88;
-}
 .chip.open .chip-caret {
   transform: rotate(180deg);
 }
@@ -1685,6 +1698,7 @@
 .ctx-ring.hot {
   color: var(--orange);
 }
+.ctx-ring:not(.hot) .ctx-arc { color: var(--accent-strong); }
 .ctx-arc {
   transition: stroke-dasharray 500ms var(--ease-out);
 }
@@ -1885,9 +1899,61 @@
 .picker-section .menu-label {
   padding-left: 2px;
 }
-.suggest .menu-item {
-  gap: 9px;
+.suggest.popover { max-height: min(310px, 40dvh); }
+.suggest .popover-scroll { position: relative; min-height: 0; }
+.suggest .menu-item { gap: 9px; }
+.suggest.commands {
+  overflow: visible;
+  margin-left: 31px;
+  max-width: calc(100vw - 54px);
 }
+.suggest.commands .popover-scroll { border-radius: inherit; }
+.suggest.commands .suggest-label {
+  max-width: 100%;
+  font-family: inherit;
+  font-size: 14px;
+}
+.suggest .menu-item.focus {
+  background: #2477cf;
+  color: white;
+  box-shadow: inset 0 0 0 1px #64a9ec;
+}
+.suggest .focus .suggest-detail { color: #f1f7ff; }
+.suggest-help {
+  position: absolute;
+  top: 6px;
+  left: calc(100% + 5px);
+  width: max-content;
+  max-width: 248px;
+  max-height: 132px;
+  padding: 6px 9px;
+  color: var(--text);
+  line-height: 1.4;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  background: var(--bg-pop);
+  border-radius: 7px;
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+}
+@media (max-width: 870px) {
+  .suggest.commands { margin-left: 0; }
+  .suggest-help {
+    position: static;
+    width: auto;
+    max-width: none;
+    max-height: 82px;
+    margin: 0 7px 4px;
+    padding: 7px 5px;
+    box-shadow: none;
+    color: var(--text-2);
+    border-radius: 0;
+    border-top: 1px solid var(--menu-rule);
+    flex: none;
+  }
+}
+
 .suggest-label {
   flex: none;
   max-width: 62%;
@@ -1895,7 +1961,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .suggest-detail {
   flex: 1 1 0;
@@ -2010,46 +2076,15 @@
   .tool-body {
     padding-left: 26px;
   }
-  .composer-wrap {
-    padding: 0 19px calc(14px + var(--safe-bottom));
-  }
-  .composer {
-    border-radius: 26px;
-    padding: 15px 4px 4.5px 3px;
-    gap: 11.7px;
-  }
-  .composer-drop {
-    border-radius: 26px;
-  }
-  /* At least 16px keeps iOS from zooming the page when the field takes focus. */
-  .composer-input {
-    min-height: 27px;
-    font-size: max(17px, calc(var(--font-size) + 4px));
-    padding: 0 12px;
-  }
-  .composer-bar {
-    min-height: 44px;
-    gap: 2px;
-  }
-  .composer-bar .icon-btn {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    color: var(--text-2);
-  }
-  .composer-bar > .icon-btn.round:first-child {
-    margin-right: 2px;
-  }
-  .chip {
-    height: 40px;
-    gap: 4.5px;
-    padding: 0 8px 0 1px;
-    border-radius: 12px;
-    font-size: 17px;
-  }
-  .chip-model {
-    color: var(--text-2);
-  }
+  .composer-wrap { padding: 0 12px calc(9px + var(--safe-bottom)); }
+  .composer { border-radius: 17px; padding: 5px; }
+  .composer-line { gap: 0; }
+  .composer-line .icon-btn, .composer-line .action-slot { width: 38px; height: 38px; }
+  .composer-input { min-height: 38px; font-size: max(16px, var(--font-size)); padding: 7px 3px; }
+  .composer-bar { min-height: 40px; gap: 3px; padding: 3px 1px 0; }
+  .chip { height: 38px; padding: 0 5px; font-size: 14px; }
+  .chip-effort { margin-left: 3px; }
+  .suggest .menu-item { min-height: 38px; }
   .ctx-ring {
     width: 30px;
     height: 40px;
@@ -2225,28 +2260,6 @@
   .jump-bottom.busy::before {
     display: none;
   }
-  /* `.composer` radius 26px -> 18px; */
-  .composer, .composer-drop {
-    border-radius: 18px;
-  }
-  /* chat.css `.composer-input::placeholder` var(--text-3) #6a6e6d -> #606261. */
-  .composer-input::placeholder {
-    color: #606261;
-  }
-  .composer-plus svg {
-    width: 23px;
-    height: 23px;
-  }
-  .mic-btn svg {
-    width: 23px;
-    height: 23px;
-    stroke-width: 1.6;
-  }
-  /* chat.css `.chip-effort` --text-2 -> #7a7c7b, 4.5px after the label. */
-  .chip-effort {
-    color: #7a7c7b;
-    margin-left: 4.5px;
-  }
   .ctx-ring svg circle:first-child {
     stroke-opacity: 0.3;
   }
@@ -2261,146 +2274,91 @@
   stroke-opacity: 0.3;
 }
 
-/* ───────────── Start page ─────────────
-   No conversation open (the last tab was closed, or a new session): as in Codex, the question in
-   the middle of the window and the message box at the bottom; the workspace's name in the
-   question opens a menu of the other workspaces. */
+/* ───────────── Start page & workspace controls ───────────── */
+.start .titlebar { border-color: transparent; }
 .start-body {
   flex: 1 1 0;
   min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 24px 6vh;
-}
-.start-hero {
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 18px;
-  max-width: min(760px, 100%);
-  text-align: center;
-  animation: fade-up 320ms var(--ease-out) both;
+  justify-content: safe center;
+  padding: 20px 0 10vh;
 }
-.start-mark {
-  color: var(--text-2);
-  opacity: 0.9;
-}
-.start-title {
-  margin: 0;
-  font-size: 25px;
-  font-weight: 400;
-  line-height: 1.35;
-  letter-spacing: -0.005em;
-  color: var(--text);
-  text-wrap: balance;
-}
-.start-ws {
-  display: inline;
-  padding: 0 1px;
-  border-radius: 5px;
-  font: inherit;
-  color: inherit;
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 5px;
-  text-decoration-color: color-mix(in srgb, var(--text) 45%, transparent);
-  transition: text-decoration-color var(--t-fast) ease, background var(--t-fast) ease;
-}
-.start-ws:hover,
-.start-ws.open {
-  text-decoration-color: var(--text);
-  background: var(--bg-hover);
-}
-/* The folder strip rests on the top edge of the message box, a little narrower than it. */
-.start-strip {
+.start-hero {
   display: flex;
   align-items: center;
-  gap: 10px;
-  height: 30px;
-  margin: 0 13px -1px;
-  padding: 0 12px 1px;
-  border-radius: 11px 11px 0 0;
-  background: color-mix(in srgb, var(--bg-elev) 55%, var(--bg));
-  box-shadow: inset 0 0 0 1px var(--border-input);
-  font-size: 12px;
-  color: var(--text-2);
-  animation: fade-in 240ms ease both;
+  gap: 13px;
+  max-width: min(760px, 95%);
+  text-align: center;
+  margin-bottom: 26px;
+  animation: fade-up var(--t-slow) var(--ease-out) both;
 }
-.start-strip-folder,
-.start-strip-branch,
-.start-strip-git {
+.start-title {
+  font-size: clamp(24px, 2.4vw, 34px);
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+.start-body .composer-wrap { width: 100%; max-width: 856px; padding-bottom: 0; }
+.start-body .welcome-chips { padding: 0 16px; margin-top: 23px; }
+.start-ws, .wt-chip, .workspace-caption, .start-branch, .start-toggle, .start-strip-git {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-.start-strip-folder {
-  color: var(--text);
-}
-.start-strip-git {
-  height: 22px;
+  height: 28px;
   padding: 0 7px;
-  margin-right: -7px;
-  border-radius: 6px;
-  color: var(--text-2);
+  border-radius: 7px;
   transition: background var(--t-fast) ease, color var(--t-fast) ease;
 }
-.start-strip-git:hover {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-.start-strip-git:disabled {
-  opacity: 0.55;
-  pointer-events: none;
-}
-/* Local, or a new worktree (and the branch it starts from). */
-.start-strip-where {
-  display: inline-flex;
+.start-ws, .wt-chip, .workspace-caption { color: var(--text); }
+.start-ws svg:last-child, .wt-chip svg:last-child { color: var(--text-3); }
+.start-where, .start-strip-git, .wt-chip-sub {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 60%;
-  height: 22px;
-  padding: 0 7px;
-  margin-right: -7px;
-  border-radius: 6px;
-  color: var(--text-2);
-  transition: background var(--t-fast) ease, color var(--t-fast) ease;
-}
-.start-strip-where:hover,
-.start-strip-where.open {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-.start-strip-where.on {
-  color: var(--accent-soft);
-}
-.start-strip-where.on:hover,
-.start-strip-where.on.open {
-  background: color-mix(in srgb, var(--accent-soft) 12%, transparent);
-}
-.start-strip.wt-gone {
-  color: var(--text-2);
-}
-.start-strip.wt-gone > svg {
-  flex: none;
   color: var(--text-3);
+  min-width: 0;
 }
-.composer.with-header {
-  position: relative;
+.start-where, .start-strip-git { flex: none; margin-left: 6px; }
+.start-branch { max-width: 120px; padding: 0 3px; }
+.start-toggle { padding-right: 4px; gap: 7px; }
+.start-toggle[aria-checked="true"], .wt-chip.on { color: var(--accent); }
+.start-toggle:disabled, .start-strip-git:disabled { opacity: .5; }
+.start-check {
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--border-strong), var(--text) 18%);
+}
+.start-toggle[aria-checked="true"] .start-check { background: var(--accent-strong); color: white; border-color: transparent; }
+.composer-location button:is(:hover, .open):not(:disabled), .start-strip-git:hover { background: var(--bg-hover); color: var(--text); }
+.start-strip.wt-gone {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 10px;
+  padding: 5px 11px;
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
+  border-radius: 10px 10px 0 0;
+  background: var(--bg-elev);
+  color: var(--text-2);
 }
 @media (max-width: 760px) {
-  .start-body {
-    padding: 0 22px 4vh;
-  }
-  .start-title {
-    font-size: 21px;
-  }
-  .start-strip {
-    height: 34px;
-    font-size: 13.5px;
-  }
+  .start-body { justify-content: flex-end; padding: 0 0 var(--safe-bottom); }
+  .start-hero { flex-direction: column; gap: 12px; margin: auto; }
+  .start-body .welcome-chips { display: none; }
+  .start-ws, .wt-chip, .start-branch, .start-toggle, .start-strip-git { height: 38px; padding-inline: 4px; }
+  .start-where, .start-strip-git { margin-left: 0; }
+}
+@media (max-height: 490px) {
+  .start-hero, .start-body .welcome-chips { display: none; }
+  .start-body { justify-content: safe flex-end; padding-bottom: var(--safe-bottom); }
 }
 
 /* ───────────── Media in a message ─────────────

@@ -251,10 +251,7 @@ test('every key written in the code exists in English', () => {
   assert.deepEqual(problems, []);
 });
 
-test('the words the reference pictures show are the words shown', () => {
-  // The interface is made after five screenshots of a Chinese interface, down to the wording:
-  // a few labels in them are English or oddly spaced, and that is how they must stay. A tidy-up
-  // of the translations once turned 计划 into 计划任务 and "wk" into 本周.
+test('the compact sidebar, composer and activity labels use their localized wording', () => {
   const zh = new Map<string, string>();
   for (const c of registered) for (const [k, v] of Object.entries(c['zh-CN'])) zh.set(k, v);
   const shown: Record<string, string> = {
@@ -262,9 +259,11 @@ test('the words the reference pictures show are the words shown', () => {
     'nav.history': '历史',
     'nav.search': '搜索',
     'nav.plans': '计划',
-    'nav.workspaces': 'Workspaces',
-    'nav.usageUnit': 'wk',
-    'kind.coding': 'Coding',
+    'nav.workspaces': '工作区',
+    'nav.usageUnit': '本周',
+    'perm.full': '跳过权限确认',
+    'perm.auto': '自动接受编辑',
+    'kind.coding': '编码',
     'composer.placeholder': '给 Agent 发消息，标记 @files，或使用 /commands 和 /skills',
     'composer.placeholderMobile': '发消息，@files，/commands',
     'group.cmd.many': '运行了 {n} 个命令',

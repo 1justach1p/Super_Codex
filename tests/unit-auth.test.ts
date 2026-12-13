@@ -29,8 +29,9 @@ beforeEach(() => {
   auth = new Auth();
   auth.load();
 });
-afterEach(() => {
+afterEach(async () => {
   mock.restoreAll();
+  await auth.flush();
 });
 
 interface FakeOpts {
@@ -182,12 +183,49 @@ test('pair: the rate limit lifts after the five-minute window', () => {
   assert.ok(auth.pair({ code: fresh, ip: REMOTE }).device.id);
 });
 
-test('pair: many wrong guesses overall rotate the code so it cannot be brute-forced', () => {
+test('pair: a request cannot create or re-arm its own code; only an authorised display can', () => {
+  const display = mock.method(auth, 'currentCode');
+  failsWith(() => auth.pair({ code: 'invalid', ip: REMOTE }), 401, 'BAD_CODE');
+  assert.equal(display.mock.callCount(), 0);
   const { code } = auth.currentCode();
+  const qr = auth.newQrToken();
+  auth.pair({ code, ip: REMOTE });
+  failsWith(() => auth.pair({ code, ip: REMOTE }), 401, 'BAD_CODE');
+  failsWith(() => auth.pair({ token: qr, ip: REMOTE }), 401, 'BAD_CODE');
+  assert.equal(display.mock.callCount(), 1);
+});
+
+test('pair: the global cooldown survives polling, permits a QR and ends after five minutes', () => {
+  let t = 1_800_000_000_000;
+  mock.method(Date, 'now', () => t);
+  const { code } = auth.currentCode();
+  const token = auth.newQrToken();
   const bad = wrongCode(code);
   for (let i = 0; i < 10; i++) failsWith(() => auth.pair({ code: bad, ip: `203.0.113.${100 + i}` }), 401, 'BAD_CODE');
-  const after = auth.currentCode().code;
-  if (after !== code) failsWith(() => auth.pair({ code, ip: '203.0.113.200' }), 401, 'BAD_CODE');
+  const until = t + 5 * 60_000;
+  assert.deepEqual(auth.currentCode(), { code: '', expiresAt: until });
+  assert.ok(auth.pair({ token, ip: REMOTE }).device.id);
+  t = until - 1;
+  assert.deepEqual(auth.currentCode(), { code: '', expiresAt: until });
+  failsWith(() => auth.pair({ code, ip: '203.0.113.200' }), 429, 'RATE_LIMITED');
+  failsWith(() => auth.pair({ token: 'expired', ip: REMOTE }), 429, 'RATE_LIMITED');
+  t = until;
+  const fresh = auth.currentCode();
+  assert.match(fresh.code, /^\d{6}$/);
+  assert.ok(auth.pair({ code: fresh.code, ip: REMOTE }).device.id);
+});
+
+test('pair: expiry does not reset the recent failure budget, and old attempts age out', () => {
+  let t = 1_800_000_000_000;
+  mock.method(Date, 'now', () => t);
+  const first = auth.currentCode();
+  t = first.expiresAt - 1;
+  for (let i = 0; i < 9; i++) failsWith(() => auth.pair({ code: wrongCode(first.code), ip: `ip${i}` }), 401, 'BAD_CODE');
+  t++;
+  const next = auth.currentCode();
+  assert.equal(next.expiresAt, t + 5 * 60_000);
+  failsWith(() => auth.pair({ code: wrongCode(next.code), ip: REMOTE }), 401, 'BAD_CODE');
+  failsWith(() => auth.pair({ code: next.code, ip: REMOTE }), 429, 'RATE_LIMITED');
 });
 
 test('pair: codes expire after five minutes', () => {
@@ -314,17 +352,10 @@ test('renameDevice and clearCookie', () => {
 });
 
 test('devices persist as token hashes and survive a restart', async () => {
-  // Debounced saves from the previous tests' Auth objects are still pending; let them drain, then use a clean data home.
-  await new Promise((r) => setTimeout(r, 450));
-  setDataHome(path.join(tmp, 'persist'));
-  ensureDataDirs();
-  auth = new Auth();
-  auth.load();
   const { cookie, device } = auth.pair({ code: auth.currentCode().code, ip: REMOTE });
+  await auth.flush();
   const file = dataDir('auth.json');
-  const read = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
-  for (let i = 0; i < 150 && !read().includes(device.id); i++) await new Promise((r) => setTimeout(r, 20));
-  const raw = read();
+  const raw = fs.readFileSync(file, 'utf8');
   const token = decodeURIComponent(cookieHeader(cookie).slice('sc_device='.length)).split('.')[1];
   assert.ok(raw.includes(device.id));
   assert.ok(raw.includes('tokenHash'));

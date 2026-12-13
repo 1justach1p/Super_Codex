@@ -1,6 +1,7 @@
 import { Agent, Dispatcher, EnvHttpProxyAgent, ProxyAgent, fetch as undiciFetch } from 'undici';
 import type { Provider, Settings } from '../shared/types.ts';
 import fs from 'node:fs';
+import { environmentProxies } from './proxy-url.ts';
 import { abortError, errMessage, isAbort } from './util.ts';
 
 /**
@@ -67,20 +68,24 @@ const TIMEOUTS = { headersTimeout: 10 * 60_000, bodyTimeout: 0, connect: { timeo
 /** Explicit proxy routes kept at once (any string a provider names becomes one). */
 const MAX_PROXY_ROUTES = 16;
 
+function environmentAgent() {
+  return new EnvHttpProxyAgent({ ...TIMEOUTS, ...environmentProxies(process.env) });
+}
+
 /**
  * The environment route under one lasting handle. SDK clients and MCP connections keep the
  * dispatcher they were built with, so a change of proxy swaps what is behind the handle
  * instead of closing the handle under them.
  */
 class EnvRoute extends Dispatcher {
-  private inner = new EnvHttpProxyAgent(TIMEOUTS);
+  private inner = environmentAgent();
   override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
     return this.inner.dispatch(opts, handler);
   }
   /** Build the route anew from the proxy variables; requests in flight finish on the old one, which is closed once they are done. */
   renew(): void {
     const old = this.inner;
-    this.inner = new EnvHttpProxyAgent(TIMEOUTS);
+    this.inner = environmentAgent();
     void old.close().catch(() => {});
   }
   override close(...args: any[]): any {
@@ -281,10 +286,9 @@ export async function errorFromResponse(res: Response, redact?: (text: string) =
 function parseRetryAfter(v: string | null): number | undefined {
   if (!v) return undefined;
   const n = Number(v);
-  if (Number.isFinite(n) && n > 0) return Math.min(n * 1000, 120_000);
-  const d = Date.parse(v);
-  if (!Number.isNaN(d)) return Math.max(0, Math.min(d - Date.now(), 120_000));
-  return undefined;
+  if (Number.isFinite(n)) return n > 0 ? Math.min(n * 1000, 120_000) : undefined;
+  const wait = Date.parse(v) - Date.now();
+  return wait > 0 ? Math.min(wait, 120_000) : undefined;
 }
 
 export interface SseMessage {

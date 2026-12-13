@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import type { Runtime } from '../server/runtime.ts';
 import type { ServerEvent, Workspace } from '../shared/types.ts';
 import { ConsoleDecoder } from '../server/codepage.ts';
+import { parseFontFamilies } from '../server/fonts.ts';
 import * as fsapi from '../server/fsapi.ts';
 import * as git from '../server/git.ts';
 import { goalReport } from '../server/goal.ts';
@@ -138,6 +140,45 @@ test('the workspace root cannot be deleted under another spelling', async () => 
   assert.ok(exists(root, 'keep.txt'));
 });
 
+test('workspace checks allow ..names and internal links, but follow external links even for new files', async () => {
+  const root = dir('links');
+  const inside = dir('links/sub');
+  const outside = dir('links-other');
+  const link = (target: string, alias: string) => fs.symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  link(inside, path.join(root, 'in'));
+  link(outside, path.join(root, 'out'));
+  link(root, path.join(tmp, 'root-link'));
+  write(outside, 'file.txt', 'untouched');
+  await fsapi.writeFile(root, '..data', 'allowed');
+  await fsapi.writeFile(path.join(tmp, 'root-link'), 'in/new/a.txt', 'inside');
+  assert.equal(read(root, '..data'), 'allowed');
+  assert.equal(read(inside, 'new/a.txt'), 'inside');
+  await assert.rejects(fsapi.readFile(root, 'out/file.txt'), { status: 400 });
+  await assert.rejects(fsapi.writeFile(root, 'out/new/a.txt', 'outside'), { status: 400 });
+  assert.equal(exists(outside, 'new'), false);
+  assert.throws(() => fsapi.inWorkspace(root, '../links-other'), { status: 400 });
+  link(path.join(outside, 'absent'), path.join(root, 'dangling'));
+  assert.throws(() => fsapi.inWorkspace(root, 'dangling/new.txt'), { status: 400 });
+});
+
+test('file preview and the save encoding probe reject a FIFO before opening it', async (t) => {
+  const root = dir('pipe');
+  if (process.platform === 'win32') {
+    write(root, 'fifo', '');
+    t.mock.method(fsp, 'stat', async () => ({ isFile: () => false, isDirectory: () => false }));
+  } else execFileSync('mkfifo', [path.join(root, 'fifo')]);
+  const open = t.mock.method(fsp, 'readFile', async () => { throw new Error('unexpected open'); });
+  await assert.rejects(fsapi.readFile(root, 'fifo'), { status: 400 });
+  await assert.rejects(fsapi.writeFile(root, 'fifo', 'new'), { status: 400 });
+  assert.equal(open.mock.callCount(), 0);
+});
+
+test('fontconfig aliases: escaped punctuation is part of a name, not a separator', () => {
+  const out = String.raw`A\-B,C\,D,字\:体
+Back\\,Next,Last\\\,Name`;
+  assert.deepEqual(parseFontFamilies(out), ['A-B', 'C,D', '字:体', 'Back\\', 'Next', 'Last\\,Name']);
+});
+
 test('a file that is not UTF-8 is read as lossy and is not overwritten', async () => {
   const root = dir('enc');
   const gbk = Buffer.from('c4e3bac30a', 'hex');
@@ -222,7 +263,7 @@ test('a scheduled run whose conversation is deleted while it runs does not stay 
     listener!({ t: 'thread', op: 'del', thread: { id: 'th_1', sessionId: 'se_1' } } as unknown as ServerEvent);
     assert.equal(s.lastStatus, 'failed');
   } finally {
-    sch.stop();
+    await sch.stop();
   }
 });
 

@@ -102,11 +102,14 @@ export function summarizeContent(content: AcpToolContent[] | null | undefined): 
 }
 
 /** Render a tool's raw result when it sent no displayable content. */
-export function rawOutputText(raw: unknown): string {
+export function rawOutputText(raw: unknown, hasDiff = false): string {
   if (raw === undefined || raw === null) return '';
   if (typeof raw === 'string') return raw;
   if (typeof raw === 'object') {
     const o = raw as Record<string, unknown>;
+    // Qwen repeats the diff in its result. Keep unrelated structured results,
+    // including any extra fields returned alongside the change.
+    if (hasDiff && typeof o.fileDiff === 'string' && Object.keys(o).every((k) => ['fileDiff', 'fileName', 'filePath', 'originalContent', 'newContent'].includes(k))) return '';
     for (const k of ['output', 'stdout', 'text', 'content', 'result', 'message', 'error']) {
       if (typeof o[k] === 'string' && (o[k] as string).trim()) return o[k] as string;
     }

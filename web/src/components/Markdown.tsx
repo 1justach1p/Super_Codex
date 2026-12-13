@@ -4,12 +4,12 @@ import type { Token, Tokens } from 'marked';
 import { memo, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import { isFileHref } from '../filepath.ts';
-import { highlight, resolveLang } from '../highlight.ts';
+import { escapeHtml, highlight } from '../highlight.ts';
 import { useT } from '../i18n/index.ts';
 import { useCopy } from '../ui.tsx';
 import { cx } from '../util.ts';
 import { FileLink } from './FileRef.tsx';
-import { MediaEmbed, isHostPath, mediaKind } from './Media.tsx';
+import { MediaEmbed, mediaKind } from './Media.tsx';
 
 // Markdown is rendered from marked's token tree straight to React elements — no HTML strings
 // are injected (except highlighted code, which is escaped by the highlighter), so model
@@ -20,15 +20,16 @@ const SAFE_URL = /^(https?:|mailto:|#)/i;
 /** Inline code that looks like a file reference (`src/app.ts`, `server/main.ts:42`). */
 const FILE_REF = /^(?!https?:)(?:\.{0,2}[\\/])?[\w@.\-]+(?:[\\/][\w@.\-]+)*\.[A-Za-z0-9]{1,10}(?::\d+(?:[-:]\d+)?)?$/;
 
-function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+function CodeBlock({ code, lang, growing }: { code: string; lang?: string; growing: boolean }) {
   const t = useT();
   const [copied, copy] = useCopy();
-  const html = useMemo(() => highlight(code, lang), [code, lang]);
+  // Highlight a growing fence once, when it is no longer the streaming tail.
+  const html = useMemo(() => growing ? escapeHtml(code) : highlight(code, lang), [code, lang, growing]);
   const label = (lang ?? '').trim().split(/\s+/)[0];
   return (
     <div className="md-code">
       <div className="md-code-head">
-        <span className="md-code-lang">{label || (resolveLang(lang) ? lang : 'text')}</span>
+        <span className="md-code-lang">{label || 'text'}</span>
         <button type="button" className={cx('md-code-copy', copied && 'copied')} title={copied ? undefined : t('md.copyCode')} aria-label={t('md.copyCode')} onClick={() => copy(code)}>
           <span className={cx('swap', copied && 'on')}>
             <Copy size={13} strokeWidth={1.8} />
@@ -94,7 +95,7 @@ function inline(tokens: Token[] | undefined, keyPrefix = ''): ReactNode[] {
           break;
         }
         // A file on the host (`[a.ts](src/a.ts:12)`, `[x](I:/…/x.md)`): opened here, as Claude Code does.
-        if (isHostPath(l.href) && isFileHref(l.href)) {
+        if (isFileHref(l.href)) {
           out.push(
             <FileLink key={key} href={l.href}>
               {children}
@@ -110,12 +111,6 @@ function inline(tokens: Token[] | undefined, keyPrefix = ''): ReactNode[] {
               target="_blank"
               rel="noreferrer noopener"
               title={l.title ?? undefined}
-              onClick={(e) => {
-                if (window.scDesktop && /^https?:/i.test(l.href)) {
-                  e.preventDefault();
-                  window.scDesktop.openExternal(l.href);
-                }
-              }}
             >
               {children}
             </a>,
@@ -165,8 +160,9 @@ function decode(s: string): string {
     .replace(/&#39;/g, "'");
 }
 
-function block(tok: Token, key: string): ReactNode {
+function block(tok: Token, key: string, growing: boolean): ReactNode {
   switch (tok.type) {
+    case 'def': // Reference definitions are consumed by the inline lexer.
     case 'space':
     // A task-list marker (tight lists): the list item draws its own box.
     case 'checkbox':
@@ -184,10 +180,10 @@ function block(tok: Token, key: string): ReactNode {
     }
     case 'code': {
       const c = tok as Tokens.Code;
-      return <CodeBlock key={key} code={c.text} lang={c.lang} />;
+      return <CodeBlock key={key} code={c.text} lang={c.lang} growing={growing} />;
     }
     case 'blockquote':
-      return <blockquote key={key}>{(tok as Tokens.Blockquote).tokens.map((x, i) => block(x, `${key}.${i}`))}</blockquote>;
+      return <blockquote key={key}>{(tok as Tokens.Blockquote).tokens.map((x, i) => block(x, `${key}.${i}`, growing))}</blockquote>;
     case 'hr':
       return <hr key={key} />;
     case 'list': {
@@ -202,7 +198,7 @@ function block(tok: Token, key: string): ReactNode {
                 {it.task ? <input type="checkbox" checked={!!it.checked} readOnly tabIndex={-1} /> : null}
                 {it.tokens.map((x, j) =>
                   // In tight lists marked wraps item text in `text` tokens; render them inline.
-                  tight && x.type === 'text' ? <span key={j}>{(x as Tokens.Text).tokens ? inline((x as Tokens.Text).tokens) : decode((x as Tokens.Text).text)}</span> : block(x, `${key}.${i}.${j}`),
+                  tight && x.type === 'text' ? <span key={j}>{(x as Tokens.Text).tokens ? inline((x as Tokens.Text).tokens) : decode((x as Tokens.Text).text)}</span> : block(x, `${key}.${i}.${j}`, growing),
                 )}
               </li>
             );
@@ -253,10 +249,10 @@ function block(tok: Token, key: string): ReactNode {
 
 /** One top-level block; memoised on its source text so streaming only re-renders the tail. */
 const Block = memo(
-  function Block({ tok }: { tok: Token }) {
-    return <>{block(tok, 'b')}</>;
+  function Block({ tok, growing }: { tok: Token; refs: string; growing: boolean }) {
+    return <>{block(tok, 'b', growing)}</>;
   },
-  (a, b) => a.tok.raw === b.tok.raw && a.tok.type === b.tok.type,
+  (a, b) => a.refs === b.refs && a.growing === b.growing && a.tok.raw === b.tok.raw && a.tok.type === b.tok.type,
 );
 
 export const Markdown = memo(function Markdown({ text, className, streaming }: { text: string; className?: string; streaming?: boolean }) {
@@ -267,10 +263,12 @@ export const Markdown = memo(function Markdown({ text, className, streaming }: {
       return [{ type: 'paragraph', raw: text, text, tokens: [{ type: 'text', raw: text, text }] } as Token];
     }
   }, [text]);
+  // A later definition can change an earlier link without changing the block's raw text.
+  const refs = 'links' in tokens ? JSON.stringify(tokens.links) : '';
   return (
     <div className={cx('md', streaming && 'md-streaming', className)}>
       {tokens.map((tok, i) => (
-        <Block key={i} tok={tok} />
+        <Block key={i} tok={tok} refs={refs} growing={!!streaming && i === tokens.length - 1} />
       ))}
     </div>
   );

@@ -37,6 +37,7 @@ function errText(e: unknown): string {
 
 /** A save the server refused because a masked secret (in the URL or an argument) no longer matches: say which, and what to do. */
 function saveErrText(e: unknown): string {
+  if (e instanceof ApiError && e.status === 400 && /server URL must start/i.test(e.message)) return tr('mcp.err.url');
   if (e instanceof ApiError && e.status === 400 && /could not be restored/i.test(e.message)) return tr(/\burl\b/i.test(e.message) ? 'mcp.err.restoreUrl' : 'mcp.err.restoreArgs');
   return errText(e);
 }
@@ -300,7 +301,7 @@ function ArgsInput({ value, onChange, placeholder, ariaLabel }: { value: string[
         autoCorrect="off"
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             add();
           } else if (e.key === 'Backspace' && !text && value.length) onChange(value.slice(0, -1));
@@ -358,7 +359,8 @@ function Editor({ server, existing, onDone }: { server?: McpServerState; existin
     if (!NAME_RE.test(n)) return t('mcp.err.name');
     if (!server && existing.some((s) => s.name === n)) return t('mcp.err.exists');
     if (type === 'stdio') return command.trim() ? '' : t('mcp.err.command');
-    return /^https?:\/\/\S+$/i.test(url.trim()) ? '' : t('mcp.err.url');
+    // Only the host can expand references such as `${MCP_URL}` before validating the URL.
+    return url.trim() ? '' : t('mcp.err.url');
   };
 
   const submit = async () => {
@@ -429,7 +431,7 @@ function Editor({ server, existing, onDone }: { server?: McpServerState; existin
         ) : (
           <>
             <Field label={t('mcp.field.url')}>
-              <input className="input mono" type="url" inputMode="url" value={url} spellCheck={false} autoCapitalize="off" placeholder="https://example.com/mcp" onChange={(e) => setUrl(e.target.value)} />
+              <input className="input mono" type="text" inputMode="url" value={url} spellCheck={false} autoCapitalize="off" autoComplete="off" placeholder="https://example.com/mcp" onChange={(e) => setUrl(e.target.value)} />
             </Field>
             <Field label={t('mcp.field.headers')} hint={t('mcp.secret.hint')}>
               <KeyValueRows value={headers} onChange={setHeaders} keyPlaceholder={t('mcp.key')} valuePlaceholder={t('mcp.value')} addLabel={t('mcp.addRow')} />

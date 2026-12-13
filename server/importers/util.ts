@@ -95,8 +95,9 @@ export function zstdDecompressAll(buf: Buffer, maxBytes = MAX_DECOMPRESSED): Buf
       if ((e as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw new DecompressedTooLargeError(`The decompressed file is larger than ${Math.round(maxBytes / (1024 * 1024))} MB.`);
       throw e;
     }
-    parts.push(d);
     total += d.length;
+    if (total > maxBytes) throw new DecompressedTooLargeError('The decompressed file is too large.');
+    parts.push(d);
   }
   return Buffer.concat(parts);
 }

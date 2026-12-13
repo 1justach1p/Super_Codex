@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import type { ModelInfo, Provider, ProviderType } from '../shared/types.ts';
-import { modelsUrlFromFullUrl, providerUrls, requestUrl } from '../server/engines/native/protocols/common.ts';
+import { USER_AGENT, modelsUrlFromFullUrl, providerUrls, requestUrl } from '../server/engines/native/protocols/common.ts';
 import { listModels } from '../server/engines/native/protocols/index.ts';
 import { Router } from '../server/http.ts';
 import { dataDir, ensureDataDirs, setDataHome } from '../server/paths.ts';
@@ -214,6 +214,22 @@ test('draft model listing with providerId uses the stored key; errors are readab
   assert.ok(listerHits.every((h) => h.includes('Bearer stored-secret-key')));
   await assert.rejects(() => call('POST', '/api/provider-tools/models', { type: 'codex', baseUrl: lister }), isHttp(400));
   await assert.rejects(() => call('POST', '/api/provider-tools/models', { type: 'openai-chat', baseUrl: 'file:///etc/passwd' }), isHttp(400));
+});
+
+test('model listing sends one User-Agent and explicit draft clears do not fall back to the saved settings', async () => {
+  const p = registry.create({ type: 'openai-chat', baseUrl: lister, proxy: 'direct', apiKey: 'test-key',
+    headers: { 'User-Agent': 'Header/1' }, modelsUrl: `${lister}/custom/list`, options: { userAgent: 'Chosen/2', fullUrl: 'on' } });
+  listerHits = [];
+  await registry.refreshModels(p.id);
+  assert.deepEqual(listerHits, ['/custom/list|Bearer test-key||Chosen/2']);
+  await call('POST', '/api/provider-tools/models', { providerId: p.id, options: {} });
+  assert.equal(listerHits.at(-1), '/custom/list|Bearer test-key||Header/1');
+  await call('POST', '/api/provider-tools/models', { providerId: p.id, options: {}, headers: {}, apiKey: '', modelsUrl: '' });
+  // The OpenAI adapter uses its keyless loopback sentinel, never the saved key.
+  assert.equal(listerHits.at(-1), `/v1/models|Bearer local||${USER_AGENT}`);
+  assert.equal(p.options?.fullUrl, 'on');
+  assert.equal(p.modelsUrl, `${lister}/custom/list`);
+  assert.equal(p.apiKey, 'test-key');
 });
 
 test('refreshModels honours a stored modelsUrl', async () => {
@@ -448,8 +464,10 @@ test('header masking: secrets never reach clients; masked values round-trip as u
   assert.deepEqual(stored.headers, { Authorization: 'Bearer top-secret', 'X-Api-Key': 'k-secret', 'X-Session-Token': 'tok', 'X-Team': 'beta', 'User-Agent': 'UA/1', 'X-New': 'n' });
   assert.deepEqual(stored.env, { MY_API_KEY: 'envsecret', MODE: 'y', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '9000' });
   // Dropping a header removes it; a masked value matches the stored name case-insensitively;
-  // a masked value for an unknown header is ignored.
-  registry.update(p.id, { headers: { authorization: MASK, 'x-other': MASK } });
+  // Renaming a masked key must not silently drop its value or partially update the provider.
+  assert.throws(() => registry.update(p.id, { headers: { authorization: MASK, 'x-other': MASK } }), /hidden header/);
+  assert.equal(registry.get(p.id)?.headers?.['X-Api-Key'], 'k-secret');
+  registry.update(p.id, { headers: { authorization: MASK } });
   assert.deepEqual(registry.get(p.id)!.headers, { authorization: 'Bearer top-secret' });
   assert.throws(() => registry.update(p.id, { headers: { 'bad header': 'x' } }), (e) => e instanceof HttpError && e.status === 400);
   assert.throws(() => registry.update(p.id, { headers: { 'x-a': 'line\r\nInjected: 1' } }), (e) => e instanceof HttpError && e.status === 400);

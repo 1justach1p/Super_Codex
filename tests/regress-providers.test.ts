@@ -118,7 +118,19 @@ test('proxy password: masked form restores it exactly, in updates and drafts, fo
   assert.equal(registry.get(p.id)!.proxy, real, '`$$` in the password survives');
   assert.equal(draftProvider(registry, { providerId: p.id, proxy: masked }).proxy, real);
   const elsewhere = masked.replace('proxy.example.com', 'other.example.com');
-  assert.equal(unmaskProxy(elsewhere, real), elsewhere, 'never moved to another host');
+  assert.throws(() => unmaskProxy(elsewhere, real), /password/);
+  assert.throws(() => registry.update(p.id, { name: 'changed', proxy: elsewhere }), /password/);
+  for (const proxy of [masked.replace('8080', '9090'), masked.replace('user:', 'other:'), elsewhere.replace(MASK, encodeURIComponent(MASK))]) {
+    assert.throws(() => registry.update(p.id, { proxy }), isHttp(400, /password/));
+    assert.throws(() => draftProvider(registry, { providerId: p.id, proxy }), isHttp(400, /password/));
+    assert.throws(() => registry.create({ type: 'openai-chat', copySecretsFrom: p.id, proxy }), isHttp(400, /password/));
+  }
+  assert.equal(registry.get(p.id)?.name, 'px');
+  assert.equal(registry.get(p.id)?.proxy, real);
+  const replacement = elsewhere.replace(MASK, 'new-password');
+  registry.update(p.id, { proxy: replacement });
+  assert.equal(registry.get(p.id)?.proxy, replacement);
+  assert.equal(publicProvider(p).proxy, elsewhere);
 });
 
 test('providers.json is owner-only', { skip: process.platform === 'win32' }, async () => {

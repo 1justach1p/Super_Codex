@@ -39,3 +39,14 @@ export function appVersion(): string {
     return '0.0.0';
   }
 }
+
+/** Builds from different revisions can share a package version. The web launcher
+ * stamps a content hash, not a timestamp, so a no-op rebuild is not an upgrade. */
+export function webBuildId(): string | undefined {
+  try {
+    const { sources } = JSON.parse(fs.readFileSync(path.join(WEB_DIST, '.build.json'), 'utf8'));
+    return typeof sources === 'string' ? sources : undefined;
+  } catch {
+    return undefined; // Vite development or an unstamped distribution
+  }
+}

@@ -1,7 +1,6 @@
 'use strict';
 
-// Starting, finding and stopping the Super Codex server. Shared by the Electron shell
-// (main.cjs) and the browser-window fallback (browser-app.mjs).
+// Server lifecycle shared by the command-line and desktop launchers.
 
 const { execFile, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -35,21 +34,6 @@ function readJson(file, fallback) {
   }
 }
 
-function writeJson(file, value) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 1));
-    fs.renameSync(tmp, file);
-  } catch {
-    try {
-      fs.writeFileSync(file, JSON.stringify(value, null, 1));
-    } catch {
-      /* preferences are best-effort */
-    }
-  }
-}
-
 /**
  * The data directory of a server started with `args`: its --data-dir (the last one, as the
  * server reads them), otherwise dataHome() — the same rule as server/main.ts and server/paths.ts.
@@ -63,29 +47,10 @@ function serverHome(args = []) {
   return dir ? path.resolve(expandHome(String(dir))) : dataHome();
 }
 
-function readSettings(home = dataHome()) {
-  return readJson(path.join(home, 'settings.json'), {});
-}
-
 /** Port given through SUPER_CODEX_PORT, if valid. */
 function envPort() {
   const env = Number(process.env.SUPER_CODEX_PORT);
   return Number.isInteger(env) && env > 0 && env < 65536 ? env : undefined;
-}
-
-function configuredPort(home = dataHome()) {
-  const env = envPort();
-  if (env) return env;
-  const p = Number(readSettings(home)?.lan?.port);
-  return Number.isInteger(p) && p > 0 && p < 65536 ? p : 4680;
-}
-
-/** How far the server moves up from its port when that one is taken (server/main.ts: `want + 30`). */
-const PORT_SPAN = 30;
-
-/** Resolves to the server's status object when a Super Codex server answers on `port`. */
-function probe(port, timeoutMs = 900) {
-  return probeUrl(`http://127.0.0.1:${port}`, timeoutMs);
 }
 
 /** Resolves to the server's status object when a Super Codex server answers at `base` (scheme://host:port). */
@@ -138,15 +103,6 @@ function probeUrl(base, timeoutMs = 900) {
     req.on('timeout', () => finish(null));
     req.on('error', () => finish(null));
   });
-}
-
-/** The lowest port in [from, from + count) where a Super Codex server answers, all asked at once. */
-async function scanPorts(from, count = PORT_SPAN, timeoutMs = 900) {
-  // In parallel: on Windows a refused connection to this computer takes about as long as the timeout.
-  const ports = [];
-  for (let p = from; p < from + count && p < 65536; p++) ports.push(p);
-  const hits = await Promise.all(ports.map((p) => probe(p, timeoutMs).then((j) => (j ? p : 0))));
-  return hits.find(Boolean);
 }
 
 function pidAlive(pid) {
@@ -220,7 +176,7 @@ function which(cmd) {
   return undefined;
 }
 
-/** Asynchronous: the desktop shell's main process must not stall while a Node starts up. */
+/** Check each candidate without blocking the launcher. */
 function nodeVersion(file) {
   return new Promise((resolve) => {
     try {
@@ -237,26 +193,20 @@ function runsBuild(version) {
 }
 
 /**
- * The Node binary that will run the server: SUPER_CODEX_NODE, then `node` on PATH, then
- * (inside Electron) Electron's own Node. `accept` says which versions will do: by default
- * those that run the TypeScript sources, for the built server any Node 22.
+ * Prefer the configured Node binary, then the current process, then PATH.
  */
 async function findNode(accept = runsTypeScript, versions = new Map()) {
   const tried = [];
   const candidates = [];
   if (process.env.SUPER_CODEX_NODE) candidates.push(process.env.SUPER_CODEX_NODE);
-  // Outside Electron we are already running in a suitable Node.
-  if (!process.versions.electron) candidates.push(process.execPath);
+  candidates.push(process.execPath);
   const onPath = which('node');
   if (onPath && !/\.cmd$/i.test(onPath)) candidates.push(onPath);
   for (const file of candidates) {
-    if (!versions.has(file)) versions.set(file, file === process.execPath && !process.versions.electron ? process.versions.node : await nodeVersion(file));
+    if (!versions.has(file)) versions.set(file, file === process.execPath ? process.versions.node : await nodeVersion(file));
     const v = versions.get(file);
     tried.push(`${file} (${v ?? 'not runnable'})`);
     if (v && accept(v)) return { file, version: v, env: {}, tried };
-  }
-  if (process.versions.electron && accept(process.versions.node)) {
-    return { file: process.execPath, version: process.versions.node, env: { ELECTRON_RUN_AS_NODE: '1' }, tried };
   }
   return { file: undefined, version: undefined, env: {}, tried };
 }
@@ -303,11 +253,6 @@ async function ensureServer(opts = {}) {
   // it (both would write the same files, and the last write wins).
   const running = await runningServer(home);
   if (running) return external(running.url, running.port, running.pid);
-  // A server that does not write server.json (an older version): the server moves up to the
-  // next free port when its own is taken, so look as far as it goes.
-  const want = configuredPort(home);
-  const found = await scanPorts(want);
-  if (found) return external(`http://127.0.0.1:${found}`, found);
 
   const { node, entry } = await serverCommand();
   if (!node.file) {
@@ -316,7 +261,7 @@ async function ensureServer(opts = {}) {
     throw e;
   }
 
-  const logDir = path.join(dataHome(), 'logs');
+  const logDir = path.join(home, 'logs');
   fs.mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, 'server.log');
   rotateLog(logFile);
@@ -345,11 +290,8 @@ async function ensureServer(opts = {}) {
   writeLog(`\n===== ${new Date().toISOString()}  starting server with ${node.file} (Node ${node.version}), ${entry.built ? 'built' : 'from sources'}${entry.note ? ` — ${entry.note}` : ''} =====\n`);
 
   const env = { ...process.env, ...node.env, SUPER_CODEX_EXIT_ON_STDIN_CLOSE: '1' };
-  // Electron's own switches must not leak into a plain Node process.
-  if (!node.env.ELECTRON_RUN_AS_NODE) delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ELECTRON_NO_ATTACH_CONSOLE;
 
-  const args = [entry.file, ...(opts.args || [])];
+  const args = [entry.file, ...(opts.args || []), '--data-dir', home];
   // The server itself does not read SUPER_CODEX_PORT; hand it over explicitly.
   if (envPort() && !args.some((a) => a === '--port' || a === '-p' || a.startsWith('--port='))) args.push('--port', String(envPort()));
   const child = spawn(node.file, args, { cwd: ROOT, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -366,7 +308,6 @@ async function ensureServer(opts = {}) {
   };
 
   const ready = new Promise((resolve, reject) => {
-    let buf = '';
     let done = false;
     const finish = (fn, v) => {
       if (done) return;
@@ -376,22 +317,22 @@ async function ensureServer(opts = {}) {
       fn(v);
     };
     const timer = setTimeout(() => finish(reject, Object.assign(new Error('The server did not become ready within 45 seconds.'), { code: 'TIMEOUT' })), 45_000);
-    // Belt and braces: besides reading the banner, look for this very process in server.json
-    // (not just any server on the expected ports: that could be another one).
+    // Wait for our own server to publish the actual scheme, host and bound port.
+    // A banner alone cannot distinguish TLS, IPv6 and a specific bind address.
+    let checking = false;
     const poll = setInterval(async () => {
+      if (checking) return;
       const info = readJson(path.join(home, 'server.json'), null);
-      if (info && info.pid === child.pid && Number.isInteger(info.port) && (await probeUrl(localUrl(info), 500))) finish(resolve, info.port);
-    }, 700);
+      if (info?.pid !== child.pid || !Number.isInteger(info.port)) return;
+      checking = true;
+      const url = localUrl(info);
+      if (await probeUrl(url, 750)) finish(resolve, { url, port: info.port });
+      checking = false;
+    }, 150);
     // Decoded as a stream: a character split between two chunks must not turn into two broken ones.
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (s) => {
-      keep(s);
-      buf = (buf + s).slice(-4000);
-      // Up to the end of the line, so that a chunk ending inside the number is not read as a port.
-      const m = /This computer:\s+https?:\/\/localhost:(\d+)\s/.exec(buf);
-      if (m) finish(resolve, Number(m[1]));
-    });
+    child.stdout.on('data', keep);
     child.stderr.on('data', (s) => keep(s));
     child.on('error', (e) => {
       keep(`\n[spawn error] ${e.message}\n`);
@@ -435,9 +376,9 @@ async function ensureServer(opts = {}) {
       }
     });
 
-  let port;
+  let address;
   try {
-    port = await ready;
+    address = await ready;
   } catch (e) {
     e.logTail = tail;
     e.logFile = logFile;
@@ -454,8 +395,7 @@ async function ensureServer(opts = {}) {
     throw e;
   }
   return {
-    url: `http://127.0.0.1:${port}`,
-    port,
+    ...address,
     pid: child.pid,
     owned: true,
     stop,
@@ -477,4 +417,4 @@ async function ensureServer(opts = {}) {
 /** The server's exit code when another one already holds its data directory (server/main.ts). */
 const ALREADY_RUNNING = 3;
 
-module.exports = { ROOT, IS_WIN, ALREADY_RUNNING, PORT_SPAN, dataHome, serverHome, readJson, writeJson, readSettings, configuredPort, envPort, probe, probeUrl, scanPorts, runningServer, findNode, serverCommand, runsTypeScript, runsBuild, versionAtLeast, which, ensureServer };
+module.exports = { ROOT, IS_WIN, ALREADY_RUNNING, dataHome, serverHome, readJson, envPort, probeUrl, runningServer, findNode, serverCommand, runsTypeScript, runsBuild, versionAtLeast, which, ensureServer };

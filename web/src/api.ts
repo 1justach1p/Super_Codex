@@ -42,6 +42,10 @@ export class ApiError extends Error {
 export type SendMode = 'steer' | 'queue';
 
 export interface RequestOptions {
+  /** Inspect successful responses (e.g. a host's new address) after consuming the body. */
+  onResponse?: (res: Response) => void;
+  /** Return successful exports verbatim. Errors still use the API's JSON envelope. */
+  responseType?: 'text';
   /** Cancels the request; it then fails with `ApiError(0, 'ABORTED')`. */
   signal?: AbortSignal;
   /** Gives up after this long; it then fails with `ApiError(0, 'TIMEOUT')`. */
@@ -79,7 +83,8 @@ async function request<T>(method: string, url: string, body?: unknown, raw?: { b
       throw failed();
     }
     let data: any = undefined;
-    if (text) {
+    if (res.ok && opts.responseType === 'text') data = text;
+    else if (text) {
       try {
         data = JSON.parse(text);
       } catch {
@@ -87,6 +92,7 @@ async function request<T>(method: string, url: string, body?: unknown, raw?: { b
       }
     }
     if (!res.ok) throw new ApiError(res.status, data?.error ?? res.statusText, data?.code);
+    opts.onResponse?.(res);
     return data as T;
   } finally {
     clearTimeout(timer);
@@ -145,11 +151,11 @@ export interface FileContent {
 
 export const api = {
   authStatus: () => get<{ authorized: boolean; local: boolean; device?: string; version: string; hostname: string }>('/api/auth/status'),
-  pair: (input: { code?: string; token?: string; name?: string }) => post<{ ok: true }>('/api/auth/pair', input),
+  pair: (input: { code?: string; token?: string; name?: string }) => post<{ ok: true }>('/api/auth/pair', input, { timeoutMs: 15_000 }),
   logout: () => post('/api/auth/logout'),
   bootstrap: () => get<Bootstrap>('/api/bootstrap'),
   subscribe: (clientId: string, threadIds: ID[]) => post('/api/events/subscribe', { clientId, threadIds }),
-  updateSettings: (p: Partial<Settings>) => patch<Settings>('/api/settings', p),
+  updateSettings: (p: Partial<Settings>, opts?: RequestOptions) => patch<Settings>('/api/settings', p, opts),
 
   createWorkspace: (path: string, opts: { name?: string; create?: boolean } = {}) => post<Workspace>('/api/workspaces', { path, ...opts }),
   updateWorkspace: (id: ID, p: Partial<Workspace>) => patch<Workspace>(`/api/workspaces/${id}`, p),
@@ -212,7 +218,7 @@ export const api = {
   gitDiff: (ws: ID, path: string, staged = false, from?: string) => get<{ diff: string }>(`/api/ws/${ws}/git/diff${q({ path, staged: staged ? 1 : undefined, from })}`),
   gitCommit: (ws: ID, message: string, opts: { files?: string[]; push?: boolean } = {}) => post<{ hash: string; pushed: boolean; output: string }>(`/api/ws/${ws}/git/commit`, { message, ...opts }),
   gitInit: (ws: ID) => post(`/api/ws/${ws}/git/init`),
-  gitDiscard: (ws: ID, path: string) => post(`/api/ws/${ws}/git/discard`, { path }),
+  gitDiscard: (ws: ID, path: string, status?: string) => post(`/api/ws/${ws}/git/discard`, { path, status }),
   gitMessage: (ws: ID, model?: ModelRef | null, files?: string[]) => post<{ message: string }>(`/api/ws/${ws}/git/message`, { model, files }),
 
   officialAccounts: () => get<OfficialAccountStatus>('/api/provider-accounts'),

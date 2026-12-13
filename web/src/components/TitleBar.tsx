@@ -9,40 +9,7 @@ import { Dropdown, IconButton, MenuList, ModelGlyph, Popover } from '../ui.tsx';
 import type { MenuEntry } from '../ui.tsx';
 import { cx, familyOf } from '../util.ts';
 import { sessionMenu } from './Sidebar.tsx';
-import { WorktreeChip, worktreeMenu } from './Worktree.tsx';
-
-/** macOS-style window buttons, drawn by the page inside the frameless desktop window. */
-export function TrafficLights() {
-  const t = useT();
-  const controls = useStore((s) => s.settings?.desktop?.controls ?? 'mac');
-  const [max, setMax] = useState(false);
-  const d = window.scDesktop;
-  useEffect(() => {
-    if (!d) return;
-    void d.isMaximized().then(setMax);
-    return d.onMaximizeChange(setMax);
-  }, [d]);
-  if (!d || controls !== 'mac') return null;
-  return (
-    <div className="traffic no-drag" data-max={max}>
-      <button type="button" className="tl close" aria-label={t('window.close')} onClick={() => d.close()}>
-        <svg viewBox="0 0 12 12">
-          <path d="M3.5 3.5l5 5M8.5 3.5l-5 5" />
-        </svg>
-      </button>
-      <button type="button" className="tl min" aria-label={t('window.minimize')} onClick={() => d.minimize()}>
-        <svg viewBox="0 0 12 12">
-          <path d="M2.8 6h6.4" />
-        </svg>
-      </button>
-      <button type="button" className="tl max" aria-label={t(max ? 'window.restore' : 'window.maximize')} onClick={() => d.toggleMaximize()}>
-        <svg viewBox="0 0 12 12">
-          <path d="M3.4 8.6V4.6l4 4zM8.6 3.4v4l-4-4z" className="fill" />
-        </svg>
-      </button>
-    </div>
-  );
-}
+import { worktreeMenu } from './Worktree.tsx';
 
 /** Tabs closed in this session, most recent first: their conversations are kept and can come back. */
 function closedTabs(session: Session): Thread[] {
@@ -100,7 +67,7 @@ function CommitButton({ workspace, git }: { workspace: Workspace; git?: GitStatu
   const items: MenuEntry[] = isRepo
     ? [
         { label: t('git.commit'), icon: GitCommitHorizontal, onClick: commit },
-        { label: t('git.commitPush'), icon: Upload, onClick: commit },
+        { label: t('git.commitPush'), icon: Upload, onClick: () => actions.modal({ type: 'commit', workspaceId: workspace.id, push: true }) },
         { type: 'sep' },
         { label: t('git.viewChanges'), icon: FileDiff, onClick: () => actions.togglePanel(true, 'changes') },
         ...(git?.branch ? [{ type: 'label', label: `${t('git.branch')}: ${git.branch}` } as MenuEntry] : []),
@@ -116,7 +83,7 @@ function CommitButton({ workspace, git }: { workspace: Workspace; git?: GitStatu
         },
       ];
   return (
-    <div ref={ref} className={cx('commit-btn no-drag', open && 'open')}>
+    <div ref={ref} className={cx('commit-btn', open && 'open')}>
       <button type="button" className="commit-main" onClick={isRepo ? commit : () => setOpen(true)} title={isRepo ? (git?.branch ?? t('git.commit')) : t('git.noRepo')}>
         <GitCommitHorizontal size={14} strokeWidth={1.8} />
         <span>{t('git.commit')}</span>
@@ -136,22 +103,19 @@ export function TitleBar({ session, workspace, git }: { session: Session; worksp
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const panelOpen = useStore((s) => s.panelOpen);
   return (
-    <header className="titlebar drag">
+    <header className="titlebar">
       {!sidebarOpen ? (
         <>
-          <TrafficLights />
-          <IconButton icon={PanelLeft} iconSize={14} label={t('nav.toggleSidebar')} className="no-drag" onClick={() => actions.toggleSidebar(true)} />
+          <IconButton icon={PanelLeft} iconSize={14} label={t('nav.toggleSidebar')} onClick={() => actions.toggleSidebar(true)} />
         </>
       ) : null}
       <div className="titlebar-title ellipsis">{session.title || t('session.untitled')}</div>
-      <div className="titlebar-ws ellipsis">{workspace.name}</div>
-      <WorktreeChip session={session} workspace={workspace} />
       <Dropdown items={sessionMenu(session, t)} placement="bottom-start" width={200}>
-        {({ ref, toggle, open }) => <IconButton btnRef={ref} icon={Ellipsis} iconSize={14} label={t('session.menu')} active={open} className="no-drag" onClick={toggle} />}
+        {({ ref, toggle, open }) => <IconButton btnRef={ref} icon={Ellipsis} iconSize={14} label={t('session.menu')} active={open} onClick={toggle} />}
       </Dropdown>
       <span className="grow" />
       {session.kind !== 'chat' ? <CommitButton workspace={workspace} git={git} /> : null}
-      {!panelOpen && session.kind !== 'chat' ? <IconButton icon={PanelRight} iconSize={14} label={t('nav.togglePanel')} className="no-drag" onClick={() => actions.togglePanel(true)} /> : null}
+      {!panelOpen && session.kind !== 'chat' ? <IconButton icon={PanelRight} iconSize={14} label={t('nav.togglePanel')} onClick={() => actions.togglePanel(true)} /> : null}
     </header>
   );
 }
@@ -245,7 +209,7 @@ export function MobileHeader({ session, workspace, active }: { session: Session;
   const count = open.length;
   const local = useStore((s) => s.local);
   const git = useStore((s) => s.git[workspace.id]);
-  // Local / Worktree, as the desktop header's chip offers it.
+  // Local / Worktree, as offered beneath the composer.
   const where: MenuEntry[] = session.kind !== 'chat' && (workspace.worktree || git?.isRepo) ? [{ type: 'sep' }, ...worktreeMenu(session, workspace, t, { isRepo: true, local })] : [];
   return (
     <header className="mobile-head">

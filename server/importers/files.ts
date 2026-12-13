@@ -5,6 +5,8 @@
 // (OpenAI or Anthropic shaped), and the session files of Gemini CLI, Qwen Code, Kimi Code, dsh,
 // Pi and Copilot CLI.
 
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { ConvBuilder } from './builder.ts';
 import { describeGeneric } from './describe.ts';
@@ -18,6 +20,7 @@ import { parseKimiLines } from './sources/kimi.ts';
 import { parsePiLines } from './sources/pi.ts';
 import { HttpError } from '../util.ts';
 import type { ParsedConversation } from './types.ts';
+import { unpackUpload } from './upload.ts';
 import { DecompressedTooLargeError, MAX_DECOMPRESSED, hashText, isZstd, parseArgs, parseJson, str, toMs, zstdDecompressAll } from './util.ts';
 
 export interface UploadedConversation {
@@ -185,38 +188,39 @@ function fromJson(value: any, raw: string): UploadedConversation[] | null {
   return null;
 }
 
-function fromJsonl(lines: string[], raw: string, name: string): UploadedConversation[] | null {
+function fromJsonl(lines: string[], raw: string, name: string, stream?: () => AsyncIterable<string>): UploadedConversation[] | null {
   const head = lines.slice(0, 200).map((l) => parseJson<any>(l)).filter((o) => o && typeof o === 'object');
   if (!head.length) return null;
   const types = new Set(head.map((o) => String(o.type ?? '')));
   const stem = path.basename(name).replace(/\.(jsonl|json|zst|zstd)$/gi, '').replace(/\.jsonl$/i, '');
-  const lazy = <T>(fn: () => Promise<T>) => fn;
+  const read = stream ?? (() => arrayLines(lines));
   if (types.has('session_meta') || types.has('response_item') || (types.has('event_msg') && types.has('turn_context'))) {
     const id = head.find((o) => o.type === 'session_meta')?.payload?.id ?? hashText(raw.slice(0, 100_000));
-    return [one('codex', String(id), lazy(async () => parseCodexLines(arrayLines(lines))), 'Codex')];
+    return [one('codex', String(id), () => parseCodexLines(read()), 'Codex')];
   }
   // Qwen Code records look alike but carry Gemini `parts` instead of `content`.
   if (head.some((o) => (o.type === 'user' || o.type === 'assistant') && o.message && typeof o.sessionId === 'string' && !Array.isArray(o.message.parts))) {
     const id = head.find((o) => typeof o.sessionId === 'string')?.sessionId ?? stem;
-    return [one('claude-code', String(id), lazy(async () => parseClaudeLines(arrayLines(lines))), 'Claude Code')];
+    return [one('claude-code', String(id), () => parseClaudeLines(read()), 'Claude Code')];
   }
   if (types.has('agent.message.appended') || types.has('context.append_message') || (types.has('metadata') && head.some((o) => typeof o.protocol_version === 'string'))) {
-    return [one('kimi-code', hashText(raw.slice(0, 100_000)), lazy(async () => parseKimiLines(arrayLines(lines))), 'Kimi Code')];
+    return [one('kimi-code', hashText(raw.slice(0, 100_000)), () => parseKimiLines(read()), 'Kimi Code')];
   }
   if (head[0]?.type === 'session' && (types.has('user/message') || types.has('assistant/message') || types.has('turn/start'))) {
-    return [one('dsh', String(head[0].id ?? hashText(raw.slice(0, 100_000))), lazy(async () => parseDshLines(arrayLines(lines))), 'DeepSeek Harness')];
+    return [one('dsh', String(head[0].id ?? hashText(raw.slice(0, 100_000))), () => parseDshLines(read()), 'DeepSeek Harness')];
   }
   if (head[0]?.type === 'session' && types.has('message')) {
-    return [one('pi', String(head[0].id ?? hashText(raw.slice(0, 100_000))), lazy(async () => parsePiLines(arrayLines(lines))), 'Pi')];
+    return [one('pi', String(head[0].id ?? hashText(raw.slice(0, 100_000))), () => parsePiLines(read()), 'Pi')];
   }
   if (types.has('session.start') || types.has('user.message') || types.has('assistant.message')) {
     const id = head.find((o) => o.type === 'session.start')?.data?.sessionId ?? hashText(raw.slice(0, 100_000));
-    return [one('copilot-cli', String(id), lazy(async () => parseCopilotLines(arrayLines(lines))), 'Copilot CLI')];
+    return [one('copilot-cli', String(id), () => parseCopilotLines(read()), 'Copilot CLI')];
   }
   if (head.some((o) => (o.type === 'user' || o.type === 'assistant') && Array.isArray(o.message?.parts))) {
     const id = head.find((o) => typeof o.sessionId === 'string')?.sessionId ?? hashText(raw.slice(0, 100_000));
-    return [one('qwen-code', String(id), lazy(async () => parseQwenRecords(arrayLines(lines))), 'Qwen Code')];
+    return [one('qwen-code', String(id), () => parseQwenRecords(read()), 'Qwen Code')];
   }
+  if (stream) return null; // the remaining formats need the entire document, not just the sample
   if (head.some((o) => o.$set || typeof o.$rewindTo === 'string') || (typeof head[0]?.sessionId === 'string' && head.slice(1).some((o) => o.type === 'user' || o.type === 'gemini'))) {
     const doc = geminiDocument(raw);
     if (doc) return [one('gemini-cli', String(doc.sessionId ?? hashText(raw.slice(0, 100_000))), async () => parseGeminiDocument(doc, undefined, 'gemini-cli'), 'Gemini CLI')];
@@ -226,12 +230,10 @@ function fromJsonl(lines: string[], raw: string, name: string): UploadedConversa
 }
 
 /** UTF-8 text, or UTF-16 (BOM, or JSON starting with an ASCII character), as Windows tools often save it. */
-function decodeText(buf: Buffer): string {
+function encoding(buf: Buffer): string {
   const le = (buf[0] === 0xff && buf[1] === 0xfe) || (buf.length >= 2 && buf[1] === 0 && (buf[0] === 0x7b || buf[0] === 0x5b));
   const be = (buf[0] === 0xfe && buf[1] === 0xff) || (buf.length >= 2 && buf[0] === 0 && (buf[1] === 0x7b || buf[1] === 0x5b));
-  if (le) return buf.subarray(0, buf.length & ~1).toString('utf16le');
-  if (be) return Buffer.from(buf.subarray(0, buf.length & ~1)).swap16().toString('utf16le');
-  return buf.toString('utf8');
+  return le ? 'utf-16le' : be ? 'utf-16be' : 'utf-8';
 }
 
 /** Recognise an uploaded file; `null` when it is not a conversation log or export. */
@@ -245,8 +247,10 @@ export async function parseUpload(name: string, input: Buffer, maxDecompressed =
       return null;
     }
   }
-  let text = decodeText(buf);
-  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  return parseText(name, new TextDecoder(encoding(buf)).decode(buf));
+}
+
+function parseText(name: string, text: string): UploadedConversation[] | null {
   const trimmed = text.trimStart();
   if (!trimmed) return null;
   if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
@@ -259,4 +263,107 @@ export async function parseUpload(name: string, input: Buffer, maxDecompressed =
   const lines = text.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim());
   if (!lines.length || !lines[0].trimStart().startsWith('{')) return null;
   return fromJsonl(lines, text, name);
+}
+
+// A single JSON document (or record) is still parsed by JSON.parse. Larger exports and
+// logs need not fit in a single string, nor can they fill the worker with queued results.
+const MAX_DOCUMENT = 32 * 1024 * 1024;
+const tooLarge = () => new HttpError(413, 'A single conversation or record is too large. Split it into smaller files.');
+const unknownFormat = () => new HttpError(400, 'This file is not a conversation log or export this importer understands.');
+
+async function* textChunks(file: string): AsyncGenerator<string> {
+  let decoder: TextDecoder | undefined;
+  for await (const chunk of fs.createReadStream(file)) {
+    decoder ??= new TextDecoder(encoding(chunk));
+    yield decoder.decode(chunk, { stream: true });
+  }
+  if (decoder) yield decoder.decode();
+}
+
+async function* logLines(file: string): AsyncGenerator<string> {
+  let rest = '';
+  for await (const chunk of textChunks(file)) {
+    const lines = chunk.split('\n');
+    lines[0] = rest + lines[0];
+    rest = lines.pop()!;
+    if (rest.length > MAX_DOCUMENT) throw tooLarge();
+    for (const line of lines) if (line.trim()) yield line.replace(/\r$/, '');
+  }
+  if (rest.trim()) yield rest;
+}
+
+/** Split a ChatGPT/Claude.ai export at top-level object boundaries only. JSON.parse still
+ * validates each record. Quotes, backslashes and UTF-8 sequences may span read boundaries. */
+async function* exportArray(file: string, prefix: string, wrapped: boolean): AsyncGenerator<UploadedConversation> {
+  let skip = prefix.length;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  let record = '';
+  let expect: 'first' | 'object' | 'separator' | 'brace' | 'end' = 'first';
+  for await (const chunk of textChunks(file)) {
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      if (skip) { skip--; continue; }
+      const ch = chunk[i];
+      if (!depth) {
+        if (/\s/.test(ch)) continue;
+        if ((expect === 'first' || expect === 'object') && ch === '{') {
+          depth = 1;
+          start = i;
+        } else if (expect === 'separator' && ch === ',') expect = 'object';
+        else if ((expect === 'first' || expect === 'separator') && ch === ']') expect = wrapped ? 'brace' : 'end';
+        else if (expect === 'brace' && ch === '}') expect = 'end';
+        else throw unknownFormat();
+      } else if (escaped) escaped = false;
+      else if (quoted && ch === '\\') escaped = true;
+      else if (ch === '"') quoted = !quoted;
+      else if (!quoted && ch === '{') depth++;
+      else if (!quoted && ch === '}' && --depth === 0) {
+        record += chunk.slice(start, i + 1);
+        if (record.length > MAX_DOCUMENT) throw tooLarge();
+        const obj = parseJson<any>(record);
+        if (isMessage(obj)) throw tooLarge(); // not a batch: these messages belong to a single document
+        const item = fromJson([obj], record)?.[0];
+        if (!item) throw unknownFormat();
+        yield item;
+        record = '';
+        expect = 'separator';
+      }
+    }
+    if (depth) record += chunk.slice(start);
+    if (record.length > MAX_DOCUMENT) throw tooLarge();
+  }
+  if (expect !== 'end') throw unknownFormat();
+}
+
+/** File-backed entry point called by import-worker only. */
+export async function* parseUploadFile(name: string, input: string): AsyncGenerator<UploadedConversation> {
+  const file = await unpackUpload(input);
+  const size = (await fsp.stat(file)).size;
+  if (size > 1024 * 1024) {
+    let sample = '';
+    for await (const s of textChunks(file)) {
+      sample += s;
+      if (sample.length >= 256 * 1024) break;
+    }
+    const array = /^\s*(\{\s*"conversations"\s*:\s*)?\[/.exec(sample);
+    if (array && (size > MAX_DOCUMENT || /"(?:mapping|chat_messages)"\s*:/.test(sample))) {
+      yield* exportArray(file, array[0], !!array[1]);
+      return;
+    }
+    if (!array && sample.trimStart().startsWith('{')) {
+      const lines = sample.slice(0, sample.lastIndexOf('\n') + 1).split('\n').filter((s) => s.trim());
+      const log = fromJsonl(lines, sample, name, () => logLines(file));
+      if (log) {
+        yield* log;
+        return;
+      }
+    }
+  }
+  if (size > MAX_DOCUMENT) throw tooLarge();
+  const bytes = await fsp.readFile(file);
+  const parsed = parseText(name, new TextDecoder(encoding(bytes)).decode(bytes));
+  if (!parsed) throw unknownFormat();
+  yield* parsed;
 }

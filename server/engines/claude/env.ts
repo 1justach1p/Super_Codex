@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Provider, Settings } from '../../../shared/types.ts';
 import { appVersion } from '../../paths.ts';
-import { childEnv } from '../proc.ts';
+import { childEnv, providerProxyEnv } from '../proc.ts';
 
 /**
  * Variables that redirect Claude Code to another endpoint, account or model. They are removed
@@ -35,7 +35,7 @@ const OFFICIAL_LOGIN_VARS: RegExp[] = [/^CLAUDE_CODE_OAUTH_TOKEN$/];
  * mode switches — must not leak into the Claude Code processes we start. The user's own Git Bash
  * location stays: on Windows Claude Code cannot start without it.
  */
-const HOST_SESSION_VARS: RegExp[] = [/^CLAUDECODE$/, /^CLAUDE_CODE_(?!GIT_BASH_PATH$)/, /^CLAUDE_AGENT_SDK_/, /^CLAUDE_PID$/, /^CLAUDE_EFFORT$/, /^CLAUDE_PREVIEW_/];
+const HOST_SESSION_VARS: RegExp[] = [/^CLAUDECODE$/, /^CLAUDE_CODE_(?!(?:GIT_BASH_PATH|OAUTH_TOKEN)$)/, /^CLAUDE_AGENT_SDK_/, /^CLAUDE_PID$/, /^CLAUDE_EFFORT$/, /^CLAUDE_PREVIEW_/];
 
 export function isOfficial(provider: Pick<Provider, 'type'>): boolean {
   return provider.type === 'claude-code';
@@ -75,8 +75,16 @@ export function claudeEnv(settings: Settings, provider?: Provider, modelId?: str
     extra.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
     for (const [k, v] of Object.entries(provider.env ?? {})) {
       // Secrets live on the provider itself, never in `env` (which the UI can display).
-      if (/^ANTHROPIC_(AUTH_TOKEN|API_KEY|BASE_URL)$/.test(k) || typeof v !== 'string' || !v) continue;
+      if (/^(?:ANTHROPIC_(AUTH_TOKEN|API_KEY|BASE_URL)|CLAUDE_CODE_OAUTH_TOKEN)$/i.test(k) || typeof v !== 'string' || !v) continue;
       extra[k] = v;
+    }
+    Object.assign(extra, providerProxyEnv(provider.proxy));
+    const headers = Object.entries(provider.headers ?? {});
+    if (headers.length) {
+      const names = new Set(headers.map(([k]) => k.toLowerCase()));
+      const inherited = provider.options?.inheritEnv === 'on' ? process.env.ANTHROPIC_CUSTOM_HEADERS : undefined;
+      const keep = (extra.ANTHROPIC_CUSTOM_HEADERS ?? inherited ?? '').split(/\r?\n/).filter((line) => line && !names.has(line.split(':', 1)[0].trim().toLowerCase()));
+      extra.ANTHROPIC_CUSTOM_HEADERS = [...keep, ...headers.map(([k, v]) => `${k}: ${v}`)].join('\n');
     }
     // The model picked in the UI (also passed as --model) wins over a configured default.
     if (modelId && modelId !== 'default') extra.ANTHROPIC_MODEL = modelId;

@@ -160,7 +160,7 @@ function applyReasoning(body: Record<string, unknown>, d: ResolvedChatDialect, i
     if (values === 'any') body.reasoning_effort = effort;
     else if (values?.length) body.reasoning_effort = mapEffort(effort, values);
   } else if (off) {
-    const v = d.offEffort?.(id);
+    const v = d.offEffort?.(id) ?? (/^gpt[-.]/i.test(id) ? 'none' : null);
     if (v) body.reasoning_effort = v;
   }
 }
@@ -340,7 +340,11 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
   let text = '';
   let reasoning = '';
   let encrypted = '';
-  const calls: { id: string; name: string; args: string; started: boolean }[] = [];
+  type Call = { id: string; name: string; args: string; started: boolean; hasWireId?: boolean };
+  const calls: Call[] = [];
+  const byId = new Map<string, Call>();
+  const byIndex = new Map<number, Call[]>();
+  const wireIndex = (tc: { index?: number }): number => Number.isSafeInteger(tc.index) ? tc.index! : -1;
   let finish: string | undefined;
   let sawDone = false;
   let sawChunk = false;
@@ -379,9 +383,10 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
     if (text) yield { type: 'text', text };
     for (const tc of m.tool_calls ?? []) {
       const args = argsText(tc.function?.arguments);
-      calls.push({ id: tc.id, name: tc.function?.name ?? '', args, started: true });
-      yield { type: 'tool_start', id: tc.id, name: tc.function?.name ?? '' };
-      yield { type: 'tool_args', id: tc.id, delta: args };
+      const id = tc.id || `call_${Date.now().toString(36)}_${calls.length}`;
+      calls.push({ id, name: tc.function?.name ?? '', args, started: true });
+      yield { type: 'tool_start', id, name: tc.function?.name ?? '' };
+      yield { type: 'tool_args', id, delta: args };
     }
     finish = j.choices?.[0]?.finish_reason;
     if (j.usage) usageEvent = usageFrom(j.usage);
@@ -428,27 +433,56 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
           yield { type: 'text', text: split.text };
         }
       }
-      for (const tc of d.tool_calls ?? []) {
-        const idx = typeof tc.index === 'number' ? tc.index : calls.length - (tc.id ? 0 : 1);
-        let call = calls[idx];
-        if (!call) {
-          call = { id: tc.id || `call_${Date.now().toString(36)}_${idx}`, name: '', args: '', started: false };
-          calls[idx] = call;
+      if (choice.finish_reason && !['length', 'sensitive', 'content_filter'].includes(finish ?? '')) finish = choice.finish_reason;
+      if (!d.tool_calls?.length) continue;
+      // Some relays number every parallel call zero. An id wins even before the name
+      // arrives. For id-less continuations use the same position within a repeated index.
+      const positions = new Map<number, number>();
+      const counts = new Map<number, number>();
+      for (const tc of d.tool_calls) {
+        const wire = wireIndex(tc);
+        counts.set(wire, (counts.get(wire) ?? 0) + 1);
+      }
+      for (const tc of d.tool_calls) {
+        const wire = wireIndex(tc);
+        const group = byIndex.get(wire) ?? [];
+        const pos = positions.get(wire) ?? 0;
+        positions.set(wire, pos + 1);
+        let call = tc.id ? byId.get(tc.id) : group[pos];
+        if (!tc.id && wire === -1 && !group.length && calls.length && !tc.function?.name) {
+          if (calls.length !== 1) throw new ProviderError('STREAM', 'Tool arguments arrived without an index or id.');
+          call = calls[0];
         }
-        if (tc.id && !call.started) call.id = tc.id;
-        if (tc.function?.name) call.name += tc.function.name;
+        if (tc.id && !call && group[pos] && !group[pos].hasWireId && !group[pos].started) call = group[pos];
+        if (!tc.id && group.length > 1 && counts.get(wire) !== group.length) {
+          // Sequential reuse is unambiguous only after the earlier calls are complete.
+          const pending = group.filter((c) => !c.args.trim() || !parseArgs(c.args).ok);
+          if (counts.get(wire) !== 1 || pending.length !== 1) throw new ProviderError('STREAM', 'Ambiguous parallel tool call arguments.');
+          call = pending[0];
+        }
+        if (!call) {
+          call = { id: tc.id || `call_${Date.now().toString(36)}_${calls.length}`, name: '', args: '', started: false };
+          calls.push(call);
+          group.push(call);
+          byIndex.set(wire, group);
+        }
+        if (tc.id) {
+          call.id = tc.id;
+          call.hasWireId = true;
+          byId.set(tc.id, call);
+        }
+        if (tc.function?.name && tc.function.name !== call.name) call.name += tc.function.name;
         if (!call.started && call.name) {
           call.started = true;
           yield { type: 'tool_start', id: call.id, name: call.name };
           if (call.args) yield { type: 'tool_args', id: call.id, delta: call.args };
         }
-        const a = tc.function?.arguments;
-        if (typeof a === 'string' && a) {
+        const a = argsText(tc.function?.arguments);
+        if (a) {
           call.args += a;
           if (call.started) yield { type: 'tool_args', id: call.id, delta: a };
         }
       }
-      if (choice.finish_reason) finish = choice.finish_reason;
     }
     const tail = splitter.flush();
     if (tail.reasoning) {
@@ -464,7 +498,6 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
   if (!sawDone && !sawChunk) throw new ProviderError('STREAM', 'The response stream ended before the model produced anything.');
   // Neither `[DONE]` nor a finish reason: the connection was closed in the middle of the answer.
   if (!sawDone && !finish) throw new ProviderError('STREAM', 'The response stream ended before the model finished its answer.');
-  const live = calls.filter(Boolean);
   // Zhipu ends a response its moderation blocked with `sensitive`, and one that outgrew the
   // context window with `model_context_window_exceeded`.
   if (finish === 'sensitive') finish = 'content_filter';
@@ -480,12 +513,12 @@ async function* parse(res: Response, req: ModelRequest): AsyncGenerator<StreamEv
   const parts: AssistantPart[] = [];
   if (reasoning || encrypted) parts.push({ t: 'reasoning', text: reasoning, ...(encrypted ? { data: { encrypted_content: encrypted } } : {}) });
   if (text) parts.push({ t: 'text', text });
-  for (const c of live) {
+  for (const c of calls) {
     if (!c.started) yield { type: 'tool_start', id: c.id, name: c.name };
     parts.push({ t: 'tool_call', id: c.id, name: c.name, args: parseArgs(c.args).args, input: c.args });
   }
   if (usageEvent) yield usageEvent;
-  const stop: StopReason = live.length ? 'tool_calls' : finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'filtered' : 'end';
+  const stop: StopReason = finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'filtered' : calls.length ? 'tool_calls' : 'end';
   yield { type: 'done', stop, message: { role: 'assistant', parts, origin: { protocol: 'openai-chat', providerId: req.provider.id, model: req.model.id } } };
 }
 

@@ -1,8 +1,9 @@
 import type { ID, Item, Thread, Workspace } from '../../shared/types.ts';
-import { api } from './api.ts';
+import { api, http } from './api.ts';
 import { getLocale, t } from './i18n/index.ts';
-import { actions, draftIdOf, projectOf, run, toast, useStore } from './store.ts';
-import { copyText } from './util.ts';
+import { actions, allModels, draftIdOf, projectOf, run, toast, useStore } from './store.ts';
+import { findModel } from './modelPicker.ts';
+import { copyText, modelLabel } from './util.ts';
 import { handOff } from './components/Worktree.tsx';
 
 // Slash commands that act on the app rather than going to the model — Codex's set, as far as
@@ -15,7 +16,7 @@ export interface CommandHost {
   items: Item[];
   chatOnly: boolean;
   setText(text: string): void;
-  openMenu(menu: 'model' | 'perm'): void;
+  openMenu(menu: 'model' | 'perm', query?: string): void;
   showStatus(): void;
   /** Put "@" in the field with the file / conversation list open. */
   startMention(): void;
@@ -38,12 +39,10 @@ export function downloadMarkdown(threadId: ID): void {
 }
 
 export async function copyMarkdown(threadId: ID): Promise<void> {
-  const md = await run(async () => {
-    const res = await fetch(exportUrl(threadId, false));
-    if (!res.ok) throw new Error(await res.text());
-    return res.text();
-  });
-  if (md !== undefined && (await copyText(md))) toast(t('cmd.copiedMarkdown'), 'success', 1800);
+  const md = await run(() => http.get<string>(exportUrl(threadId, false), { responseType: 'text' }));
+  if (md === undefined) return;
+  if (await copyText(md)) toast(t('cmd.copiedMarkdown'), 'success', 1800);
+  else toast(t('common.copyFailed'), 'error');
 }
 
 /** The agent's last answer in the conversation (its final words, not the commentary on the way). */
@@ -103,10 +102,32 @@ export function runLocalCommand(body: string, host: CommandHost): boolean {
       done();
       actions.togglePanel(true, 'changes');
       return true;
-    case 'model':
+    case 'model': {
       done();
-      host.openMenu('model');
+      const match = arg && findModel(allModels(useStore.getState().providers), arg);
+      if (!match) host.openMenu('model', arg);
+      else void actions.patchThread(thread.id, { model: match.ref }).then(() => {
+        const state = useStore.getState();
+        const selected = (state.threads[thread.id] ?? state.startDraft)?.model;
+        if (selected?.providerId === match.provider.id && selected.modelId === match.model.id) toast(`${match.provider.name} · ${modelLabel(match.model)}`, 'success', 1800);
+      });
       return true;
+    }
+    case 'autocompact': {
+      const settings = useStore.getState().settings;
+      if (!settings || (arg && !/^(on|off)$/i.test(arg))) {
+        toast('/autocompact [on|off]', 'info');
+        return true;
+      }
+      done();
+      const autoCompact = arg ? arg.toLowerCase() === 'on' : !settings.autoCompact;
+      void actions.updateSettings({ autoCompact }).then(() => {
+        if (useStore.getState().settings?.autoCompact === autoCompact) {
+          toast(`${t('settings.autoCompact')} · ${t(autoCompact ? 'common.enabled' : 'common.disabled')}`, 'info', 2200);
+        }
+      });
+      return true;
+    }
     case 'permissions':
     case 'approvals':
       if (host.chatOnly) return false;

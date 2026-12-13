@@ -6,6 +6,7 @@
 import type { AcpAgentConfig, ModelInfo, Provider, ProviderPreset, ProviderType } from '../../../../../shared/types.ts';
 import { MASKED_VALUE } from '../../../providerTools.ts';
 import type { ProviderDraft } from '../../../providerTools.ts';
+import { proxyPreview, proxyProblem } from '../proxy.ts';
 
 export const API_TYPES: ProviderType[] = ['openai-responses', 'openai-chat', 'anthropic', 'gemini'];
 export type Kind = 'api' | 'cli' | 'acp';
@@ -257,7 +258,7 @@ export const ACP_KEY_AGENTS: string[] = ['gemini', 'qwen'];
 
 export type Errors = Partial<Record<'name' | 'baseUrl' | 'website' | 'proxy' | 'command' | 'modelsUrl' | `tpl.${string}`, string>>;
 
-export function validate(d: Draft, pr: ProviderPreset | undefined, t: (k: string, v?: Record<string, string | number>) => string, isNew: boolean): Errors {
+export function validate(d: Draft, pr: ProviderPreset | undefined, t: (k: string, v?: Record<string, string | number>) => string, isNew: boolean, orig?: Provider): Errors {
   const e: Errors = {};
   const kind = kindOf(d.type);
   if (!d.name.trim()) e.name = t('pv.err.name');
@@ -267,7 +268,8 @@ export function validate(d: Draft, pr: ProviderPreset | undefined, t: (k: string
     if (!u) e.baseUrl = t('pv.ep.required');
     else if (!isHttpUrl(u)) e.baseUrl = t('pv.err.url');
     if (d.modelsUrl.trim() && !isHttpUrl(d.modelsUrl)) e.modelsUrl = t('pv.err.url');
-    if (d.proxyMode === 'custom' && !/^(https?|socks5?):\/\/\S+/i.test(d.proxyUrl.trim())) e.proxy = t('provider.err.proxy');
+    const problem = d.proxyMode === 'custom' && proxyProblem(d.proxyUrl, orig?.proxy);
+    if (problem) e.proxy = t(problem);
     if (isNew && pr?.templateValues)
       for (const [k, c] of Object.entries(pr.templateValues)) if (!(d.templateValues[k] ?? '').trim() && !(c.defaultValue ?? '').trim()) e[`tpl.${k}`] = t('pv.tpl.required', { label: c.label });
   }
@@ -306,10 +308,16 @@ function cleanOptions(o: Record<string, string>, type: ProviderType): Record<str
 const sameMap = (a: Record<string, string> = {}, b: Record<string, string> = {}) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
 
 /** Fields a new provider takes from its preset when they are absent from the body. */
-const PRESET_FIELDS: string[] = ['defaultModel', 'modelsUrl', 'icon', 'website', 'color'];
+const PRESET_FIELDS: string[] = ['defaultModel', 'modelsUrl', 'keyUrl', 'icon', 'website', 'color'];
 
 /** The proxy setting as stored: `auto`, `direct` or the URL. */
 export const proxyOf = (d: Draft) => (d.proxyMode === 'custom' ? d.proxyUrl.trim() : d.proxyMode);
+
+/** A proxy that's already stored belongs on the server, not in a patch or tool request. */
+export function proxyOverride(d: Draft, orig?: Provider): string | undefined {
+  const proxy = proxyOf(d);
+  return orig && proxy === (orig.proxy ?? 'auto').trim() ? undefined : proxy;
+}
 
 /**
  * The body of a create / update. `seed` is what the preset filled in for a provider that is not
@@ -335,7 +343,8 @@ export function toPayload(d: Draft, orig: Provider | undefined, seed?: Draft): P
     out.baseUrl = d.baseUrl.trim();
     out.runner = canRunCli(d.type) ? d.runner : 'builtin';
     out.headers = realHeaders(d.headers);
-    out.proxy = proxyOf(d);
+    const proxy = proxyOverride(d, orig);
+    if (proxy !== undefined) out.proxy = proxy;
     const options: Record<string, string | null> = cleanOptions(d.options, d.type);
     // Preset options the user removed (or that no longer apply to the protocol) are cleared explicitly.
     if (!orig && seed) for (const [k, v] of Object.entries(seed.options)) if (v?.trim() && !(k in options)) options[k] = null;
@@ -358,17 +367,16 @@ export function toPayload(d: Draft, orig: Provider | undefined, seed?: Draft): P
 }
 
 /** Connection settings for the tools that work on an unsaved draft (model list, check, speed test). */
-export function toToolDraft(d: Draft, keyInput: string, orig?: Provider): ProviderDraft {
+export function toToolDraft(d: Draft, keyInput: string, orig?: Provider, clearKey = false): ProviderDraft {
   const draft: ProviderDraft = {
     type: d.type,
     baseUrl: d.baseUrl.trim(),
     headers: realHeaders(d.headers),
     options: cleanOptions(d.options, d.type),
   };
-  // An unchanged proxy is left to the stored one: its password only comes back masked.
-  const proxy = proxyOf(d);
-  if (!orig || proxy !== (orig.proxy ?? 'auto').trim()) draft.proxy = proxy;
-  if (keyInput.trim()) draft.apiKey = keyInput.trim();
+  const proxy = proxyOverride(d, orig);
+  if (proxy !== undefined) draft.proxy = proxy;
+  if (keyInput.trim() || clearKey) draft.apiKey = keyInput.trim();
   return draft;
 }
 
@@ -391,7 +399,7 @@ export function toJson(d: Draft): Record<string, unknown> {
     headers: realHeaders(d.headers),
     env: Object.keys(d.env).length ? d.env : undefined,
     options: d.options,
-    proxy: d.proxyMode === 'custom' ? d.proxyUrl : d.proxyMode,
+    proxy: d.proxyMode === 'custom' ? proxyPreview(d.proxyUrl) : d.proxyMode,
     modelsUrl: d.modelsUrl || undefined,
     keyUrl: d.keyUrl || undefined,
     notes: d.notes || undefined,
@@ -405,6 +413,25 @@ export function toJson(d: Draft): Record<string, unknown> {
 }
 
 type T = (k: string, v?: Record<string, string | number>) => string;
+
+function isStringMap(x: unknown): x is Record<string, string> {
+  return !!x && typeof x === 'object' && !Array.isArray(x) && Object.values(x).every((v) => typeof v === 'string');
+}
+
+/** Only HTTP header names are case-insensitive. Removing a row or replacing its value is fine. */
+function checkMasks(field: string, before: Record<string, string>, after: Record<string, string>, t: T): string | undefined {
+  const key = (name: string) => field === 'headers' ? name.trim().toLowerCase() : name;
+  const masked = new Set(Object.entries(before).filter(([, v]) => isMasked(v)).map(([name]) => key(name)));
+  const seen = new Set<string>();
+  for (const [name, value] of Object.entries(after)) {
+    const k = key(name);
+    if (seen.has(k)) return t('pv.h.dup');
+    seen.add(k);
+    if (value.includes(MASKED_VALUE) && (!isMasked(value) || !masked.has(k))) {
+      return t('pv.json.field', { field: `${field}.${name}`, error: t('pv.h.secret') });
+    }
+  }
+}
 
 /** Parse the JSON view back into the draft; the first problem found is returned as a message. */
 export function fromJson(text: string, d: Draft, t: T): { draft: Draft } | { error: string } {
@@ -428,12 +455,6 @@ export function fromJson(text: string, d: Draft, t: T): { draft: Draft } | { err
     const x = o[k];
     if (x === undefined || x === null) return undefined;
     return typeof x === 'string' ? x : bad(k, 'pv.json.string');
-  };
-  const strMap = (k: string): Record<string, string> | undefined | { error: string } => {
-    const x = o[k];
-    if (x === undefined || x === null) return undefined;
-    if (typeof x !== 'object' || Array.isArray(x) || Object.values(x as object).some((y) => typeof y !== 'string')) return bad(k, 'pv.json.strings');
-    return x as Record<string, string>;
   };
   const isErr = (x: unknown): x is { error: string } => !!x && typeof x === 'object' && 'error' in (x as object);
   const next: Draft = { ...d };
@@ -468,9 +489,14 @@ export function fromJson(text: string, d: Draft, t: T): { draft: Draft } | { err
   } else next.models = [];
   if (next.defaultModel && !next.models.some((m) => m.id === next.defaultModel)) next.defaultModel = '';
   for (const k of ['headers', 'env', 'options'] as const) {
-    const m = strMap(k);
-    if (isErr(m)) return m;
-    next[k] = m ?? {};
+    if (kind !== 'api') continue;
+    const m = o[k] ?? {};
+    if (!isStringMap(m)) return bad(k, 'pv.json.strings');
+    if (k !== 'options') {
+      const error = checkMasks(k, d[k], m, t);
+      if (error) return { error };
+    }
+    next[k] = m;
   }
   if ('proxy' in o) {
     const p = str('proxy');
@@ -480,8 +506,11 @@ export function fromJson(text: string, d: Draft, t: T): { draft: Draft } | { err
       next.proxyMode = (s || 'auto') as 'auto' | 'direct';
       next.proxyUrl = '';
     } else {
+      const shown = proxyPreview(d.proxyUrl);
+      const problem = proxyProblem(s, shown);
+      if (problem) return bad('proxy', problem);
       next.proxyMode = 'custom';
-      next.proxyUrl = s;
+      next.proxyUrl = s === shown ? d.proxyUrl : s;
     }
   }
   if ('acp' in o) {
@@ -490,7 +519,11 @@ export function fromJson(text: string, d: Draft, t: T): { draft: Draft } | { err
     next.command = a.command;
     next.args = joinArgs(a.args ?? []);
     if (a.agent) next.agent = a.agent;
-    next.acpEnv = a.env && typeof a.env === 'object' ? a.env : {};
+    const env = a.env ?? {};
+    if (!isStringMap(env)) return bad('acp.env', 'pv.json.strings');
+    const error = checkMasks('acp.env', d.acpEnv, env, t);
+    if (error) return { error };
+    next.acpEnv = env;
   }
   return { draft: next };
 }

@@ -11,6 +11,11 @@ function run(file: string, args: string[], timeoutMs: number): Promise<string> {
   });
 }
 
+/** fc-list separates aliases with commas. An escaped backslash can itself precede a separator. */
+export function parseFontFamilies(out: string): string[] {
+  return (out.match(/(?:\\[^\r\n]|[^\\,\r\n])+/g) ?? []).map((name) => name.replace(/\\([\\,:-])/g, '$1'));
+}
+
 async function read(): Promise<string[]> {
   let names: string[] = [];
   if (process.platform === 'win32') {
@@ -28,7 +33,7 @@ async function read(): Promise<string[]> {
     const out = JSON.parse(await run('system_profiler', ['-json', 'SPFontsDataType'], 60_000)) as { SPFontsDataType?: { typefaces?: { family?: string }[] }[] };
     for (const f of out.SPFontsDataType ?? []) for (const tf of f.typefaces ?? []) if (tf.family) names.push(tf.family);
   } else {
-    names = (await run('fc-list', [':', 'family'], 30_000)).split('\n').flatMap((l) => l.split(','));
+    names = parseFontFamilies(await run('fc-list', ['--format=%{family}\n'], 30_000));
   }
   // Vertical CJK variants ("@Microsoft YaHei") and hidden system faces (".SF NS") are not for picking.
   const seen = new Set<string>();

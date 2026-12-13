@@ -103,6 +103,20 @@ test('analyzeCommand: catastrophic patterns', () => {
     assert.equal(a.catastrophic, true, c);
     assert.equal(a.readOnly, false, c);
     assert.equal(isCatastrophic(c), true, c);
+    // Test the classifier only. Vary target position and insert a second operand in
+    // the existing root/home fixtures; no shell is launched here.
+    const [program, ...args] = c.split(' ');
+    if (['rm', 'rd', 'Remove-Item'].includes(program)) {
+      const target = args.pop()!;
+      const variants = [[program, target, ...args], [program, ...args, 'other', target]];
+      if (program === 'rm') variants.push([program, ...args, '--', target]);
+      if (program === 'rd') variants.push(['del', '/f', ...args.toReversed(), target], ['rmdir', target, ...args.toReversed()]);
+      if (program === 'Remove-Item') variants.push(['ri', '-r', '-fo', target]);
+      for (const variant of variants) {
+        const command = variant.join(' ');
+        assert.equal(verdict({ mode: 'full', access: 'shell', command }), 'ask', command);
+      }
+    }
   }
 });
 
@@ -203,7 +217,7 @@ test('commandPrefix: plain commands, paths, extensions, assignments and quotes',
 
 // ───────────── decide ─────────────
 
-const WS = path.join(os.homedir(), 'sc-perm-workspace');
+const WS = path.resolve('sc-perm-workspace');
 const OUTSIDE = path.join(path.parse(os.homedir()).root, 'sc-perm-outside', 'x.txt');
 
 function input(over: Partial<DecideInput> & Pick<DecideInput, 'access'>): DecideInput {
@@ -211,6 +225,33 @@ function input(over: Partial<DecideInput> & Pick<DecideInput, 'access'>): Decide
 }
 const verdict = (over: Partial<DecideInput> & Pick<DecideInput, 'access'>) => decide(input(over)).verdict;
 const MODES: PermissionMode[] = ['readonly', 'ask', 'auto', 'full'];
+
+test('decide: quoted option fragments and non-listing actions still require review', () => {
+  const commands: [DecideInput['shell'], string][] = [
+    ['bash', 'find . -name "*.tmp" -"delete"'],
+    ['sh', "find . -name x -'exec' echo {} \\;"],
+    ['bash', String.raw`find . -d\elete`],
+    ['bash', "rg --p're' ./x.sh foo"],
+    ['bash', 'rg --hostname-bin ./hb.sh --hyperlink-format "{host}" foo'],
+    ['powershell', 'rg --hostname-bin=helper pattern'],
+    ['bash', "sort '-'o out.txt in.txt"],
+    ['cmd', 'sort /O out.txt in.txt'],
+    ['bash', "git -C 'my dir' log -1 --out'put'=README.md"],
+    ['bash', 'git remote update'],
+    ['powershell', 'git remote -v update'],
+    ['bash', 'git config --list && sort $OPTIONS input'],
+  ];
+  for (const [shell, command] of commands) {
+    const grants = newGrants();
+    grants.commands.add(commandPrefix(command));
+    for (const [mode, planMode] of [['readonly', false], ['ask', false], ['full', true]] as const) {
+      assert.equal(verdict({ mode, planMode, shell, access: 'shell', command, grants }), 'ask', `${mode}/${shell}: ${command}`);
+    }
+  }
+  for (const command of ['git -C "my dir" remote get-url origin', 'git -C "" status', 'sort "a b"', 'rg "some text" --glob "*.ts"', 'find . -name "*.tmp"']) {
+    assert.equal(analyzeCommand(command, 'bash').readOnly, true, command);
+  }
+});
 
 test('decide: read, meta and ask tools are always allowed', () => {
   for (const mode of MODES) for (const planMode of [false, true]) for (const access of ['read', 'meta', 'ask'] as const) assert.equal(verdict({ mode, planMode, access }), 'allow', `${mode}/${planMode}/${access}`);

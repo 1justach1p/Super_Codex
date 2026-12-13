@@ -75,12 +75,16 @@ function destroyStdio(proc: ChildProcess): void {
   proc.stderr?.destroy();
 }
 
+// A thread may already have unregistered the job while its process group is still
+// in the grace period. Shutdown must wait for that group too, without double-signalling it.
+const pendingKills = new Map<ChildProcess, Promise<void>>();
+
 /**
  * Stop a process and everything it started, also when the shell itself has already exited and
  * only programs it left running (which may hold its output pipes open) remain.
  */
 export function killTree(proc: ChildProcess): void {
-  if (!proc.pid) return;
+  if (!proc.pid || pendingKills.has(proc)) return;
   const alive = proc.exitCode === null && proc.signalCode === null;
   if (isWindows) {
     if (alive) {
@@ -101,15 +105,22 @@ export function killTree(proc: ChildProcess): void {
   try {
     process.kill(-pgid, 'SIGTERM');
   } catch {
-    if (alive) proc.kill('SIGTERM');
+    if (!alive) return;
+    proc.kill('SIGTERM');
   }
-  setTimeout(() => {
-    try {
-      process.kill(-pgid, 'SIGKILL');
-    } catch {
-      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
-    }
-  }, 2000).unref();
+  const pending = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      try {
+        process.kill(-pgid, 'SIGKILL');
+      } catch {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+      } finally {
+        pendingKills.delete(proc);
+        resolve();
+      }
+    }, 2000);
+  });
+  pendingKills.set(proc, pending);
 }
 
 /**
@@ -365,12 +376,13 @@ export function killThreadJobs(threadId: ID): void {
   }
 }
 
-export function killAllJobs(): void {
+export async function killAllJobs(): Promise<void> {
   for (const j of jobs.values()) {
     j.killed = true;
     if (j.exitCode === undefined) killTree(j.proc);
   }
   jobs.clear();
+  while (pendingKills.size) await Promise.all(pendingKills.values());
 }
 
 // ───────────── ripgrep discovery ─────────────

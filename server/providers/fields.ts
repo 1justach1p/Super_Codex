@@ -52,9 +52,17 @@ export function isSecretHeader(name: string): boolean {
   return /authorization|key|token(?!s)|secret|cookie|passw|session|credential|signature/i.test(name);
 }
 
+// MAX_OUTPUT_TOKENS, CLAUDE_CODE_MAX_CONTEXT_TOKENS, MAX_THINKING_TOKENS etc.
+const tokenLimit = /(?:^|_)MAX(?:_[A-Z0-9]+)*_TOKENS$/i;
+
+/** The endpoint and authentication are carried separately from Claude Code's settings. */
+export function isClaudeTransportEnv(name: string): boolean {
+  return /API_KEY|BASE_URL/i.test(name) || (/TOKEN/i.test(name) && !tokenLimit.test(name));
+}
+
 export function isSecretEnv(name: string): boolean {
   // Header lists (`ANTHROPIC_CUSTOM_HEADERS: Authorization: …`) and proxy URLs carry credentials too.
-  return /key|token(?!s)|secret|passw|credential|headers|(^|_)proxy$/i.test(name);
+  return /key|secret|passw|credential|headers|(^|_)proxy$/i.test(name) || (/token/i.test(name) && !tokenLimit.test(name));
 }
 
 export function maskRecord(rec: Record<string, string> | undefined, secret: (k: string) => boolean): Record<string, string> | undefined {
@@ -77,22 +85,30 @@ export function addMissingSecrets(merged: Record<string, string> | undefined, so
  * Validate a header map from a client: names and values are kept exactly as given (engines map
  * them by name, e.g. Codex's `env_http_headers`), values must not contain line breaks, and a
  * masked value is replaced by what is stored under the same name (compared case-insensitively).
- * A masked value with nothing stored is dropped.
+ * A new provider without a source has no secrets to copy. With a source, a mask must match.
  */
 export function mergeHeaders(next: unknown, stored: Record<string, string> | undefined): Record<string, string> | undefined {
   if (next === undefined) return stored;
   if (next === null) return undefined;
   if (typeof next !== 'object' || Array.isArray(next)) throw new HttpError(400, 'Headers must be an object of strings');
   const prev = new Map(Object.entries(stored ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+  const names = new Set<string>();
   const out: Record<string, string> = {};
   for (const [rawName, rawValue] of Object.entries(next as Record<string, unknown>)) {
     const name = rawName.trim();
     if (!name) continue;
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) throw new HttpError(400, `Invalid header name: ${rawName}`);
+    const key = name.toLowerCase();
+    if (names.has(key)) throw new HttpError(400, `Duplicate header name: ${name}`);
+    names.add(key);
     let value = typeof rawValue === 'string' ? rawValue : rawValue == null ? '' : String(rawValue);
+    if (value !== MASK && value.includes(MASK)) throw new HttpError(400, 'Enter the value again without the placeholder.');
     if (value === MASK) {
-      const old = prev.get(name.toLowerCase());
-      if (old === undefined) continue;
+      const old = prev.get(key);
+      if (!old || !isSecretHeader(name)) {
+        if (stored) throw new HttpError(400, 'A hidden header was renamed. Enter its value again.');
+        continue;
+      }
       value = old;
     }
     if (/[\r\n\0]/.test(value)) throw new HttpError(400, `Invalid value for header ${name}`);
@@ -109,8 +125,10 @@ export function mergeEnv(next: unknown, stored: Record<string, string> | undefin
   const out: Record<string, string> = {};
   for (const [k, raw] of Object.entries(next as Record<string, unknown>)) {
     let v = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+    if (v !== MASK && v.includes(MASK)) throw new HttpError(400, 'Enter the value again without the placeholder.');
     if (v === MASK) {
-      if (stored?.[k] === undefined) continue;
+      if (!stored) continue;
+      if (!Object.hasOwn(stored, k) || !stored[k] || !isSecretEnv(k)) throw new HttpError(400, 'A hidden environment variable was renamed. Enter its value again.');
       v = stored[k];
     }
     out[k] = v;

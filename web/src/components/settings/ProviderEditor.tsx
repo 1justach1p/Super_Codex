@@ -17,7 +17,7 @@ import { ApiKeyField, apiKeyLink } from './provider/ApiKeyField.tsx';
 import { BasicFields } from './provider/BasicFields.tsx';
 import { CheckChip, runCheck } from './provider/CheckStatus.tsx';
 import type { Draft, Errors } from './provider/draft.ts';
-import { ACP_KEY_AGENTS, applyTemplate, canRunCli, endpointWarning, fromPreset, fromProvider, joinArgs, kindOf, MANAGED_OPTIONS, normUrl, proxyOf, reseed, seedEdited, substitute, toPayload, toToolDraft, validate } from './provider/draft.ts';
+import { ACP_KEY_AGENTS, applyTemplate, canRunCli, endpointWarning, fromPreset, fromProvider, joinArgs, kindOf, MANAGED_OPTIONS, normUrl, proxyOverride, reseed, seedEdited, substitute, toPayload, toToolDraft, validate } from './provider/draft.ts';
 import { EndpointField } from './provider/EndpointField.tsx';
 import { EndpointSpeedTest } from './provider/EndpointSpeedTest.tsx';
 import { FetchedModelPicker } from './provider/FetchedModelPicker.tsx';
@@ -34,6 +34,7 @@ import { ProviderIconBox } from './provider/ProviderIcon.tsx';
 import type { CheckState } from './provider/state.ts';
 import { setProviderView } from './provider/state.ts';
 import { UserAgentField } from './provider/UserAgentField.tsx';
+import { hasProxyMask, proxyField } from './proxy.ts';
 import { CommitInput, KeyValueRows, Row, errText, isLocalUrl, removeProviderLocal, upsertProvider, usePresets, useRuntimesOn } from './shared.tsx';
 import { beneath, confirmOnTop, dropBeneath, patchBeneath, popModal, replaceModal } from './stack.ts';
 import { localName } from '../../presetNames.ts';
@@ -48,7 +49,7 @@ const AGENTS: { id: AcpAgentConfig['agent']; label: string; command: string; arg
   { id: 'custom', label: '', command: '', args: [] },
 ];
 
-const FIELD_IDS: Record<string, string> = { name: 'pv-name', website: 'pv-website', baseUrl: 'pv-base-url', command: 'pv-command', modelsUrl: 'pv-models-url' };
+const FIELD_IDS: Record<string, string> = { name: 'pv-name', website: 'pv-website', baseUrl: 'pv-base-url', command: 'pv-command', modelsUrl: 'pv-models-url', proxy: 'pv-proxy' };
 
 type Sub = 'icon' | 'speed' | 'models' | null;
 
@@ -100,6 +101,8 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
   const [fetched, setFetched] = useState<ModelInfo[] | null>(null);
   const [advanced, setAdvanced] = useState(false);
   const [jsonOpen, setJsonOpen] = useState(false);
+  // A collapsed JSON view unmounts. Keep unapplied edits here until Apply or Revert.
+  const [pendingJson, setPendingJson] = useState<string | null>(null);
   const [sub, setSub] = useState<Sub>(null);
   // Bumped to drop the answer of a model listing / check that no longer describes the form.
   const fetchSeq = useRef(0);
@@ -121,7 +124,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
 
   const d = draft;
   const kind = d ? kindOf(d.type) : 'api';
-  const dirty = !!d && (snapshot(d, orig) !== base.current || !!keyInput.trim() || clearKey);
+  const dirty = !!d && (pendingJson !== null || snapshot(d, orig) !== base.current || !!keyInput.trim() || clearKey);
   const up = (p: Partial<Draft>) => setDraft((x) => (x ? { ...x, ...p } : x));
   const setOpt = (k: string, v: string) => setDraft((x) => (x ? { ...x, options: { ...x.options, [k]: v } } : x));
   const clearErr = (k: keyof Errors) => errors[k] && setErrors({ ...errors, [k]: undefined });
@@ -129,6 +132,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
   const local = isLocalUrl(d?.baseUrl) || preset?.category === 'local';
 
   const close = () => {
+    if (saving || under || sub) return;
     if (!dirty) return popModal();
     confirmOnTop({ title: t('provider.discard.title'), message: t('provider.discard.message'), confirmLabel: t('provider.discard.confirm'), danger: true, onConfirm: () => dropBeneath('provider') });
   };
@@ -145,19 +149,28 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
       testSeq.current++;
       setDraft((x) => (x ? reseed(x, preset, next) : x));
       setEditionId(next.id);
+      setPendingJson(null);
       setErrors({});
       setFetched(null);
       setFetchSt({ state: 'idle' });
       setTest(null);
     };
-    if (!seedEdited(d, preset)) return go();
+    if (pendingJson === null && !seedEdited(d, preset)) return go();
     confirmOnTop({ title: t('pv.switch.title', { version: editionLabel(next, t) }), message: t('pv.switch.message'), confirmLabel: t('pv.switch.confirm'), onConfirm: go });
   };
 
-  const check = (x: Draft): boolean => {
-    const e = validate(x, preset, t, isNew);
-    setErrors(e);
-    const first = Object.keys(e)[0];
+  const check = (x: Draft, fields?: (keyof Errors)[]): boolean => {
+    if (pendingJson !== null) {
+      setAdvanced(true);
+      setJsonOpen(true);
+      toast(t('pv.json.desc'), 'warn');
+      window.setTimeout(() => document.getElementById('pv-json')?.focus(), 30);
+      return false;
+    }
+    const e = validate(x, preset, t, isNew, orig);
+    const first = fields ? fields.find((k) => e[k]) : (Object.keys(e)[0] as keyof Errors | undefined);
+    if (!fields) setErrors(e);
+    else if (first) setErrors({ ...errors, [first]: e[first] });
     if (first) {
       const id = first.startsWith('tpl.') ? `pv-tpl-${first.slice(4)}` : FIELD_IDS[first];
       if (first === 'proxy' || first === 'modelsUrl') setAdvanced(true);
@@ -198,46 +211,42 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
   };
 
   const save = async () => {
-    if (!d || !check(d)) return;
-    const issues = softIssues(d);
-    const wasNew = isNew;
-    const done = (p: Provider) => {
-      if (wasNew) {
-        toast(t('provider.created', { name: p.name }), 'success');
-        setProviderView('list');
+    if (saving || under || sub || !d || !check(d)) return;
+    const commit = async (confirmed: boolean) => {
+      const owner = useStore.getState().modal;
+      if (owner?.type !== (confirmed ? 'confirm' : 'provider')) return;
+      setSaving(true);
+      try {
+        const p = await persist(d);
+        // An unrelated modal (possibly another provider editor) can have replaced ours.
+        if (useStore.getState().modal !== owner) return;
+        if (isNew) {
+          toast(t('provider.created', { name: p.name }), 'success');
+          setProviderView('list');
+        }
+        if (confirmed) dropBeneath('provider');
+        else popModal();
+      } catch (e) {
+        reportError(e);
+      } finally {
+        setSaving(false);
       }
     };
+    const issues = softIssues(d);
     if (issues.length) {
       confirmOnTop({
         title: t('pv.soft.title'),
         message: `${issues.map((s) => `• ${s}`).join('\n')}\n\n${t('pv.soft.hint')}`,
         confirmLabel: t('pv.soft.save'),
-        onConfirm: async () => {
-          try {
-            const p = await persist(d);
-            done(p);
-            dropBeneath('provider');
-          } catch (e) {
-            reportError(e);
-          }
-        },
+        onConfirm: () => commit(true),
       });
       return;
     }
-    setSaving(true);
-    try {
-      const p = await persist(d);
-      done(p);
-      popModal();
-    } catch (e) {
-      reportError(e);
-    } finally {
-      setSaving(false);
-    }
+    await commit(false);
   };
 
   const remove = () => {
-    if (!savedId || !orig) return;
+    if (saving || under || sub || !savedId || !orig) return;
     const id = savedId;
     confirmOnTop({
       title: t('provider.delete.title', { name: orig.name }),
@@ -245,26 +254,22 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
       confirmLabel: t('common.delete'),
       danger: true,
       onConfirm: async () => {
+        const owner = useStore.getState().modal;
         const ok = await run(() => api.deleteProvider(id));
         if (ok) {
           removeProviderLocal(id);
-          dropBeneath('provider');
+          if (useStore.getState().modal === owner) dropBeneath('provider');
         }
       },
     });
   };
 
   const runTest = async () => {
-    if (!d) return;
-    const e = validate(d, preset, t, isNew);
-    if (e.baseUrl) {
-      setErrors({ ...errors, baseUrl: e.baseUrl });
-      return;
-    }
+    if (!d || !check(d, ['baseUrl', 'proxy'])) return;
     const seq = ++testSeq.current;
     setTest({ state: 'busy', at: Date.now() });
     // Remember the result on the list only when it describes the saved settings.
-    const r = await runCheck({ providerId: savedId, draft: toToolDraft(d, keyInput, orig), model: d.defaultModel || d.models.find((m) => !m.hidden)?.id }, savedId && !dirty ? savedId : undefined);
+    const r = await runCheck({ providerId: savedId, draft: toToolDraft(d, keyInput, orig, clearKey), model: d.defaultModel || d.models.find((m) => !m.hidden)?.id }, savedId && !dirty ? savedId : undefined);
     if (seq === testSeq.current) setTest(r);
   };
 
@@ -275,12 +280,13 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
       document.getElementById('pv-base-url')?.focus();
       return;
     }
+    if (!check(d, ['baseUrl', 'modelsUrl', 'proxy'])) return;
     const seq = ++fetchSeq.current;
     // From the picker (its refresh button) the answer only updates it; from the section it opens the picker.
     const fromPicker = sub === 'models';
     setFetchSt({ state: 'busy' });
     try {
-      const list = await providerTools.listModels({ ...toToolDraft(d, keyInput, orig), providerId: savedId, modelsUrl: d.modelsUrl.trim() || undefined });
+      const list = await providerTools.listModels({ ...toToolDraft(d, keyInput, orig, clearKey), providerId: savedId, modelsUrl: d.modelsUrl.trim() });
       if (seq !== fetchSeq.current) return;
       setFetched(list);
       if (!list.length) return setFetchSt({ state: 'fail', text: t('pv.m.empty') });
@@ -326,9 +332,9 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
     <>
       {!isNew ? (
         isMobile ? (
-          <IconButton icon={Trash2} label={t('common.delete')} onClick={remove} className="st-danger-icon" />
+          <IconButton icon={Trash2} label={t('common.delete')} onClick={remove} disabled={saving} className="st-danger-icon" />
         ) : (
-          <Button variant="ghost" icon={Trash2} className="st-danger-ghost" onClick={remove}>
+          <Button variant="ghost" icon={Trash2} className="st-danger-ghost" onClick={remove} disabled={saving}>
             {t('common.delete')}
           </Button>
         )
@@ -339,7 +345,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
           {isMobile ? t('provider.test.short') : t('provider.test')}
         </Button>
       ) : null}
-      {isMobile ? null : <Button onClick={close}>{t('common.cancel')}</Button>}
+      {isMobile ? null : <Button onClick={close} disabled={saving}>{t('common.cancel')}</Button>}
       <Button variant="primary" busy={saving} onClick={() => void save()}>
         {isNew ? t('common.add') : t('common.save')}
       </Button>
@@ -358,7 +364,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
         onClose={close}
         width={720}
         className={cx('st-editor st-sheet pv-editor', (under || sub) && 'st-under')}
-        dismissable={!under && !sub}
+        dismissable={!under && !sub && !saving}
         footer={footer}
       >
         {!d ? (
@@ -372,7 +378,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
             </div>
           )
         ) : (
-          <div className="st-form pv-form">
+          <div className="st-form pv-form" inert={saving || under || !!sub}>
             {isNew && kind === 'api' ? <PresetBar preset={preset} editions={editions} onChange={change} onEdition={switchEdition} /> : null}
             {preset?.description && isNew ? <p className="st-lead pv-lead">{preset.description[locale]}</p> : null}
 
@@ -412,7 +418,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
                   error={errors.baseUrl}
                   warning={endpointWarning(d, preset?.baseUrl ? substitute(preset.baseUrl, d.templateValues, preset) : '')}
                   alternatives={alternatives}
-                  onManage={() => setSub('speed')}
+                  onManage={() => { if (check(d, ['proxy'])) setSub('speed'); }}
                 />
                 <div className={cx('st-grid2', d.type !== 'anthropic' && 'one')}>
                   <ApiFormatField value={d.type} onChange={(type) => up({ type, runner: canRunCli(type) ? d.runner : 'builtin' })} />
@@ -537,7 +543,10 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
                         <Row label={t('provider.proxy')} desc={t(`provider.proxy.${d.proxyMode}Desc`)}>
                           <Segmented
                             value={d.proxyMode}
-                            onChange={(proxyMode) => up({ proxyMode })}
+                            onChange={(proxyMode) => {
+                              up({ proxyMode });
+                              clearErr('proxy');
+                            }}
                             options={[
                               { value: 'auto', label: t('provider.proxy.auto') },
                               { value: 'direct', label: t('provider.proxy.direct') },
@@ -548,14 +557,16 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
                         <Collapse open={d.proxyMode === 'custom'}>
                           <div className="st-pad-b">
                             <input
+                              id="pv-proxy"
                               className={cx('input mono', errors.proxy && 'invalid')}
-                              value={d.proxyUrl}
-                              placeholder="http://127.0.0.1:7890"
+                              {...proxyField(d.proxyUrl)}
+                              aria-invalid={!!errors.proxy}
                               spellCheck={false}
                               autoCapitalize="off"
                               aria-label={t('provider.proxy.custom')}
                               onChange={(e) => {
-                                up({ proxyUrl: e.target.value });
+                                const stored = orig?.proxy ?? '';
+                                up({ proxyUrl: e.target.value || (hasProxyMask(stored) ? stored : '') });
                                 clearErr('proxy');
                               }}
                             />
@@ -611,6 +622,8 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
                     <Collapse open={jsonOpen}>
                       <JsonView
                         draft={d}
+                        pending={pendingJson}
+                        onEdit={setPendingJson}
                         onApply={(next) => {
                           setDraft(next);
                           setErrors({});
@@ -637,7 +650,7 @@ function ProviderEditor({ providerId, presetId, under }: { providerId?: string; 
           provider={orig}
           draftEndpoints={d.endpoints}
           onDraftEndpoints={(endpoints) => up({ endpoints })}
-          proxy={orig && proxyOf(d) === (orig.proxy ?? 'auto').trim() ? undefined : proxyOf(d)}
+          proxy={proxyOverride(d, orig)}
           onClose={() => setSub(null)}
         />
       ) : null}

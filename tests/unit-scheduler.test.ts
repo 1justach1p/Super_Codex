@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import type { Schedule, ServerEvent } from '../shared/types.ts';
+import type { Schedule, ServerEvent, Thread } from '../shared/types.ts';
 import { ensureDataDirs, setDataHome } from '../server/paths.ts';
 import { Scheduler, nextRun } from '../server/scheduler.ts';
 import type { Runtime } from '../server/runtime.ts';
@@ -163,6 +163,89 @@ test('Scheduler.create validates the workspace and prompt', () => {
   assert.throws(() => sch.create({ prompt: 'x' }), /workspace/i);
   assert.throws(() => sch.create({ workspaceId: 'ws_nope', prompt: 'x' }), /workspace/i);
   assert.throws(() => sch.create({ workspaceId: 'ws_1', prompt: '   ' }), /prompt/i);
+});
+
+function scheduledRuns() {
+  const runs: Thread[] = [];
+  let listener: ((e: ServerEvent) => void) | undefined;
+  const notify = (thread: Thread) => listener?.({ t: 'thread', op: 'put', thread });
+  const runtime = {
+    store: {
+      workspaces: new Map([['ws_1', { id: 'ws_1' }]]),
+      bus: {
+        emit: () => {},
+        on(fn: (e: ServerEvent) => void) { listener = fn; return () => { listener = undefined; }; },
+      },
+    },
+    createSession() {
+      const thread = { id: `th_${runs.length}`, sessionId: `se_${runs.length}`, status: 'idle' } as Thread;
+      runs.push(thread);
+      return { thread, session: { id: thread.sessionId } };
+    },
+    async sendMessage() { return { queued: false }; },
+  };
+  const sch = new Scheduler(runtime as unknown as Runtime);
+  sch.start();
+  return { sch, runs, notify, runtime };
+}
+
+test('run now does not consume an upcoming one-off, even across a restart', async (t) => {
+  const now = at(2026, 6, 10, 8);
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now });
+  const { sch, runs, notify } = scheduledRuns();
+  const target = now + MIN;
+  const s = sch.create({ workspaceId: 'ws_1', prompt: 'preview', trigger: { type: 'once', at: target } });
+  await sch.runNow(s.id);
+  assert.equal(runs.length, 1);
+  assert.equal(s.nextRunAt, target);
+  await assert.rejects(sch.runNow(s.id), { status: 409 });
+  notify(runs[0]);
+  assert.equal(s.lastStatus, 'completed');
+  await sch.stop();
+  sch.start();
+  try {
+    const saved = sch.list().find((x) => x.id === s.id)!;
+    assert.equal(saved.nextRunAt, target);
+    t.mock.timers.tick(MIN);
+    assert.equal(runs.length, 2);
+    assert.equal(saved.nextRunAt, undefined);
+    assert.equal(saved.lastRunAt, target);
+    notify(runs[1]);
+    t.mock.timers.tick(MIN);
+    assert.equal(runs.length, 2);
+  } finally {
+    await sch.stop();
+  }
+});
+
+test('interval ticks cannot overlap an active goal; errors and failed dispatch release the run', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at(2026, 6, 11, 8) });
+  const { sch, runtime, runs, notify } = scheduledRuns();
+  try {
+    const s = sch.create({ workspaceId: 'ws_1', prompt: '/goal keep going', trigger: { type: 'interval', minutes: 1 } });
+    await sch.runNow(s.id);
+    const th = runs[0];
+    th.goal = { status: 'active' } as Thread['goal'];
+    for (const status of ['idle', 'running', 'waiting', 'idle'] as const) {
+      th.status = status;
+      notify(th);
+      assert.equal(s.lastStatus, 'running');
+      t.mock.timers.tick(MIN);
+      assert.equal(runs.length, 1);
+    }
+    th.status = 'error';
+    notify(th);
+    assert.equal(s.lastStatus, 'failed');
+    runtime.sendMessage = async () => { throw new Error('send failed'); };
+    await assert.rejects(sch.runNow(s.id), /send failed/);
+    notify(runs[1]);
+    assert.equal(s.lastStatus, 'failed');
+    runtime.createSession = () => { throw new Error('create failed'); };
+    await assert.rejects(sch.runNow(s.id), /create failed/);
+    assert.equal(s.lastStatus, 'failed');
+  } finally {
+    await sch.stop();
+  }
 });
 
 test('daily/weekly: a time without minutes (or empty) never yields NaN', () => {

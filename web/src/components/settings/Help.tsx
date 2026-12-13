@@ -8,7 +8,7 @@ import { Button, Modal } from '../../ui.tsx';
 import { cx } from '../../util.ts';
 import { beneath, popModal, replaceModal } from './stack.ts';
 
-const COMMANDS = ['new', 'compact', 'plan', 'model', 'status', 'diff', 'worktree', 'init', 'review'];
+const COMMANDS = ['new', 'compact', 'autocompact', 'plan', 'model', 'status', 'diff', 'worktree', 'init', 'review'];
 const MODES: PermissionMode[] = ['readonly', 'ask', 'auto', 'full'];
 
 export function HelpModal() {
@@ -53,6 +53,8 @@ function HelpDialog({ under }: { under: boolean }) {
   const shortcuts: [string[], string][] = [
     [sendKey === 'enter' ? [enter] : [mod, enter], t('help.key.send')],
     [sendKey === 'enter' ? [t('settings.key.shift'), enter] : [enter], t('help.key.newline')],
+    [['Alt', 'M'], t('help.cmd.model')],
+    [[t('settings.key.shift'), 'Tab'], t('composer.plan')],
     [['@'], t('help.key.mention')],
     [['/'], t('help.key.command')],
     [['Esc'], t('help.key.stop')],

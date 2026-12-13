@@ -60,6 +60,43 @@ function visibleText(s: string): string {
 
 type ToolCall = Extract<AssistantPart, { t: 'tool_call' }>;
 
+function missingResult(call: ToolCall): ToolMsg {
+  return {
+    role: 'tool', callId: call.id, name: call.name, custom: call.custom, isError: true,
+    output: 'Interrupted before a result was recorded. Check the current state before retrying.',
+  };
+}
+
+/** Results belong immediately after the assistant that requested them. Older versions
+ * sometimes wrote them after the next user message. Never reuse an id across assistants. */
+function repairToolGroups(history: HistoryMsg[]): HistoryMsg[] {
+  const fixed: HistoryMsg[] = [];
+  for (let i = 0; i < history.length; i++) {
+    const m = history[i];
+    if (m.role === 'tool') continue; // Orphan: not valid on the wire.
+    fixed.push(m);
+    if (m.role !== 'assistant') continue;
+    const calls = m.parts.filter((p): p is ToolCall => p.t === 'tool_call');
+    if (!calls.length) continue;
+    const results = new Map<string, ToolMsg>();
+    const following = [];
+    while (i + 1 < history.length && history[i + 1].role !== 'assistant') {
+      const next = history[++i];
+      if (next.role === 'user') following.push(next);
+      else if (next.role === 'tool') {
+        const prev = results.get(next.callId);
+        if (!prev || (prev.isError && !next.isError)) results.set(next.callId, next);
+      }
+    }
+    for (const call of calls) {
+      fixed.push(results.get(call.id) ?? missingResult(call));
+      results.delete(call.id);
+    }
+    for (const user of following) fixed.push(user);
+  }
+  return fixed.length === history.length && fixed.every((m, i) => history[i] === m) ? history : fixed;
+}
+
 interface StepResult {
   message: AssistantMsg;
   stop: StopReason;
@@ -227,8 +264,10 @@ export class NativeEngine implements Engine {
   readonly id = 'native' as const;
   private readonly store: Store;
   private histories = new Map<ID, HistoryMsg[]>();
+  private loading = new Map<ID, Promise<HistoryMsg[]>>();
   private grants = new Map<ID, ThreadGrants>();
   private writeChains = new Map<ID, Promise<void>>();
+  private unsaved = new Set<ID>();
   private mcp?: McpManager;
   private host?: EngineHost;
   /** Background commands that ended and that the model has not been told about yet, per thread. */
@@ -306,42 +345,66 @@ export class NativeEngine implements Engine {
   }
 
   async history(threadId: ID): Promise<HistoryMsg[]> {
-    let h = this.histories.get(threadId);
-    if (h) return h;
-    h = [];
+    const cached = this.histories.get(threadId) ?? this.loading.get(threadId);
+    if (cached) return cached;
+    // Two readers must not enqueue two repairs around somebody else's first new turn.
+    const pending = this.loadHistory(threadId).finally(() => this.loading.delete(threadId));
+    this.loading.set(threadId, pending);
+    return pending;
+  }
+
+  private async loadHistory(threadId: ID): Promise<HistoryMsg[]> {
+    let h: HistoryMsg[] = [];
     try {
       const text = await fsp.readFile(this.historyFile(threadId), 'utf8');
       for (const line of text.split('\n')) {
         if (!line.trim()) continue;
         try {
           const rec = JSON.parse(line) as { m?: HistoryMsg; reset?: HistoryMsg[] };
-          if (rec.reset) h = rec.reset;
+          if (Array.isArray(rec.reset)) h = rec.reset;
           else if (rec.m) h.push(rec.m);
         } catch {
           /* torn line */
         }
       }
-    } catch {
-      /* new thread */
+      if (text && !text.endsWith('\n')) await this.persist(threadId, '');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+    const fixed = repairToolGroups(h);
+    if (fixed !== h) {
+      // The common crash case only needs the missing tail. Keep the original JSONL,
+      // including a torn line, and append a reset only for repairs in the middle.
+      if (!h.every((m, i) => fixed[i] === m)) return this.reset(threadId, fixed);
+      for (let i = h.length; i < fixed.length; i++) this.push(threadId, h, fixed[i]);
     }
     // (A deleted thread is not kept: what still unwinds in it works on a copy nobody keeps.)
     if (!this.store.isDeleted(threadId)) this.histories.set(threadId, h);
     return h;
   }
 
-  private persist(threadId: ID, line: string): Promise<void> {
+  private persist(threadId: ID, line: string, history?: HistoryMsg[]): Promise<void> {
     const prev = this.writeChains.get(threadId) ?? Promise.resolve();
+    // The array is append-only until replaced. Never include messages queued after this write.
+    const through = history?.length;
     const next = prev
       .then(async () => {
         // A deleted thread keeps nothing on disk, whatever is still unwinding in it (an interrupt
         // the turn answers late writes its repairs then).
         if (this.store.isDeleted(threadId)) return;
         await fsp.mkdir(threadDir(threadId), { recursive: true });
-        await fsp.appendFile(this.historyFile(threadId), line + '\n');
+        // A failed append can leave half a record. Re-establish the complete state on
+        // the next successful write, without overwriting or gluing onto that fragment.
+        const record = history && this.unsaved.has(threadId) ? '\n' + JSON.stringify({ reset: history.slice(0, through) }) : line;
+        await fsp.appendFile(this.historyFile(threadId), record + '\n');
+        this.unsaved.delete(threadId);
         // Deleted while the line was being written: take away the folder the write made.
         if (this.store.isDeleted(threadId)) await fsp.rm(threadDir(threadId), { recursive: true, force: true });
       })
-      .catch((e) => console.error('[native] history write failed', errMessage(e)));
+      .catch((e) => {
+        this.unsaved.add(threadId);
+        console.error('[native] history write failed', errMessage(e));
+      });
     this.writeChains.set(threadId, next);
     return next;
   }
@@ -349,14 +412,14 @@ export class NativeEngine implements Engine {
   private push(threadId: ID, history: HistoryMsg[], ...msgs: HistoryMsg[]): void {
     for (const m of msgs) {
       history.push(m);
-      void this.persist(threadId, JSON.stringify({ m }));
+      void this.persist(threadId, JSON.stringify({ m }), history);
     }
   }
 
   private reset(threadId: ID, msgs: HistoryMsg[]): HistoryMsg[] {
     const h = [...msgs];
     if (!this.store.isDeleted(threadId)) this.histories.set(threadId, h);
-    void this.persist(threadId, JSON.stringify({ reset: h }));
+    void this.persist(threadId, JSON.stringify({ reset: h }), h);
     return h;
   }
 
@@ -371,10 +434,12 @@ export class NativeEngine implements Engine {
 
   async dispose(threadId: ID): Promise<void> {
     killThreadJobs(threadId);
+    await this.loading.get(threadId);
     await this.writeChains.get(threadId);
     this.histories.delete(threadId);
     this.grants.delete(threadId);
     this.writeChains.delete(threadId);
+    this.unsaved.delete(threadId);
   }
 
   async fork(from: Thread, to: Thread, keepItems: Item[]): Promise<void> {
@@ -389,7 +454,7 @@ export class NativeEngine implements Engine {
       : Object.keys(marks).length
         ? 0 // nothing kept was run here: start empty and rebuild from the transcript
         : src.length; // a history that arrived complete (import)
-    this.reset(to.id, structuredClone(src.slice(0, len)));
+    this.reset(to.id, structuredClone(repairToolGroups(src.slice(0, len))));
     if (keptMarks.length) to.engineState = { ...(to.engineState ?? {}), marks: Object.fromEntries(keptMarks) };
   }
 
@@ -602,7 +667,7 @@ export class NativeEngine implements Engine {
           return finish({ status: 'completed' });
         }
 
-        if (res.stop === 'pause') continue;
+        if (res.stop === 'pause' && !calls.length) continue;
 
         if (!calls.length) {
           const steer = ctx.takeSteer();
@@ -619,8 +684,7 @@ export class NativeEngine implements Engine {
           return finish({ status: 'completed' });
         }
 
-        const results = await this.runTools(ctx, calls, res.toolItems, byName, history);
-        this.push(thread.id, history, ...results);
+        await this.runTools(ctx, calls, res.toolItems, byName, history);
 
         // Messages typed while tools were running are delivered right after their results.
         let steer: TurnInput | undefined;
@@ -640,13 +704,18 @@ export class NativeEngine implements Engine {
 
   /** Make sure every tool call has a result so the next request is valid, and leave a note for the model. */
   private repairAfterInterrupt(threadId: ID, history: HistoryMsg[], note = true): void {
-    const answered = new Set(history.filter((m): m is ToolMsg => m.role === 'tool').map((m) => m.callId));
-    const last = [...history].reverse().find((m) => m.role === 'assistant') as AssistantMsg | undefined;
-    if (last) {
+    const answered = new Set<string>();
+    let i = history.length - 1;
+    while (i >= 0) {
+      const m = history[i];
+      if (m.role !== 'tool') break;
+      answered.add(m.callId);
+      i--;
+    }
+    const last = history[i];
+    if (last?.role === 'assistant') {
       for (const p of last.parts) {
-        if (p.t === 'tool_call' && !answered.has(p.id)) {
-          this.push(threadId, history, { role: 'tool', callId: p.id, name: p.name, custom: p.custom, isError: true, output: 'Interrupted by the user before this tool finished.' });
-        }
+        if (p.t === 'tool_call' && !answered.has(p.id)) this.push(threadId, history, missingResult(p));
       }
     }
     if (note) this.push(threadId, history, { role: 'user', parts: [{ t: 'text', text: '[The user interrupted the previous turn before it finished. Wait for their next message.]' }] });
@@ -790,8 +859,11 @@ export class NativeEngine implements Engine {
           retryNotice = undefined;
         }
         // Reconcile transcript rows with the authoritative final message.
+        const callIds = new Set<string>();
         for (const p of done.message.parts) {
           if (p.t !== 'tool_call') continue;
+          if (!p.id || callIds.has(p.id)) throw new ProviderError('STREAM', 'The response contained missing or duplicate tool call ids.');
+          callIds.add(p.id);
           const it = await ensureTool(p.id, p.name);
           const b = byName.get(p.name);
           const args = p.custom ? { input: p.input ?? '' } : p.args;
@@ -829,7 +901,7 @@ export class NativeEngine implements Engine {
         reasoningItem = undefined;
         for (const it of created) await this.drop(ctx, it);
         const err = e as ProviderError;
-        const delay = err.retryAfterMs ?? Math.min(30_000, 1000 * 2 ** attempt) + Math.floor(Math.random() * 400);
+        const delay = err.retryAfterMs && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0 ? err.retryAfterMs : Math.min(30_000, 1000 * 2 ** attempt) + Math.floor(Math.random() * 400);
         const msg = `${err.message} — retrying in ${Math.max(1, Math.round(delay / 1000))}s (${attempt + 1}/${MAX_RETRIES})`;
         if (retryNotice) retryNotice = await ctx.update({ ...retryNotice, text: msg });
         else retryNotice = await ctx.add({ type: 'notice', level: 'warn', text: msg, code: 'RETRY' });
@@ -840,9 +912,8 @@ export class NativeEngine implements Engine {
 
   // ───────────── tool execution ─────────────
 
-  private async runTools(ctx: TurnContext, calls: ToolCall[], toolItems: Map<string, ToolItem>, byName: Map<string, ToolBinding>, _history: HistoryMsg[]): Promise<ToolMsg[]> {
-    const results = new Map<string, ToolMsg>();
-    const interrupted = (c: ToolCall): ToolMsg => ({ role: 'tool', callId: c.id, name: c.name, custom: c.custom, isError: true, output: 'Interrupted by the user before this tool ran.' });
+  private async runTools(ctx: TurnContext, calls: ToolCall[], toolItems: Map<string, ToolItem>, byName: Map<string, ToolBinding>, history: HistoryMsg[]): Promise<void> {
+    const sub = this.subs.has(ctx);
     let i = 0;
     try {
       while (i < calls.length) {
@@ -851,33 +922,33 @@ export class NativeEngine implements Engine {
         if (byName.get(calls[i].name)?.parallel) {
           while (i + batch.length < calls.length && byName.get(calls[i + batch.length].name)?.parallel) batch.push(calls[i + batch.length]);
         }
+        // Let the assistant request and any earlier results reach disk before starting
+        // another batch. Sub-agents only have an in-memory history of their own.
+        if (!sub) await this.writeChains.get(ctx.thread.id);
+        if (ctx.signal.aborted) throw abortError();
+        if (!sub && this.unsaved.has(ctx.thread.id)) throw new ToolError('Could not save conversation history. No further tools were run. Check disk space and permissions before retrying.');
         const out = await Promise.all(batch.map((c) => this.execOne(ctx, c, toolItems.get(c.id)!, byName.get(c.name))));
         batch.forEach((c, k) => {
           const again = this.countRepeat(ctx, c);
           // The same call again and again will not start giving a different answer: say so (dsh does at 3, 5 and 8).
           if (REPEAT_NUDGES.includes(again)) out[k] = { ...out[k], output: `${out[k].output}\n\n[The same \`${c.name}\` call with the same arguments has now been made ${again} times in a row, and the result has not changed. Repeating it will not help: try a different approach, or tell the user what is blocking you.]` };
-          results.set(c.id, out[k]);
         });
+        if (sub) history.push(...out);
+        else this.push(ctx.thread.id, history, ...out);
         i += batch.length;
         if (ctx.signal.aborted) throw abortError();
       }
     } catch (e) {
-      if (!(isAbort(e) || ctx.signal.aborted)) throw e;
-      for (const c of calls) {
-        if (results.has(c.id)) continue;
-        results.set(c.id, interrupted(c));
+      const aborted = isAbort(e) || ctx.signal.aborted;
+      // repairAfterInterrupt fills only the unfinished tail, not the completed batches.
+      for (const c of calls.slice(i)) {
         const it = toolItems.get(c.id);
-        if (it && (it.status === 'running' || it.status === 'pending')) await ctx.update({ ...it, status: 'cancelled' });
+        if (it && (it.status === 'running' || it.status === 'pending')) {
+          await ctx.update({ ...it, status: aborted ? 'cancelled' : 'failed', error: aborted ? undefined : errMessage(e) });
+        }
       }
-      // Record what did finish, then unwind the turn (a sub-agent's history is its own and is discarded).
-      if (!this.subs.has(ctx)) {
-        const msgs = calls.map((c) => results.get(c.id)!);
-        const hist = await this.history(ctx.thread.id);
-        this.push(ctx.thread.id, hist, ...msgs);
-      }
-      throw abortError();
+      throw aborted ? abortError() : e;
     }
-    return calls.map((c) => results.get(c.id)!);
   }
 
   /** How many times in a row this exact call has now been made in the turn. */
@@ -1025,7 +1096,7 @@ export class NativeEngine implements Engine {
         }
         break;
       }
-      history.push(...(await this.runTools(sub, calls, res.toolItems, byName, history)));
+      await this.runTools(sub, calls, res.toolItems, byName, history);
     }
     const out = report || 'The sub-agent finished without writing a report.';
     return { output: out, display: [...log, log.length ? '' : undefined, out].filter((l) => l !== undefined).join('\n') };
@@ -1235,7 +1306,7 @@ export class NativeEngine implements Engine {
     // The user's own last words: not a note the harness put in their place (a background job that
     // finished, an interruption, a request to continue after the output limit).
     const ownText = (p: UserPart) => p.t === 'text' && !HARNESS_NOTE.test(p.text);
-    const lastUser = [...history].reverse().find((m) => m.role === 'user' && m.parts.some(ownText)) as Extract<HistoryMsg, { role: 'user' }> | undefined;
+    const lastUser = [...history].reverse().find((m) => m.role === 'user' && m.parts.some((p) => p.t === 'image' || ownText(p))) as Extract<HistoryMsg, { role: 'user' }> | undefined;
     const req: ModelRequest = {
       ...this.baseRequest(ctx, COMPACT_SYSTEM, [...slim, { role: 'user', parts: [{ t: 'text', text: COMPACT_REQUEST }] }], specs),
       purpose: 'compact',
@@ -1263,6 +1334,7 @@ export class NativeEngine implements Engine {
             t: 'text',
             text: `The earlier part of this conversation was summarised to free up context. Summary:\n\n<summary>\n${summary}\n</summary>${lastText ? `\n\nThe user's most recent message, verbatim:\n\n${truncateMiddle(lastText, 20_000).text}` : ''}\n\nContinue from here. Re-read files before editing them, since you no longer have their contents.`,
           },
+          ...(lastUser?.parts.filter((p) => p.t === 'image') ?? []),
         ],
       },
     ];

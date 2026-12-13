@@ -1,7 +1,8 @@
-import { ArrowUp, AtSign, AudioLines, Check, ChevronDown, CornerDownLeft, CornerDownRight, File as FileIcon, Folder, FoldVertical, ListChecks, ListEnd, ListTodo, Lock, MessagesSquare, Mic, Paperclip, Pause, Pencil, Play, Plus, Settings2, ShieldCheck, ShieldOff, ShieldQuestion, Slash, Sparkles, Target, TextQuote, X, Zap } from 'lucide-react';
+import { ArrowUp, AtSign, AudioLines, Check, ChevronDown, CornerDownLeft, CornerDownRight, File as FileIcon, Folder, FoldVertical, ListChecks, ListEnd, Lock, MessagesSquare, Mic, Paperclip, Pause, Pencil, Play, Plus, Settings2, ShieldCheck, ShieldOff, ShieldQuestion, Slash, Sparkles, Target, TextQuote, X, Zap } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Attachment, CommandInfo, ContextParts, GitStatus, ID, Item, PermissionMode, Thread, ThreadGoal, Workspace } from '../../../shared/types.ts';
+import { matchesModel } from '../modelPicker.ts';
 import { runLocalCommand } from '../commands.ts';
 import { ApiError, api } from '../api.ts';
 import type { SendMode } from '../api.ts';
@@ -11,7 +12,7 @@ import { actions, isDraftId, reportError, toast, usableModel, useModels, useProv
 import type { ModelChoice } from '../store.ts';
 import '../i18n/mcp.ts';
 import '../i18n/settings.ts';
-import { Dropdown, IconButton, ModelGlyph, Popover, Spinner, ThinkIcon, useNow } from '../ui.tsx';
+import { Dropdown, IconButton, ModelGlyph, Popover, Spinner, useNow } from '../ui.tsx';
 import type { MenuEntry } from '../ui.tsx';
 import { compact, cx, duration, familyOf, modelLabel, providerName } from '../util.ts';
 import { quotePreview, quotedMessage, splitQuoted } from '../quotes.ts';
@@ -21,6 +22,7 @@ import { FileChip } from './FileRef.tsx';
 import { ActivityPill, ChangesPill, activityOf } from './PillCards.tsx';
 import { ReplyBox } from './SelectionReply.tsx';
 import type { Anchor } from './SelectionReply.tsx';
+import { WorktreeChip } from './Worktree.tsx';
 import { StatusModal } from './StatusModal.tsx';
 import { setProviderView } from './settings/provider/state.ts';
 
@@ -63,34 +65,57 @@ function openProviderSettings(): void {
 
 // ───────────────────────────── pickers ─────────────────────────────
 
-function ModelList({ thread, onPick }: { thread: Thread; onPick: () => void }) {
+function ModelList({ thread, onPick, query }: { thread: Thread; onPick: () => void; query: string }) {
   const t = useT();
   const models = useModels();
   const isMobile = useStore((s) => s.isMobile);
   const hints = useProviderHints();
   const chatGptPlan = t('official.billing.chatgpt-plan');
-  const [q, setQ] = useState('');
+  const [q, setQ] = useState(query);
+  const [cursor, setCursor] = useState(0);
+  const list = useRef<HTMLDivElement>(null);
   const groups = useMemo(() => {
     const needle = q.trim().toLowerCase();
     // One group per provider, never per name: two providers may be called the same.
     const map = new Map<string, { id: string; name: string; hint?: string; items: ModelChoice[] }>();
     for (const m of models) {
       const hint = [m.provider.officialAccount === 'chatgpt' ? chatGptPlan : undefined, hints.get(m.provider.id)].filter(Boolean).join(' · ');
-      if (needle && !`${m.model.id} ${m.model.name ?? ''} ${m.provider.name} ${hint ?? ''}`.toLowerCase().includes(needle)) continue;
+      if (needle && !matchesModel(m, needle, hint)) continue;
       const g = map.get(m.provider.id) ?? { id: m.provider.id, name: m.provider.name, hint, items: [] };
       g.items.push(m);
       map.set(m.provider.id, g);
     }
     return [...map.values()];
   }, [models, q, hints, chatGptPlan]);
+  const results = useMemo(() => groups.flatMap((g) => g.items), [groups]);
+  const selected = results[cursor] ?? results[0];
+  const pick = (m: ModelChoice) => {
+    void actions.patchThread(thread.id, { model: m.ref });
+    onPick();
+  };
+  useLayoutEffect(() => {
+    list.current?.querySelector('.focus')?.scrollIntoView({ block: 'nearest' });
+  }, [selected]);
   return (
     <>
-      {models.length > 7 ? (
-        <div className="picker-search">
-          <input className="input" autoFocus={!isMobile} placeholder={t('composer.searchModels')} value={q} onChange={(e) => setQ(e.target.value)} />
-        </div>
-      ) : null}
-      <div className="popover-scroll">
+      <div className="picker-search">
+        <input
+          className="input" autoFocus={!isMobile} placeholder={t('composer.searchModels')} aria-label={t('composer.searchModels')}
+          value={q} onChange={(e) => { setQ(e.target.value); setCursor(0); }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || !results.length) return;
+            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              const d = e.key === 'ArrowDown' ? 1 : -1;
+              setCursor((i) => (i + d + results.length) % results.length);
+            } else if (e.key === 'Enter' && selected) {
+              e.preventDefault();
+              pick(selected);
+            }
+          }}
+        />
+      </div>
+      <div ref={list} className="popover-scroll">
         {groups.length === 0 ? <div className="menu-label">{models.length ? t('composer.noMatch') : t('composer.noModelsTitle')}</div> : null}
         {groups.map((g) => (
           <div key={g.id}>
@@ -104,11 +129,9 @@ function ModelList({ thread, onPick }: { thread: Thread; onPick: () => void }) {
                 <button
                   key={`${m.ref.providerId}/${m.ref.modelId}`}
                   type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    void actions.patchThread(thread.id, { model: m.ref });
-                    onPick();
-                  }}
+                  className={cx('menu-item', selected === m && 'focus')}
+                  onMouseMove={() => setCursor(results.indexOf(m))}
+                  onClick={() => pick(m)}
                 >
                   <ModelGlyph family={familyOf(m.model, m.provider)} size={15} />
                   <span className="grow ellipsis">{modelLabel(m.model)}</span>
@@ -164,6 +187,16 @@ function PermList({ thread, onPick }: { thread: Thread; onPick: () => void }) {
   const t = useT();
   return (
     <div className="popover-scroll">
+      <button type="button" className="menu-item" aria-pressed={!!thread.planMode} onClick={() => {
+        void actions.patchThread(thread.id, { planMode: !thread.planMode });
+        onPick();
+      }}>
+        <ListChecks size={16} />
+        <span>{t('composer.plan')}</span>
+        <span className="menu-hint">Shift+Tab</span>
+        {thread.planMode ? <Check className="menu-check" size={15} /> : null}
+      </button>
+      <div className="menu-sep" />
       {PERMS.map((p) => {
         const I = PERM_ICON[p];
         return (
@@ -488,6 +521,8 @@ function GoalPill({ thread }: { thread: Thread }) {
 
 interface Suggest {
   kind: 'file' | 'command';
+  /** Opened from the menu over existing text. Choosing a command prefixes the draft. */
+  prepend?: boolean;
   /** Start index of the token being completed. */
   from: number;
   query: string;
@@ -512,6 +547,59 @@ interface SuggestRow {
   group?: string;
   /** Enter runs it at once (a built-in command that needs no argument), rather than completing it. */
   run?: boolean;
+}
+
+/** Keep keyboard selection in the list and place the description by that row.
+ * The description lives outside the scrolling box so long lists do not clip it. */
+function SuggestionList({ id, rows, selected, commands, select, choose }: {
+  id: string; rows: SuggestRow[]; selected: number; commands: boolean;
+  select: (i: number) => void; choose: (row: SuggestRow) => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const hint = useRef<HTMLDivElement>(null);
+  const position = useCallback(() => {
+    const el = list.current;
+    const help = hint.current;
+    const row = el?.querySelector<HTMLElement>('.focus');
+    if (!el || !row || !help) return;
+    const y = row.offsetTop - el.scrollTop;
+    help.hidden = y + row.offsetHeight <= 0 || y >= el.clientHeight;
+    help.style.top = `${Math.max(0, Math.min(y, window.innerHeight - el.getBoundingClientRect().top - help.offsetHeight - 8))}px`;
+  }, []);
+  useLayoutEffect(() => {
+    const el = list.current;
+    const row = el?.querySelector<HTMLElement>('.focus');
+    if (!el || !row) return;
+    if (row.offsetTop < el.scrollTop) el.scrollTop = row.offsetTop - 5;
+    else if (row.offsetTop + row.offsetHeight > el.scrollTop + el.clientHeight) el.scrollTop = row.offsetTop + row.offsetHeight - el.clientHeight + 5;
+    // The parent positions its portal in a layout effect after its children.
+    const frame = requestAnimationFrame(position);
+    return () => cancelAnimationFrame(frame);
+  }, [selected, rows, position]);
+  return (
+    <>
+      <div ref={list} className="popover-scroll" id={id} role="listbox" onScroll={position}>
+        {rows.map((r, i) => {
+          const I = r.icon;
+          return (
+            <div key={r.key} role="presentation">
+              {!commands && r.group && (i === 0 || rows[i - 1].group !== r.group) ? <div className="menu-label">{r.group}</div> : null}
+              <button
+                type="button" className={cx('menu-item', i === selected && 'focus')} id={`${id}-${i}`}
+                role="option" aria-selected={i === selected} aria-label={r.detail ? `${r.label}: ${r.detail}` : r.label}
+                onMouseMove={() => select(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => choose(r)}
+              >
+                {!commands ? <I size={15} strokeWidth={1.75} /> : null}
+                <span className="suggest-label">{commands ? r.label.slice(1) : r.label}</span>
+                {!commands && r.detail ? <span className="suggest-detail ellipsis">{r.detail}</span> : null}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      {commands && rows[selected]?.detail ? <div className="suggest-help" ref={hint} aria-hidden>{rows[selected].detail}</div> : null}
+    </>
+  );
 }
 
 /** Conversations that match what follows `@`, newest first: referencing one lets the agent read it. */
@@ -540,7 +628,7 @@ function commandText(c: CommandInfo, t: typeof translate): string {
 }
 
 /** Built-in commands that act on the app and work on a start page too, before the conversation exists. */
-const DRAFT_LOCAL = new Set(['model', 'permissions', 'approvals', 'fast', 'plan', 'status', 'diff', 'settings', 'config', 'usage', 'mcp', 'import', 'resume', 'history', 'pwd', 'mention']);
+const DRAFT_LOCAL = new Set(['model', 'autocompact', 'permissions', 'approvals', 'fast', 'plan', 'status', 'diff', 'settings', 'config', 'usage', 'mcp', 'import', 'resume', 'history', 'pwd', 'mention']);
 /** Built-in commands about a conversation that exists: a start page neither offers nor sends them. */
 const NEEDS_THREAD = new Set(['new', 'clear', 'compact', 'rename', 'fork', 'side', 'btw', 'delete', 'copy', 'export', 'recap']);
 
@@ -550,12 +638,12 @@ type SpeechRec = { lang: string; continuous: boolean; interimResults: boolean; s
 type SpeechCtorT = new () => SpeechRec;
 
 const SpeechCtor: SpeechCtorT | undefined = (window as unknown as { SpeechRecognition?: SpeechCtorT }).SpeechRecognition ?? (window as unknown as { webkitSpeechRecognition?: SpeechCtorT }).webkitSpeechRecognition;
-/** Set once the browser's recognition service turns out to be unusable (e.g. inside Electron). */
+/** Set once the browser's recognition service turns out to be unusable. */
 let speechBroken = false;
 const SILENCE_MS = 1600;
 const CLIP_MAX_MS = 60_000;
 
-const canSpeech = () => !!SpeechCtor && !window.scDesktop && !speechBroken;
+const canSpeech = () => !!SpeechCtor && !speechBroken;
 const canRecord = () => !!navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined';
 const voiceAvailable = () => window.isSecureContext && (canSpeech() || canRecord());
 const speechLang = () => (getLocale() === 'zh-CN' ? 'zh-CN' : getLocale() === 'fr' ? 'fr-FR' : 'en-US');
@@ -933,7 +1021,7 @@ function ActionSlot({ face, voice, isMobile, onStop, onSend }: { face: 'voice' |
         {live ? voice.phase === 'transcribing' ? <Spinner size={13} /> : <Wave /> : <AudioLines size={isMobile ? 21 : 15} strokeWidth={1.75} />}
       </button>
       <button type="button" className={cx('send-btn', face === 'send' && 'on')} title={t('composer.send')} aria-label={t('composer.send')} aria-hidden={face !== 'send'} tabIndex={face === 'send' ? 0 : -1} onClick={onSend}>
-        <ArrowUp size={isMobile ? 21 : 15} strokeWidth={2.4} />
+        {isMobile ? <ArrowUp size={20} strokeWidth={2.2} /> : <CornerDownLeft size={18} strokeWidth={1.8} />}
       </button>
       <button type="button" className={cx('send-btn stop', face === 'stop' && 'on')} title={t('composer.stop')} aria-label={t('composer.stop')} aria-hidden={face !== 'stop'} tabIndex={face === 'stop' ? 0 : -1} onClick={onStop}>
         <span className="stop-square" />
@@ -946,10 +1034,10 @@ function ActionSlot({ face, voice, isMobile, onStop, onSend }: { face: 'voice' |
 
 /**
  * The message box. On a workspace's start page `thread` is a draft (see `isDraftId`): the choices
- * made in it wait in the store, and sending creates the conversation. `header` sits on top of the
- * box (the start page's folder strip); `placeholder` replaces the usual hint.
+ * made in it wait in the store, and sending creates the conversation. The workspace
+ * controls sit under the field, while notices like a removed worktree stay above it.
  */
-export function Composer({ thread, workspace, items, git, chatOnly, header, placeholder }: { thread: Thread; workspace: Workspace; items: Item[]; git?: GitStatus; chatOnly: boolean; header?: React.ReactNode; placeholder?: string }) {
+export function Composer({ thread, workspace, items, git, chatOnly, header, workspaceTools, placeholder }: { thread: Thread; workspace: Workspace; items: Item[]; git?: GitStatus; chatOnly: boolean; header?: React.ReactNode; workspaceTools?: React.ReactNode; placeholder?: string }) {
   const t = useT();
   const isMobile = useStore((s) => s.isMobile);
   const providers = useStore((s) => s.providers);
@@ -966,11 +1054,16 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   const [uploading, setUploading] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [menu, setMenu] = useState<'model' | 'effort' | 'perm' | 'plus' | null>(null);
+  const [modelQuery, setModelQuery] = useState('');
   const [suggest, setSuggest] = useState<Suggest | null>(null);
   const [rows, setRows] = useState<SuggestRow[]>([]);
   const [sel, setSel] = useState(0);
   const ta = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLDivElement>(null);
+  const listId = useId();
+  const session = useStore((s) => s.sessions[thread.sessionId]);
+  const hasSuggestions = !!suggest && rows.length > 0;
+  const commandMenu = suggest?.kind === 'command';
   const modelRef = useRef<HTMLButtonElement>(null);
   const effortRef = useRef<HTMLButtonElement>(null);
   const permRef = useRef<HTMLButtonElement>(null);
@@ -1020,7 +1113,14 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   const canSteer = choice?.provider.type !== 'acp';
   const steerKey = sendKey === 'enter' ? t('common.key.enter') : `${/Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘' : 'Ctrl+'}${t('common.key.enter')}`;
   const canSend = (text.trim().length > 0 || attachments.length > 0 || quotes.length > 0) && uploading === 0;
-  const closeMenu = useCallback(() => setMenu(null), []);
+  const closeMenu = useCallback(() => {
+    setMenu(null);
+    setModelQuery('');
+  }, []);
+  const finishPick = () => {
+    closeMenu();
+    if (!isMobile) ta.current?.focus();
+  };
 
   const voice = useVoice(
     {
@@ -1085,10 +1185,31 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     [thread.id],
   );
   /** Change the field and its saved draft together (for commands that may leave the conversation right away). */
-  const setField = (s: string) => {
+  const setField = useCallback((s: string) => {
+    textRef.current = s;
     setText(s);
     pendingDraft.current = { id: thread.id, text: s };
-  };
+  }, [thread.id]);
+
+  // A starter can arrive before the debounced draft has reached the store.
+  useEffect(() => {
+    const append = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId: ID; text: string }>).detail;
+      if (detail?.threadId !== thread.id || typeof detail.text !== 'string') return;
+      event.preventDefault();
+      const current = textRef.current;
+      const next = current ? `${current}\n\n${detail.text}` : detail.text;
+      setField(next);
+      actions.setDraft(thread.id, next);
+      setSuggest(null);
+      ta.current?.focus();
+      requestAnimationFrame(() => {
+        if (liveThread.current === thread.id) ta.current?.setSelectionRange(next.length, next.length);
+      });
+    };
+    window.addEventListener('sc:append-draft', append);
+    return () => window.removeEventListener('sc:append-draft', append);
+  }, [thread.id, setField]);
 
   // Grow with the content, up to a share of the viewport.
   useLayoutEffect(() => {
@@ -1096,7 +1217,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     if (!el) return;
     el.style.height = '0px';
     el.style.height = `${Math.min(el.scrollHeight, Math.max(120, window.innerHeight * 0.38))}px`;
-  }, [text, isMobile]);
+  }, [text, isMobile, running, canSteer]);
 
   useEffect(() => {
     if (!isMobile) ta.current?.focus();
@@ -1159,7 +1280,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
   const applySuggest = (row: SuggestRow) => {
     if (!suggest) return;
     const el = ta.current;
-    const caret = el?.selectionStart ?? text.length;
+    const caret = suggest.prepend ? 0 : el?.selectionStart ?? text.length;
     const next = text.slice(0, suggest.from) + row.insert + text.slice(caret);
     setText(next);
     setSuggest(null);
@@ -1225,7 +1346,10 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
         items,
         chatOnly,
         setText: setField,
-        openMenu: (m) => setMenu(m),
+        openMenu: (m, query) => {
+          setModelQuery(query ?? '');
+          setMenu(m === 'perm' && isMobile ? 'model' : m);
+        },
         showStatus: () => setStatusOpen(true),
         fastAvailable: fastOk,
         startMention: () => {
@@ -1248,6 +1372,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
       return;
     }
     const typed = body;
+    const unsent = spoken ?? text;
     if (quoted.length) body = quotedMessage(quoted, typed);
     const sent = attachments;
     setField('');
@@ -1261,12 +1386,13 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
       // Not sent: the quote cards come back (before any added since), and the text and files.
       if (quoted.length) actions.setQuotes(id, [...quoted, ...(useStore.getState().quotes[id] ?? [])]);
       if (showing(id)) {
-        setText(typed);
-        setAttachments(sent);
+        // A following message or upload may already be in progress.
+        setText((cur) => unsent && cur ? `${unsent}\n\n${cur}` : unsent || cur);
+        setAttachments((cur) => [...sent, ...cur]);
       } else {
         // The field shows another conversation by now (or none): the message goes back to its own draft.
         const cur = useStore.getState().drafts[id];
-        actions.setDraft(id, cur ? `${cur}\n\n${typed}` : typed);
+        actions.setDraft(id, unsent && cur ? `${unsent}\n\n${cur}` : unsent || cur || '');
         park(id, sent);
       }
     }
@@ -1280,49 +1406,66 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
     if (sendNow && actions.takeSendNow(thread.id)) void submitRef.current();
   }, [sendNow, thread.id]);
 
+  // Send, recall and dismiss compete for the same queue entry. Only restore after
+  // an acknowledged removal. A stale entry already consumed on the server returns 409.
+  const queuePending = useRef(new Set<ID>());
+  const withQueued = (id: ID, work: () => Promise<unknown>) => {
+    if (queuePending.current.has(id)) return;
+    queuePending.current.add(id);
+    void work().catch(reportError).finally(() => queuePending.current.delete(id));
+  };
+
   /** Send a queued message now: into the running turn, or (none running) as the next one. */
   const sendQueuedNow = (q: Thread['queued'][number]) => {
-    void api
-      .sendQueued(thread.id, q.id)
-      .then((r) => {
-        if (r.queued) toast(t('composer.cannotSteer'), 'info', 3000);
-      })
-      .catch(reportError);
+    withQueued(q.id, async () => {
+      const r = await api.sendQueued(thread.id, q.id);
+      if (r.queued) toast(t('composer.cannotSteer'), 'info', 3000);
+    });
   };
 
   /** Take a queued message back into the field to change it (it leaves the queue). */
   const editQueued = (q: Thread['queued'][number]) => {
     const id = thread.id;
-    void api
-      .removeQueued(id, q.id)
-      .then(() => {
-        // Its quotes come back as quote cards, the rest into the field.
-        const back = splitQuoted(q.text);
-        for (const x of back.quotes) actions.addQuote(id, x);
-        if (!showing(id)) {
-          // The field shows another conversation by now (or none): the text and files go back to
-          // their own conversation, with its quotes, not into the one on screen.
-          const cur = useStore.getState().drafts[id];
-          if (back.text) actions.setDraft(id, cur?.trim() ? `${cur.replace(/\s+$/, '')}\n\n${back.text}` : back.text);
-          if (q.attachments?.length) park(id, q.attachments);
-          return;
-        }
-        // (What is in the field now: something may have been typed while the request was out.)
-        const text = textRef.current;
-        setText(text.trim() ? (back.text ? `${text.replace(/\s+$/, '')}\n\n${back.text}` : text) : back.text);
-        if (q.attachments?.length) setAttachments((l) => [...l, ...q.attachments!]);
-        requestAnimationFrame(() => {
-          const el = ta.current;
-          el?.focus();
-          el?.setSelectionRange(el.value.length, el.value.length);
-        });
-      })
-      .catch(reportError);
+    withQueued(q.id, async () => {
+      await api.removeQueued(id, q.id);
+      // Its quotes come back as quote cards, the rest into the field.
+      const back = splitQuoted(q.text);
+      for (const x of back.quotes) actions.addQuote(id, x);
+      if (!showing(id)) {
+        // The field shows another conversation by now (or none): the text and files go back to
+        // their own conversation, with its quotes, not into the one on screen.
+        const cur = useStore.getState().drafts[id];
+        if (back.text) actions.setDraft(id, cur?.trim() ? `${cur.replace(/\s+$/, '')}\n\n${back.text}` : back.text);
+        if (q.attachments?.length) park(id, q.attachments);
+        return;
+      }
+      // (What is in the field now: something may have been typed while the request was out.)
+      if (back.text) setText((cur) => cur ? `${cur}\n\n${back.text}` : back.text);
+      if (q.attachments?.length) setAttachments((l) => [...l, ...q.attachments!]);
+      requestAnimationFrame(() => {
+        const el = ta.current;
+        el?.focus();
+        el?.setSelectionRange(el.value.length, el.value.length);
+      });
+    });
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Never act on keys that belong to an input method's composition (Chinese, Japanese…).
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.altKey && e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      setSuggest(null);
+      setModelQuery('');
+      setMenu('model');
+      return;
+    }
+    // Toggle planning only. A keyboard shortcut must never grant broader permissions.
+    if (!chatOnly && e.key === 'Tab' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if (!e.repeat) void actions.patchThread(thread.id, { planMode: !thread.planMode });
+      return;
+    }
     if (suggest && rows.length) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -1339,7 +1482,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
         const row = rows[Math.min(sel, rows.length - 1)];
         // As in Codex, Enter on a command that needs nothing more runs it; Tab only completes.
         // (Not with files or quote cards waiting: sent with them it would only be text.)
-        if (e.key === 'Enter' && row.run && suggest.kind === 'command' && !attachments.length && !quotes.length) {
+        if (e.key === 'Enter' && row.run && suggest.kind === 'command' && !suggest.prepend && e.currentTarget.selectionStart === text.length && !attachments.length && !quotes.length) {
           setSuggest(null);
           void submit(row.insert.trim());
           return;
@@ -1423,7 +1566,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
                 <span className="grow ellipsis">{quotePreview(q.text)}</span>
                 {!running || canSteer ? <IconButton icon={CornerDownLeft} size="sm" label={running ? t('composer.sendQueuedNow') : t('composer.sendQueuedIdle')} onClick={() => sendQueuedNow(q)} /> : null}
                 <IconButton icon={Pencil} size="sm" label={t('composer.editQueued')} onClick={() => editQueued(q)} />
-                <IconButton icon={X} size="sm" label={t('composer.removeQueued')} onClick={() => void api.removeQueued(thread.id, q.id).catch(reportError)} />
+                <IconButton icon={X} size="sm" label={t('composer.removeQueued')} onClick={() => withQueued(q.id, () => api.removeQueued(thread.id, q.id))} />
               </div>
             ))}
           </div>
@@ -1432,7 +1575,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
         {header}
         <div
           ref={box}
-          className={cx('composer', dragging && 'dragging', thread.planMode && 'plan', header != null && 'with-header')}
+          className={cx('composer', dragging && 'dragging', thread.planMode && 'plan')}
           onDragOver={(e) => {
             if (e.dataTransfer.types.includes('Files')) {
               e.preventDefault();
@@ -1452,23 +1595,8 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
         >
           {dragging ? <div className="composer-drop">{t('composer.dropHere')}</div> : null}
 
-          <Popover open={!!suggest && rows.length > 0} onClose={() => setSuggest(null)} anchor={box} placement="top-start" width={isMobile ? undefined : 420} noSheet className="suggest">
-            <div className="popover-scroll">
-              {rows.map((r, i) => {
-                const I = r.icon;
-                const header = r.group && (i === 0 || rows[i - 1].group !== r.group) ? <div className="menu-label">{r.group}</div> : null;
-                return (
-                  <div key={r.key}>
-                    {header}
-                    <button type="button" className={cx('menu-item', i === sel && 'focus')} onMouseEnter={() => setSel(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => applySuggest(r)}>
-                      <I size={14} strokeWidth={1.75} />
-                      <span className="suggest-label">{r.label}</span>
-                      {r.detail ? <span className="suggest-detail ellipsis">{r.detail}</span> : null}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
+          <Popover open={hasSuggestions} onClose={() => setSuggest(null)} anchor={box} placement="top-start" offset={commandMenu ? 0 : 6} width={commandMenu ? 254 : 420} noSheet className={cx('suggest', commandMenu && 'commands')}>
+            <SuggestionList id={listId} rows={rows} selected={sel} commands={commandMenu} select={setSel} choose={applySuggest} />
           </Popover>
 
           {quotes.length ? (
@@ -1551,75 +1679,41 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
             </div>
           ) : null}
 
-          <textarea
-            ref={ta}
-            className="composer-input"
-            rows={1}
-            value={text}
-            placeholder={placeholder ?? (running && !isMobile ? (canSteer ? t('composer.placeholderRunning', { key: steerKey }) : t('composer.placeholderRunningQueue')) : quotes.length ? t('composer.placeholderQuoted') : chatOnly ? t('composer.placeholderChat') : isMobile ? t('composer.placeholderMobile') : t('composer.placeholder'))}
-            onChange={(e) => {
-              setText(e.target.value);
-              refreshSuggest(e.target.value, e.target.selectionStart);
-            }}
-            onKeyDown={onKeyDown}
-            onKeyUp={(e) => {
-              if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) refreshSuggest(e.currentTarget.value, e.currentTarget.selectionStart);
-            }}
-            onClick={(e) => refreshSuggest(e.currentTarget.value, e.currentTarget.selectionStart)}
-            onPaste={(e) => {
-              const cd = e.clipboardData;
-              const files = [...cd.files];
-              // Office apps put a picture of the selection next to its text and HTML: that is a text paste.
-              const textWithPicture = files.every((f) => f.type.startsWith('image/')) && !!cd.getData('text/plain').trim() && cd.types.includes('text/html');
-              if (files.length && !textWithPicture) {
-                e.preventDefault();
-                void upload(files);
-              }
-            }}
-            enterKeyHint={isMobile ? 'enter' : 'send'}
-            spellCheck={false}
-            autoCapitalize="sentences"
-          />
-
-          <div className="composer-bar">
-            <IconButton icon={Plus} iconSize={isMobile ? 23 : 13} label={t('composer.attach')} btnRef={plusRef} active={menu === 'plus'} onClick={() => setMenu(menu === 'plus' ? null : 'plus')} className="round composer-plus" />
-            <Chip
-              btnRef={modelRef}
-              open={menu === 'model'}
-              onClick={() => setMenu(menu === 'model' ? null : 'model')}
-              className="chip-model"
-              caret={!isMobile}
-              title={choice ? `${modelText} · ${providerName(choice.provider, providerHintsNow)}` : undefined}
-              icon={<ModelGlyph family={familyOf(choice?.model, choice?.provider)} size={isMobile ? 23.5 : 14} mono />}
-              label={
-                <>
-                  {modelText}
-                  {choice ? <span className="chip-sub"> · {choice.provider.name}</span> : null}
-                </>
-              }
-              trailing={isMobile && thread.effort ? <span className="chip-effort">{effortLabel(thread.effort)}</span> : null}
+          <div className="composer-line">
+            <IconButton icon={Plus} iconSize={isMobile ? 22 : 19} label={t('composer.attach')} btnRef={plusRef} active={menu === 'plus'} onClick={() => setMenu(menu === 'plus' ? null : 'plus')} className="round composer-plus" />
+            <textarea
+              ref={ta}
+              className={cx('composer-input', commandMenu && !suggest.prepend && 'command')}
+              aria-label={placeholder ?? t('composer.placeholder')}
+              aria-autocomplete="list"
+              aria-controls={hasSuggestions ? listId : undefined}
+              aria-activedescendant={hasSuggestions ? `${listId}-${sel}` : undefined}
+              rows={1}
+              value={text}
+              placeholder={placeholder ?? (running && !isMobile ? (canSteer ? t('composer.placeholderRunning', { key: steerKey }) : t('composer.placeholderRunningQueue')) : quotes.length ? t('composer.placeholderQuoted') : chatOnly ? t('composer.placeholderChat') : isMobile ? t('composer.placeholderMobile') : t('composer.placeholder'))}
+              onChange={(e) => {
+                setText(e.target.value);
+                refreshSuggest(e.target.value, e.target.selectionStart);
+              }}
+              onKeyDown={onKeyDown}
+              onKeyUp={(e) => {
+                if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) refreshSuggest(e.currentTarget.value, e.currentTarget.selectionStart);
+              }}
+              onClick={(e) => refreshSuggest(e.currentTarget.value, e.currentTarget.selectionStart)}
+              onPaste={(e) => {
+                const cd = e.clipboardData;
+                const files = [...cd.files];
+                // Office apps put a picture of the selection next to its text and HTML: that is a text paste.
+                const textWithPicture = files.every((f) => f.type.startsWith('image/')) && !!cd.getData('text/plain').trim() && cd.types.includes('text/html');
+                if (files.length && !textWithPicture) {
+                  e.preventDefault();
+                  void upload(files);
+                }
+              }}
+              enterKeyHint={isMobile ? 'enter' : 'send'}
+              spellCheck={false}
+              autoCapitalize="sentences"
             />
-            {!isMobile && efforts.length ? <Chip btnRef={effortRef} open={menu === 'effort'} onClick={() => setMenu(menu === 'effort' ? null : 'effort')} icon={<ThinkIcon size={14} />} label={effortLabel(thread.effort) || t('composer.effort')} title={t('composer.effort')} className="chip-fixed" /> : null}
-            {!isMobile && !chatOnly ? <Chip btnRef={permRef} open={menu === 'perm'} onClick={() => setMenu(menu === 'perm' ? null : 'perm')} icon={<PermIcon size={13} strokeWidth={1.75} />} label={permLabel(thread.permissionMode)} title={t('composer.permission')} className="chip-fixed chip-perm" /> : null}
-            {!isMobile ? (
-              <>
-                <IconButton icon={Zap} iconSize={14} label={fastOk ? (thread.fast ? t('composer.fastOn') : t('composer.fast')) : t('composer.fastUnavailable')} active={thread.fast} disabled={!fastOk} onClick={() => void actions.patchThread(thread.id, { fast: !thread.fast })} />
-                {!chatOnly ? <IconButton icon={ListTodo} iconSize={14} label={thread.planMode ? t('composer.planOn') : t('composer.plan')} active={thread.planMode} onClick={() => void actions.patchThread(thread.id, { planMode: !thread.planMode })} /> : null}
-              </>
-            ) : null}
-            <span className="grow" />
-            <ContextRing thread={thread} />
-            <button
-              type="button"
-              className={cx('icon-btn mic-btn', voice.mode === 'dictate' && voice.phase !== 'transcribing' && 'listening')}
-              title={!voice.available ? t('composer.voiceUnavailable') : voice.mode === 'dictate' ? (voice.phase === 'transcribing' ? t('composer.transcribing') : t('composer.recording')) : t('composer.voice')}
-              aria-label={t('composer.voice')}
-              aria-pressed={voice.mode === 'dictate'}
-              disabled={!voice.available || voice.mode === 'voice' || (voice.mode === 'dictate' && voice.phase === 'transcribing')}
-              onClick={voice.toggleDictate}
-            >
-              {voice.mode === 'dictate' && voice.phase === 'transcribing' ? <Spinner size={13} /> : <Mic size={isMobile ? 23 : 14} strokeWidth={isMobile ? 1.6 : 1.75} />}
-            </button>
             {running && canSend ? (
               <button type="button" className="send-btn queue-btn later" title={isMobile ? t('composer.queueMobile') : t('composer.queue')} aria-label={t('composer.queueMobile')} onClick={() => void submit(undefined, 'queue')}>
                 <ListEnd size={isMobile ? 19 : 14} strokeWidth={2.2} />
@@ -1642,20 +1736,53 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
               onStop={() => actions.interrupt(thread.id)}
               onSend={() => void submit()}
             />
+            <button
+              type="button"
+              className={cx('icon-btn mic-btn', voice.mode === 'dictate' && voice.phase !== 'transcribing' && 'listening')}
+              title={!voice.available ? t('composer.voiceUnavailable') : voice.mode === 'dictate' ? (voice.phase === 'transcribing' ? t('composer.transcribing') : t('composer.recording')) : t('composer.voice')}
+              aria-label={t('composer.voice')}
+              aria-pressed={voice.mode === 'dictate'}
+              disabled={!voice.available || voice.mode === 'voice' || (voice.mode === 'dictate' && voice.phase === 'transcribing')}
+              onClick={voice.toggleDictate}
+            >
+              {voice.mode === 'dictate' && voice.phase === 'transcribing' ? <Spinner size={13} /> : <Mic size={isMobile ? 21 : 18} strokeWidth={isMobile ? 1.6 : 1.75} />}
+            </button>
           </div>
-          {choice?.provider.officialAccount === 'chatgpt' ? (
-            <div className="composer-account">
-              <span>{t('official.chatgpt.usingPlan')}</span>
-              <ChatGptUsageLink />
-            </div>
-          ) : null}
-          {unavailableAccount ? (
-            <div className="composer-account" role="status">
-              <span>{t(unavailableAccount.dormant ? 'official.composer.reconnect' : 'official.composer.modelUnavailable', { name: unavailableAccount.name })}</span>
-              <button type="button" onClick={openProviderSettings}>{t('official.composer.providerSettings')}</button>
-            </div>
-          ) : null}
         </div>
+        <div className="composer-bar">
+          <div className="composer-location">
+            {workspaceTools ?? (session ? <WorktreeChip session={session} workspace={workspace} /> : null)}
+          </div>
+          <span className="grow" />
+          {thread.fast || thread.planMode ? (
+            <button type="button" className="mode-indicator" onClick={() => setMenu('plus')} title={[thread.fast && t('composer.fastOn'), thread.planMode && t('composer.planOn')].filter(Boolean).join(' · ')}>
+              {thread.fast ? <Zap size={14} /> : null}
+              {thread.planMode ? <ListChecks size={16} /> : null}
+            </button>
+          ) : null}
+          <Chip
+            btnRef={modelRef} open={menu === 'model'} onClick={() => { setModelQuery(''); setMenu(menu === 'model' ? null : 'model'); }}
+            className="chip-model" caret={isMobile}
+            title={choice ? `${modelText} · ${providerName(choice.provider, providerHintsNow)} (Alt+M)` : t('status.model')}
+            label={modelText}
+            trailing={isMobile && thread.effort ? <span className="chip-effort">{effortLabel(thread.effort)}</span> : null}
+          />
+          {!isMobile && efforts.length ? <Chip btnRef={effortRef} open={menu === 'effort'} onClick={() => setMenu(menu === 'effort' ? null : 'effort')} caret={false} label={effortLabel(thread.effort) || t('composer.effort')} title={t('composer.effort')} className="chip-fixed chip-effort" /> : null}
+          {!isMobile && !chatOnly ? <Chip btnRef={permRef} open={menu === 'perm'} onClick={() => setMenu(menu === 'perm' ? null : 'perm')} caret={false} icon={<PermIcon size={15} strokeWidth={1.75} />} label={permLabel(thread.permissionMode)} title={t('composer.permission')} className="chip-fixed chip-perm" /> : null}
+          <ContextRing thread={thread} />
+        </div>
+        {choice?.provider.officialAccount === 'chatgpt' ? (
+          <div className="composer-account">
+            <span>{t('official.chatgpt.usingPlan')}</span>
+            <ChatGptUsageLink />
+          </div>
+        ) : null}
+        {unavailableAccount ? (
+          <div className="composer-account" role="status">
+            <span>{t(unavailableAccount.dormant ? 'official.composer.reconnect' : 'official.composer.modelUnavailable', { name: unavailableAccount.name })}</span>
+            <button type="button" onClick={openProviderSettings}>{t('official.composer.providerSettings')}</button>
+          </div>
+        ) : null}
 
         <input
           ref={fileInput}
@@ -1705,6 +1832,11 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
                   className="menu-item"
                   onClick={() => {
                     closeMenu();
+                    if (text) {
+                      setSuggest({ kind: 'command', from: 0, query: '', prepend: true });
+                      ta.current?.focus();
+                      return;
+                    }
                     setText('/');
                     requestAnimationFrame(() => {
                       ta.current?.focus();
@@ -1718,7 +1850,7 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
                 </button>
               </>
             ) : null}
-            {isMobile ? (
+            {fastOk || !chatOnly ? (
               <>
                 <div className="menu-sep" />
                 <button type="button" className="menu-item" disabled={!fastOk} onClick={() => void actions.patchThread(thread.id, { fast: !thread.fast })}>
@@ -1767,14 +1899,14 @@ export function Composer({ thread, workspace, items, git, chatOnly, header, plac
               ) : null}
             </div>
           ) : null}
-          <ModelList thread={thread} onPick={closeMenu} />
+          <ModelList thread={thread} query={modelQuery} onPick={finishPick} />
         </Popover>
         <Popover open={menu === 'effort'} onClose={closeMenu} anchor={effortRef} placement="top-start" width={270}>
-          <EffortList thread={thread} efforts={efforts} onPick={closeMenu} />
+          <EffortList thread={thread} efforts={efforts} onPick={finishPick} />
         </Popover>
         {statusOpen ? <StatusModal thread={thread} workspace={workspace} onClose={() => setStatusOpen(false)} /> : null}
         <Popover open={menu === 'perm'} onClose={closeMenu} anchor={permRef} placement="top-start" width={330}>
-          <PermList thread={thread} onPick={closeMenu} />
+          <PermList thread={thread} onPick={finishPick} />
         </Popover>
       </div>
     </div>

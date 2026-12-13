@@ -1,19 +1,4 @@
-/* ───────────── Design tokens ─────────────
-   Fonts are system-installed families only (no bundled web fonts), so font rasterisers
-   such as MacType can hook them. Users can override both stacks in Settings.
-
-   The UI stack, in the order the reference pictures call for:
-   - Latin on Windows: Segoe UI (the composer's labels in the Windows picture have exactly its
-     widths).
-   - Latin on macOS: the system font (SF), as in the macOS pictures — so it comes before any
-     CJK family, whose own Latin letters would otherwise be used.
-   - Chinese everywhere: PingFang SC where it is installed, then the platform's own.
-
-   The conversation itself is set in a second stack. In the Windows picture its Latin letters
-   are about 9% wider than Segoe UI at the same height, with digits of one width: that is
-   Segoe UI Variable in its small optical cut (measured against the font: whole lines agree to
-   within two pixels in 950). Windows 11 has that family; anywhere else the conversation falls
-   back to the UI stack. A font the user picks in Settings replaces both. */
+/* Brand-neutral UI, native system rendering by default; Settings can override each font. */
 :root {
   --font-ui: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
   --font-prose: "Segoe UI Variable Small", var(--font-ui);
@@ -38,9 +23,9 @@
 
   --sidebar-w: 275px;
   --panel-w: 275px;
-  --titlebar-h: 30px;
-  --tabs-h: 31px;
-  --col-w: 693px;
+  --titlebar-h: 42px;
+  --tabs-h: 36px;
+  --col-w: 880px;
 
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -51,29 +36,30 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  /* Near-black greys with the faintest green cast, sampled from the reference screenshots. */
-  --bg: #111313;
-  --bg-side: #0c100e;
-  --bg-elev: #181a1a;
-  --bg-pop: #1d201f;
-  --bg-hover: rgba(255, 255, 255, 0.05);
-  --bg-active: rgba(255, 255, 255, 0.085);
-  /* Opaque fill of the selected sidebar row and the active tab. */
-  --bg-selected: #212423;
-  --bg-input: #181a1a;
-  --border: #1d2221;
-  --border-strong: #2e3432;
-  --border-input: #252726;
-  --text: #ededed;
-  --text-2: #9b9f9e;
-  --text-3: #6a6e6d;
-  --text-4: #444948;
-  --text-side: #bcbdbd;
-  --accent: #5aa8f5;
-  --accent-strong: #3d8bf0;
+  --bg: #191919;
+  --bg-side: #141414;
+  --bg-elev: #242424;
+  --bg-pop: #303030;
+  --bg-hover: rgba(255, 255, 255, 0.065);
+  --bg-active: rgba(255, 255, 255, 0.11);
+  --bg-selected: #2c2c2c;
+  --bg-input: #292929;
+  --menu-hover: #4e4e4e;
+  --menu-rule: #474747;
+  --composer-bg: #303030;
+  --composer-edge: #414141;
+  --border: #2d2d2d;
+  --border-strong: #434343;
+  --border-input: #404040;
+  --text: #efefed;
+  --text-2: #bcbcb9;
+  --text-3: #979795;
+  --text-4: #676766;
+  --text-side: #d2d2cf;
+  --accent: #69adf5;
+  --accent-strong: #3486e0;
   --accent-bg: rgba(90, 168, 245, 0.14);
-  /* The muted blue of the "Coding" line under each session. */
-  --accent-soft: #5a8cad;
+  --accent-soft: #98b7cf;
   --green: #3fb950;
   --green-bg: rgba(63, 185, 80, 0.13);
   --red: #f0564f;
@@ -83,15 +69,15 @@
   --purple: #a882f7;
   --diff-plus: #6fbf73;
   --diff-minus: #e0796b;
-  --md-heading: #74c69d;
-  --bubble: #414342;
+  --md-heading: var(--text);
+  --bubble: #323232;
   /* The disc of a list bullet: lighter than the text beside it. */
   --bullet: #fafafa;
   --code-bg: rgba(255, 255, 255, 0.07);
-  --code-block: #181a1a;
+  --code-block: #232323;
   --stop: #dd2122;
   --backdrop: rgba(0, 0, 0, 0.52);
-  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-pop: 0 6px 22px #0004, 0 2px 5px #0002, 0 0 0 1px #ffffff14;
   --shadow-modal: 0 24px 80px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.07);
   --scroll-thumb: rgba(255, 255, 255, 0.14);
   --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
@@ -116,12 +102,16 @@
   --bg-active: rgba(0, 0, 0, 0.08);
   --bg-selected: #e9e9e9;
   --bg-input: #ffffff;
+  --menu-hover: #ebebea;
+  --menu-rule: #e3e3e2;
+  --composer-bg: #fff;
+  --composer-edge: #d8d8d5;
   --border: #e6e6e6;
   --border-strong: #d2d2d2;
   --border-input: #dcdcdc;
   --text: #1c1c1c;
   --text-2: #5c5c5c;
-  --text-3: #8a8a8a;
+  --text-3: #71716f;
   --text-4: #b4b4b4;
   --text-side: #2a2a2a;
   --accent: #1f6fe0;
@@ -130,7 +120,7 @@
   --accent-soft: #3a72a0;
   --diff-plus: #1a7f37;
   --diff-minus: #c4432f;
-  --md-heading: #1a7f4b;
+  --md-heading: var(--text);
   --green: #1a7f37;
   --green-bg: rgba(26, 127, 55, 0.1);
   --red: #cf222e;
@@ -641,9 +631,9 @@ svg {
   z-index: 1000;
   min-width: 160px;
   max-width: min(420px, calc(100vw - 16px));
-  max-height: min(70vh, 560px);
+  max-height: min(70dvh, 560px);
   background: var(--bg-pop);
-  border-radius: 12px;
+  border-radius: 14px;
   box-shadow: var(--shadow-pop);
   overflow: hidden;
   display: flex;
@@ -663,7 +653,8 @@ svg {
 }
 .popover-scroll {
   overflow: auto;
-  padding: 5px;
+  overscroll-behavior: contain;
+  padding: 6px;
 }
 /* Scrollers directly inside a floating layer paint that layer's colour themselves, so their
    text keeps subpixel rendering on scaled screens (see .chat-scroll). */
@@ -719,22 +710,24 @@ svg {
 .menu-item {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
-  min-height: 30px;
-  padding: 5px 9px;
-  border-radius: 7px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 8px;
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.4;
   text-align: left;
   transition: background 70ms ease;
 }
 .menu-item:hover:not(:disabled),
+.menu-item:focus-visible,
 .menu-item.focus {
-  background: var(--bg-hover);
+  background: var(--menu-hover);
 }
 .menu-item:active:not(:disabled) {
-  background: var(--bg-active);
+  background: color-mix(in srgb, var(--menu-hover), var(--text) 7%);
 }
 .menu-item:disabled {
   opacity: 0.45;
@@ -743,7 +736,7 @@ svg {
   color: var(--red);
 }
 .menu-item > svg {
-  color: var(--text-2);
+  color: inherit;
 }
 .menu-item.danger > svg {
   color: var(--red);
@@ -760,8 +753,8 @@ svg {
 }
 .menu-sep {
   height: 1px;
-  margin: 5px 6px;
-  background: var(--border);
+  margin: 6px 10px;
+  background: var(--menu-rule);
 }
 .menu-label {
   padding: 7px 9px 3px;
@@ -1067,23 +1060,6 @@ svg {
   padding: 10px 12px;
   white-space: pre;
   color: var(--text-2);
-}
-
-/* The phone layout sits on a slightly lifted grey (reference 3), the desktop one on near-black. */
-@media (max-width: 760px) {
-  :root:not([data-theme="light"]) {
-    --bg: #191b1a;
-    --bg-side: #141716;
-    --bg-elev: #1f2120;
-    --bg-input: #1f2120;
-    --border-input: #313735;
-    --bubble: #3a3c3b;
-    /* Text is lighter on the phone than on the desktop: prose and titles nearly white, the
-       secondary grey (tool rows, icons, chips) a clear step up (reference 3 and 5). */
-    --text: #fbfcfc;
-    --text-2: #aaacab;
-    --stop: #d82825;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

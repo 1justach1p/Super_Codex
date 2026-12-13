@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import type { Item, Provider, Thread, ToolItem } from '../shared/types.ts';
+import { codexVersion } from '../server/engines/codex/binary.ts';
 import { createCodexRuntime } from '../server/engines/codex/engine.ts';
 import type { CodexController, CodexEngine } from '../server/engines/codex/engine.ts';
 import { displayCommand, fileDiffs, rateLimitWindows, windowName } from '../server/engines/codex/mapper.ts';
@@ -70,6 +71,14 @@ before(async () => {
       'model_context_window = 1000000',
       'model_auto_compact_token_limit = 900000',
       'notify = ["notifier.exe", "--done"]',
+      'shell_environment_policy.exclude = ["EXISTING_*"]',
+      'profile = "work"',
+      '[profiles.work]',
+      'model_provider = "custom"',
+      'model = "work-default"',
+      'model_catalog_json = "work-catalog.json"',
+      'notify = ["work-notifier"]',
+      'shell_environment_policy.exclude = ["WORK_ONLY"]',
       '',
       '[model_providers.custom]',
       'name = "custom"',
@@ -198,6 +207,31 @@ test('mapper: windows, diffs and command display', () => {
   assert.equal(displayCommand('git status'), 'git status');
 });
 
+test('mapper: file headers do not hide content starting with repeated plus/minus signs', () => {
+  const hunk = '@@ -1,2 +1,2 @@\n--- old\n----\n+++ new\n++++\n';
+  for (const prefix of ['', '--- a/t\n+++ b/t\n', 'diff --git a/t b/t\n--- a/t\n+++ b/t\n']) {
+    const [d] = fileDiffs([{ path: 't', kind: { type: 'update', move_path: null }, diff: prefix + hunk }]);
+    assert.deepEqual([d.added, d.removed], [2, 2]);
+  }
+  assert.equal(fileDiffs([{ path: 't', kind: { type: 'add' }, diff: '--- a heading\nhello\n' }])[0].added, 2);
+  assert.equal(fileDiffs([{ path: 't', kind: { type: 'delete' }, diff: '--- heading\n+++ text\n' }])[0].removed, 2);
+});
+
+test('version: a nonstandard version is probed once until the executable changes', async () => {
+  const file = path.join(tmp, 'version.mjs');
+  const log = path.join(tmp, 'version-count');
+  const record = `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(log)}, 'x');`;
+  fs.writeFileSync(file, `${record} console.log('nightly');`);
+  const cli = { file: process.execPath, prefix: [file], resolved: file };
+  assert.deepEqual(await Promise.all([codexVersion(cli), codexVersion(cli)]), [undefined, undefined]);
+  assert.equal(await codexVersion(cli), undefined);
+  assert.equal(fs.readFileSync(log, 'utf8'), 'x');
+  fs.writeFileSync(file, `${record} console.log('codex-cli 9.8.7');`);
+  fs.utimesSync(file, 1, 1);
+  assert.equal(await codexVersion(cli), '9.8.7');
+  assert.equal(fs.readFileSync(log, 'utf8'), 'xx');
+});
+
 // ───────────── controller ─────────────
 
 test('controller: status, account, models, rate limits and launch overrides', async () => {
@@ -244,6 +278,9 @@ test('controller: status, account, models, rate limits and launch overrides', as
   assert.ok(flags.includes('model="gpt-fake-1"'), 'the third-party default model is replaced');
   const catalogFlag = flags.find((f) => f.startsWith('model_catalog_json='));
   assert.ok(catalogFlag, 'the CC Switch model catalog is replaced');
+  for (const flag of ['model_provider="openai"', 'model="gpt-fake-1"', 'notify=[]', catalogFlag]) {
+    assert.ok(flags.includes(`profiles.work.${flag}`), `missing profile override: ${flag}`);
+  }
   const catalogFile = JSON.parse(catalogFlag.slice('model_catalog_json='.length));
   const written = JSON.parse(fs.readFileSync(catalogFile, 'utf8')).models;
   assert.deepEqual(
@@ -371,6 +408,7 @@ test('turn: full demo with command approval allowed', async () => {
   assert.equal(controller.status().rateLimits?.[0].usedPercent, 50, 'account/rateLimits/updated is applied');
 
   const ts = calls('thread/start', from);
+  assert.equal(ts[0].params.modelProvider, 'openai');
   assert.equal(ts.length, 1);
   assert.equal(ts[0].params.cwd, store.workspaces.get(th.workspaceId)!.path);
   assert.equal(ts[0].params.approvalPolicy, 'on-request');
@@ -471,6 +509,7 @@ test('turn: resume on later turns (after unload and after a restart)', async () 
     [codexId],
   );
   assert.equal(calls('thread/start', from).length, 0);
+  assert.equal(calls('thread/resume', from)[0].params.modelProvider, 'openai');
 
   const before = store.threads.get(th.id)!.stats.inputTokens;
   await engine.shutdown();
@@ -611,6 +650,7 @@ test('compact and fork', async () => {
   const fork = await runtime.forkThread(th.id, firstTurnItem.id);
   const src = store.threads.get(th.id)!.engineState!;
   const f = calls('thread/fork', from)[0].params;
+  assert.equal(f.modelProvider, 'openai');
   assert.equal(f.threadId, src.codexThreadId);
   const turns = src.codexTurns as [string, string][];
   assert.equal(f.lastTurnId, turns[0][1], 'forking at the first turn keeps only that turn');
@@ -654,6 +694,10 @@ test('third-party provider: own process, key in the environment only', async () 
     assert.ok(flags.includes(f), `missing -c ${f} in ${JSON.stringify(flags)}`);
   }
   assert.ok(flags.includes('model_providers.sc.env_http_headers={ "X-Org" = "SC_CODEX_HEADER_0" }'));
+  const exclusion = 'shell_environment_policy.exclude=["EXISTING_*", "WORK_ONLY", "SC_CODEX_KEY", "SC_CODEX_HEADER_*"]';
+  assert.ok(flags.includes(exclusion));
+  for (const flag of [exclusion, 'model_provider="sc"', 'model="gw-model"', 'notify=[]']) assert.ok(flags.includes(`profiles.work.${flag}`));
+  assert.equal(calls('thread/start', from)[0].params.modelProvider, 'sc');
   const joined = argv.join(' ');
   assert.ok(!joined.includes('sk-test-secret-123'), 'the key never appears on the command line');
   assert.ok(!joined.includes('org-secret-456'), 'header values never appear on the command line');
@@ -668,6 +712,18 @@ test('third-party provider: own process, key in the environment only', async () 
   assert.deepEqual(calls('thread/start', from)[0].params.config, { model_context_window: 64000, model_auto_compact_token_limit: 57600 });
   const officialPid = readLog().find((e) => e.kind === 'start' && e.argv?.includes('model_provider="openai"'))!.pid;
   assert.notEqual(start.pid, officialPid);
+});
+
+test('an unexpected provider reported by the app-server stops the turn before sending user input', async () => {
+  const p = registry.create({ name: 'Mismatch', type: 'openai-responses', runner: 'cli', baseUrl: 'https://gateway.example', apiKey: 'fake', env: { FAKE_CODEX_PROVIDER: 'other' }, models: [{ id: 'test', custom: true }] });
+  const th = newThread({ providerId: p.id, modelId: 'test' });
+  const from = readLog().length;
+  await runtime.sendMessage(th.id, { text: 'ok' });
+  await waitIdle(th.id);
+  const outcome = turnEnd(await items(th.id));
+  assert.equal(outcome.status, 'failed');
+  assert.match(outcome.error ?? '', /different model provider/);
+  assert.equal(calls('turn/start', from).length, 0);
 });
 
 test('windows sandbox not set up: degrade with a notice', async () => {
@@ -740,7 +796,7 @@ test('handoff: turns Codex did not run reach a new session as a text record, onc
   assert.equal(turnText(calls('turn/start', mid)[0]), 'ok and again');
 });
 
-test('handoff: an imported Codex conversation continues as a fork of the original session', async () => {
+test('handoff: an imported Codex conversation continues from the local snapshot even when the source still exists', async () => {
   // A session Codex already knows (stands in for a rollout in ~/.codex/sessions).
   const original = newThread();
   await runtime.sendMessage(original.id, { text: 'ok hello' });
@@ -754,17 +810,16 @@ test('handoff: an imported Codex conversation continues as a fork of the origina
   await runtime.sendMessage(th.id, { text: 'ok continue the import' });
   await waitIdle(th.id);
   assert.equal(turnEnd(await items(th.id)).status, 'completed');
-  const forks = calls('thread/fork', from);
-  assert.equal(forks.length, 1);
-  assert.equal(forks[0].params.threadId, nativeId);
-  assert.equal(forks[0].params.cwd, store.workspaces.get(th.workspaceId)!.path);
-  assert.equal(calls('thread/start', from).length, 0);
-  // Codex has the conversation natively: no text record on top.
-  assert.equal(turnText(calls('turn/start', from)[0]), 'ok continue the import');
+  assert.equal(calls('thread/fork', from).length, 0);
+  assert.equal(calls('thread/resume', from).length, 0);
+  assert.equal(calls('thread/start', from)[0].params.cwd, store.workspaces.get(th.workspaceId)!.path);
+  const prompt = turnText(calls('turn/start', from)[0]);
+  assert.ok(prompt.includes('earlier question BETA') && prompt.endsWith('ok continue the import'));
+  assert.ok(!prompt.includes('ok hello'));
   const st = store.threads.get(th.id)!.engineState!;
   assert.ok(st.codexThreadId && st.codexThreadId !== nativeId, 'the original session is left alone');
 
-  // When the original cannot be forked, a new session gets the record instead.
+  // A deleted source is immaterial too.
   const lost = newThread();
   await store.replaceItems(lost.id, foreignTurn(lost.id, 'tu_imported', 'GAMMA'));
   store.updateThread(lost.id, { engineState: { imported: { source: 'codex', id: 'opaque', nativeId: 'thr_does_not_exist' } } });

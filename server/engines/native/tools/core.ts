@@ -73,6 +73,27 @@ function rel(env: Pick<ToolEnv, 'cwd'>, file: string): string {
   return r && !r.startsWith('..') && !path.isAbsolute(r) ? toPosix(r) : file;
 }
 
+export function countDiffLines(diff: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  // A hunk may itself contain lines starting with +++ or ---, even followed by a space.
+  const lines = diff.split('\n');
+  const hunk = lines.findIndex((line) => line.startsWith('@@ '));
+  const first = hunk >= 0 ? hunk + 1 : /^--- [^\n]*\n\+\+\+ /.test(diff) ? 2 : 0;
+  for (let i = first; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('+')) added++;
+    else if (line.startsWith('-')) removed++;
+  }
+  return { added, removed };
+}
+
+function lineCount(text: string): number {
+  let count = text && !text.endsWith('\n') ? 1 : 0;
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) count++;
+  return count;
+}
+
 export function makeDiff(file: string, before: string | null, after: string | null, kind: FileDiff['kind'], movedFrom?: string): FileDiff {
   const a = before ?? '';
   const b = after ?? '';
@@ -80,17 +101,14 @@ export function makeDiff(file: string, before: string | null, after: string | nu
   let removed = 0;
   let diff = '';
   if (a.length + b.length > 4_000_000) {
-    added = b ? b.split('\n').length : 0;
-    removed = a ? a.split('\n').length : 0;
+    added = lineCount(b);
+    removed = lineCount(a);
     diff = '(diff omitted: file too large)';
   } else {
     diff = createTwoFilesPatch(movedFrom ?? file, file, a, b, '', '', { context: 3 });
     // Drop the two "Index/====" lines the library prepends.
     diff = diff.replace(/^Index:.*\n=+\n/, '');
-    for (const line of diff.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++')) added++;
-      else if (line.startsWith('-') && !line.startsWith('---')) removed++;
-    }
+    ({ added, removed } = countDiffLines(diff));
     if (diff.length > MAX_DIFF_CHARS) diff = diff.slice(0, MAX_DIFF_CHARS) + '\n…(diff truncated)';
   }
   return { path: file, kind, movedFrom, diff, added, removed };
@@ -111,6 +129,7 @@ async function readText(file: string, strict = true): Promise<string | null> {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw e;
   }
+  if (strict && looksBinary(buf)) throw new ToolError(`${file} is not UTF-8 text (binary or UTF-16).`);
   try {
     return UTF8.decode(buf);
   } catch {
@@ -515,6 +534,10 @@ function sameInode(a: string, b: string): boolean {
   }
 }
 
+function samePatchPath(file: string, target: string): boolean {
+  return normPath(target) === normPath(file) || (target.toLowerCase() === file.toLowerCase() && sameInode(file, target));
+}
+
 export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<ToolResult> {
   if (typeof a.patch !== 'string' || !a.patch.trim()) throw new ToolError('The patch is empty.');
   let ops;
@@ -535,7 +558,8 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
   for (const op of ops) {
     const file = resolvePath(env, op.path);
     if (op.type === 'add') {
-      plan.push({ file, target: file, before: await current(file, false), after: op.content, kind: 'add' });
+      if (await current(file, false) !== null) throw new ToolError(`Cannot add ${op.path}: file already exists. Use Update File instead.`);
+      plan.push({ file, target: file, before: null, after: op.content, kind: 'add' });
       state.set(normPath(file), op.content);
     } else if (op.type === 'delete') {
       const before = await current(file, false);
@@ -553,6 +577,7 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
         throw e;
       }
       const target = op.moveTo ? resolvePath(env, op.moveTo) : file;
+      if (!samePatchPath(file, target) && await current(target, false) !== null) throw new ToolError(`Cannot move to ${op.moveTo}: file already exists.`);
       plan.push({ file, target, before, after, kind: op.moveTo ? 'move' : 'update' });
       state.set(normPath(file), null);
       state.set(normPath(target), after);
@@ -568,9 +593,10 @@ export async function applyPatch(env: ToolEnv, a: { patch: string }): Promise<To
       await fsp.mkdir(path.dirname(p.target), { recursive: true });
       // A move that only changes letter case (on a case-insensitive system) renames the file itself.
       // (macOS disks are case-insensitive too, which `normPath` does not know: both names are then one file.)
-      const sameFile = normPath(p.target) === normPath(p.file) || (p.target.toLowerCase() === p.file.toLowerCase() && sameInode(p.file, p.target));
+      const sameFile = samePatchPath(p.file, p.target);
       if (sameFile && p.target !== p.file) await fsp.rename(p.file, p.target);
-      await fsp.writeFile(p.target, p.after, 'utf8');
+      // Do not clobber a file created after preflight, or follow a dangling link on create.
+      await fsp.writeFile(p.target, p.after, { encoding: 'utf8', flag: p.kind === 'add' || !sameFile ? 'wx' : 'w' });
       if (!sameFile) await fsp.rm(p.file, { force: true });
       summary.push(`${p.kind === 'add' ? 'A' : 'M'} ${rel(env, p.target)}`);
     }
@@ -604,15 +630,15 @@ function runRg(rg: string, args: string[], cwd: string, signal: AbortSignal, max
     let out = '';
     let err = '';
     let killed = false;
-    proc.stdout.on('data', (d: Buffer) => {
-      if (out.length < maxBytes) out += d.toString('utf8');
+    proc.stdout.setEncoding('utf8').on('data', (d: string) => {
+      if (out.length < maxBytes) out += d;
       else if (!killed) {
         killed = true;
         proc.kill();
       }
     });
-    proc.stderr.on('data', (d: Buffer) => {
-      if (err.length < 20_000) err += d.toString('utf8');
+    proc.stderr.setEncoding('utf8').on('data', (d: string) => {
+      if (err.length < 20_000) err += d;
     });
     const onAbort = () => proc.kill();
     signal.addEventListener('abort', onAbort, { once: true });
@@ -877,6 +903,24 @@ function htmlToText(html: string): string {
   return title ? `# ${title.replace(/<[^>]+>/g, '')}\n\n${s}` : s;
 }
 
+function decodePage(bytes: Buffer, type: string): string {
+  // A byte order mark takes precedence over a stale HTTP or HTML declaration.
+  const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 'utf-8'
+    : bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : undefined;
+  const header = /;\s*charset\s*=\s*["']?([\w.-]+)/i.exec(type)?.[1];
+  const meta = /html/i.test(type) ? /<meta\b[^>]*\bcharset\s*=\s*["']?([\w.-]+)/i.exec(bytes.subarray(0, 2048).toString('latin1'))?.[1] : undefined;
+  for (const encoding of [bom, header, meta]) {
+    if (!encoding) continue;
+    try {
+      return new TextDecoder(encoding).decode(bytes);
+    } catch {
+      // Unknown charset: try the next hint before falling back to UTF-8.
+    }
+  }
+  return bytes.toString('utf8');
+}
+
 export async function webFetch(env: ToolEnv, a: { url: string }): Promise<ToolResult> {
   let url: URL;
   try {
@@ -910,7 +954,7 @@ export async function webFetch(env: ToolEnv, a: { url: string }): Promise<ToolRe
       size += value.length;
     }
     reader.cancel().catch(() => {});
-    const raw = Buffer.concat(chunks).toString('utf8');
+    const raw = decodePage(Buffer.concat(chunks), type);
     const text = /html/i.test(type) ? htmlToText(raw) : raw;
     const { text: clipped, truncated } = truncateMiddle(text, 60_000);
     return { output: `URL: ${res.url || url}\n\n${clipped}${truncated ? '\n\n[content truncated]' : ''}` };

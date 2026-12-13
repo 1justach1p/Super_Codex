@@ -1,6 +1,6 @@
 # Super Codex
 
-一个多模型的编码 Agent Harness。桌面端和手机端共用同一套界面，内置引擎通过官方账号授权、API Key 或兼容接口，原生直连 GPT、Claude、Gemini、Grok、Kimi、DeepSeek 和 GLM 等模型。
+一个多模型的编码 Agent Harness。Windows 原生桌面端和可选手机网页端共用一个本地服务，内置引擎通过官方账号授权、API Key 或兼容接口，原生直连 GPT、Claude、Gemini、Grok、Kimi、DeepSeek 和 GLM 等模型。
 
 [Français](docs/README.fr.md) · [English](docs/README.en.md)
 
@@ -35,15 +35,15 @@ npm install
 npm run build
 ```
 
-`npm run build` 同时构建界面（`web/dist`）和服务端（`server-dist`）。服务端不构建也能运行（Node 直接执行 TypeScript 源码），但构建后启动更快、占用更小；启动器发现源码变了会自动重新构建，构建不了就退回直接运行源码。
+`npm run build` 构建网页端（`web/dist`）、服务端（`server-dist`）和 Windows 原生客户端（`desktop-wpf`，仅 Windows）。只使用桌面端时可直接 `npm start`，无需构建网页。
 
 ```bash
 npm start
 ```
 
-然后打开 <http://localhost:4680>。Windows 上也可以直接双击 `start.cmd`，或使用桌面上的 **Super Codex** 快捷方式（由 `npm run shortcut` 创建，启动桌面版窗口）。
+在 Windows 上，`npm start`、`npm run app` 和双击 `start.cmd` 都会启动 **Super Codex.exe**。运行 `npm run shortcut` 可创建或更新直接指向该程序的桌面快捷方式。
 
-桌面版基于 Electron；如果 `node_modules/electron/dist` 下还没有可执行文件，先运行一次 `npm run desktop:install`，之后用 `npm run desktop` 或快捷方式启动。
+Windows 客户端使用 **C# + WPF**，不需要 Electron、WebView2 或 Chromium，也不打开浏览器来显示主界面。`npm run build:desktop` 使用系统 .NET Framework 4.8 编译器，桌面端无需下载 NuGet 包。只运行服务端用 `npm run server`；macOS 和 Linux 的 `npm start` 也只启动服务。
 
 常用启动参数：`--port 4700`、`--no-lan`（只监听本机）、`--require-auth`（本机访问也要求配对）、`--cert x.pem --key y.pem`（启用 HTTPS）、`--data-dir <目录>`。
 
@@ -160,7 +160,8 @@ Claude Console 管理员可将 `http://127.0.0.1:*/auth/callback` 注册为本�
 
 - 可以搜索、按项目目录筛选、预览后再导入；默认按原来的工作目录归入对应的工作区。
 - 也可以直接拖入单个文件：Codex / Claude Code 的会话文件，ChatGPT 或 Claude.ai 的数据导出（`conversations.json`）。
-- **接着聊**：从 Codex 导入的对话用 Codex 官方 CLI 继续时，会从原会话「分叉」，Codex 保有完整的原生上下文，原会话不受影响；Claude Code 同理（需在原来的目录下）。换成其他模型继续时，之前的对话会作为上下文交接过去。
+- **接着聊**：以导入时保存的本地会话快照为准。即使用原来的 Codex 或 Claude Code 接着聊，也不会读取原会话之后增加的消息。切换引擎时交接的是文字上下文，长会话可能只保留最近部分。
+- 文件上传上限 200 MiB，解压后上限 400 MiB；无法分段处理的单个 JSON 文档上限 32 MiB，超出时请拆分后再导入。
 - 所有解析都在本机完成，不会上传任何内容；不会修改其他 Agent 的数据。
 
 ## 持续目标与后台命令
@@ -228,35 +229,22 @@ Claude Console 管理员可将 `http://127.0.0.1:*/auth/callback` 注册为本�
 
 「计划」页可创建定时任务（每隔 N 分钟、每天、每周、指定时间一次）。每次触发会在指定工作区新建一个会话并发送预设的提示词。需要 Super Codex 保持运行。
 
-## 桌面版与字体渲染
+## 应用窗口与输入框
 
-桌面版是一个无边框的 Electron 窗口，详见 [docs/desktop.md](docs/desktop.md)。界面只使用系统已安装的字体（不内置 Web 字体），并默认开启让 MacType 能够渲染文字所需的 Chromium 开关；也可以在「设置 → 通用」里自定义界面字体和代码字体。
+[Windows 桌面程序](docs/desktop.md)将窗口位置与未发送的草稿保存在本机。左上角 Super Codex 菜单可查看模型、用量、导入会话和远程访问。原生端支持简体中文、English、Français 和跟随系统。点左下角头像 →「语言」即可切换；`Ctrl+,` 进入设置，可选深色、浅色、跟随系统及界面、对话和代码字体。
+
+- 选择「新建会话」后，在输入框下方选择工作区、是否新建工作树及起始分支。已有对话可点击工作区名称交接到工作树。
+- 输入 `/` 选择命令，`@` 引用文件或其他对话。上下键浏览，`Tab` 补全，`Esc` 关闭。`Shift+Tab` 切换计划模式，不改变底层权限。
+- 在输入框按 `Alt+M`，或输入 `/model`，按供应商或模型搜索，回车确认。`/model 供应商名/模型ID` 可以直接选择唯一匹配项；同名模型会显示候选列表。
+- `/compact` 压缩已有会话，`/autocompact on` 或 `/autocompact off` 控制内置引擎的全局自动压缩。
 
 ## 网络代理
 
-设置 → 通用 → **出站代理** 默认是「跟随系统」：设置了 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 环境变量时遵循它们；没有设置时（例如从桌面快捷方式启动，拿不到终端里的环境变量）使用操作系统的代理设置（Windows 的系统代理、macOS 的网络代理）。内置引擎的请求和已开启的外部客户端走同一条线路，设置页会显示当前生效的地址。系统代理的开关不靠定时轮询：每次有请求要发出（发消息、测试供应商）而上次查看已超过半分钟时才重新读取，所以空闲时不会有任何后台动作。每个供应商还可以单独指定「直连」或自己的代理地址。
+设置 → 通用 → **出站代理** 默认是「跟随系统」：设置了 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量时遵循它们；没有设置时（例如从桌面快捷方式启动，拿不到终端里的环境变量）使用操作系统的代理设置（Windows 的系统代理、macOS 的网络代理）。内置引擎的请求和已开启的外部客户端走同一条线路，设置页会显示当前生效的地址。系统代理的开关不靠定时轮询：每次有请求要发出（发消息、测试供应商）而上次查看已超过半分钟时才重新读取，所以空闲时不会有任何后台动作。每个供应商还可以单独指定「直连」或自己的代理地址。
 
 ## 资源占用
 
-默认状态下，Super Codex 运行的只有它自己：桌面窗口（Electron 的 4 个进程）加一个服务端进程。下面是在一台 4K、200% 缩放的 Windows 10 上，窗口打开、停在一个对话里空闲时的数字（`npm run footprint` 可以在你的电脑上重测）：
-
-| 状态 | 进程数 | 工作集 | 专用内存 |
-|---|---|---|---|
-| 以前，在「官方登录」页点过刷新之后（各家 CLI 全部常驻） | 21 | 1864 MB | 2090 MB |
-| 以前，刚启动（每次启动都会拉起 Codex CLI） | 8 | 677 MB | 397 MB |
-| 现在，窗口打开 | 6 | 约 560 MB | 约 311 MB |
-| 现在，收进托盘一分钟后 | 5 | 约 439 MB | 约 266 MB |
-
-第一行是实测到的真实情况：点过一次刷新，Codex、Gemini CLI、Kimi Code、opencode、Qwen Code 的进程就一直留着，光它们就占了约 1.27 GB 工作集。现在默认不会启动其中任何一个。
-
-做了哪些事：
-
-- **不再默认启动任何外部客户端**，开启的客户端也只在使用时运行、空闲即停（见上文「外部客户端」）。
-- **服务端预先构建**成 JavaScript（`server-dist`），不再在每次启动时现场转换两百个 TypeScript 文件；Anthropic SDK、MCP 协议库、二维码绘制这些只有部分人用得到的包，改为第一次用到时才加载。服务端进程从约 118 MB 降到约 73 MB（专用内存）。
-- **收进托盘时释放窗口**：开启「关闭到托盘」后，窗口隐藏一分钟就会被释放（服务端照常运行，手机照常连接），再次打开时重建，草稿和当前会话都在。
-- **空闲时不做后台工作**：不再每分钟启动一个程序去查询系统代理；窗口空闲时没有任何持续运行的动画。
-
-剩下的占用主要是 Electron / Chromium 自身（窗口、图形、网络三个进程，在 4K 屏上图形进程约 100 MB）。想再省，可以不用桌面窗口：`npm start` 后在已经开着的浏览器里打开 <http://localhost:4680>，这时只多一个服务端进程。
+桌面窗口通过本机 HTTP 和 SSE 连接 Node.js 服务，不加载 `web/dist`。关闭窗口时，仅停止由该窗口启动的服务。需要手机或计划任务常驻时，先运行 `npm run server`。`npm run footprint` 测量进程和占用；`npm run test:desktop` 在独立测试桌面运行窗口测试。
 
 ## 数据与安全
 
@@ -326,5 +314,5 @@ node scripts/phone-check.mjs --url http://<本机局域网地址>:4680 --code <�
 - Gemini CLI 在它不信任的文件夹里拒绝切换到自动批准模式；此时它仍会逐步询问，Super Codex 在「Full access / Auto」下替你作答，效果相同。
 - 跨 Agent 继续对话时，如果无法原生续接（不同厂商之间，或原会话已不在），新模型拿到的是之前对话的文字记录而不是它自己的「记忆」，很长的对话只保留最近的部分。
 - 远程 MCP 服务器目前只支持请求头方式的认证，不支持 OAuth 登录流程。
-- 语音输入需要安全上下文（localhost 或 HTTPS）。浏览器自带语音识别时直接使用；桌面版等没有该能力的环境会录音后交给已配置的 OpenAI 兼容供应商转写（`/audio/transcriptions`），可在设置中指定供应商和模型。
+- 语音输入需要安全上下文（localhost 或 HTTPS）。浏览器自带语音识别时直接使用；没有该能力的浏览器会录音后交给已配置的 OpenAI 兼容供应商转写（`/audio/transcriptions`），可在设置中指定供应商和模型。
 - Shell 工具不是完整的交互式终端：命令的标准输入是关闭的，需要长时间运行的程序请让 Agent 以后台方式启动。

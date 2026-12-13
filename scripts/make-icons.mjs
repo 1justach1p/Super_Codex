@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Generates the raster icons from the same geometry as web/public/icon.svg, with no
+// Generates the web icons from web/public/icon.svg and the desktop mark from UI.cs, with no
 // dependencies: shapes are evaluated as signed distance fields and anti-aliased analytically.
 //
 //   web/public/icon-192.png, icon-512.png   PWA icons (rounded square on transparent)
 //   web/public/icon-180.png                 apple-touch-icon (full-bleed, iOS adds its own mask)
 //   web/public/icon-maskable.png            maskable PWA icon (glyph inside the safe zone)
-//   desktop/icon.png                        256 px, window / tray icon
+//   desktop/icon.png                        256 px, app icon
 //   desktop/icon.ico                        16–256 px, for the window and the desktop shortcut
 
 import fs from 'node:fs';
@@ -24,6 +24,17 @@ const STROKES = [
   { color: WHITE, pts: [[336, 196], [408, 256], [336, 316]] },
   { color: BLUE, pts: [[286, 132], [226, 380]] },
 ];
+
+// Two folded chevrons. Use the same 40-unit view box and warm colors as U.Mark.
+const FOLD = [[4, 15], [14, 4], [15.8, 2.5], [18, 2], [34, 2], [35.8, 2.65], [35, 4.7], [29.5, 11], [27.7, 12.6], [25.7, 13], [17.5, 13], [24, 20], [12, 20], [10, 19.5], [8.5, 18.5]];
+function insideFold(x, y) {
+  let inside = false;
+  for (let i = 0, j = FOLD.length - 1; i < FOLD.length; j = i++) {
+    const [ax, ay] = FOLD[i], [bx, by] = FOLD[j];
+    if ((ay > y) !== (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay)) inside = !inside;
+  }
+  return inside;
+}
 
 function distToSegment(px, py, ax, ay, bx, by) {
   const dx = bx - ax;
@@ -48,7 +59,7 @@ function roundedBoxSdf(px, py, half, radius) {
  * @param {number} o.stroke      stroke width in 512-space
  * @returns {Buffer} RGBA pixels
  */
-function render(size, { radius = 112, glyphScale = 1, stroke = 34 } = {}) {
+function render(size, { radius = 112, glyphScale = 1, stroke = 34, desktop = false } = {}) {
   const out = Buffer.alloc(size * size * 4);
   const unit = 512 / size; // 512-space units per output pixel
   const cover = (sdf) => Math.max(0, Math.min(1, 0.5 - sdf / unit));
@@ -71,7 +82,12 @@ function render(size, { radius = 112, glyphScale = 1, stroke = 34 } = {}) {
           // Glyph coordinates: undo the scale around the centre.
           const gx = 256 + (px - 256) / glyphScale;
           const gy = 256 + (py - 256) / glyphScale;
-          for (const s of STROKES) {
+          if (desktop) {
+            const k = size <= 24 ? 10.8 : 9.75;
+            const dx = 20 + (px - 256) / k, dy = 20 + (py - 256) / k;
+            if (insideFold(dx, dy)) [cr, cg, cb] = [228, 152, 121];
+            else if (insideFold(40 - dx, 40 - dy)) [cr, cg, cb] = [215, 123, 89];
+          } else for (const s of STROKES) {
             let d = Infinity;
             for (let i = 0; i + 1 < s.pts.length; i++) d = Math.min(d, distToSegment(gx, gy, s.pts[i][0], s.pts[i][1], s.pts[i + 1][0], s.pts[i + 1][1]));
             const sa = Math.max(0, Math.min(1, 0.5 - ((d - stroke / 2) * glyphScale) / unit));
@@ -200,8 +216,9 @@ write('web/public/icon-192.png', png(192, render(192, appStyle(192))));
 write('web/public/icon-512.png', png(512, render(512, appStyle(512))));
 write('web/public/icon-180.png', png(180, render(180, { radius: 0, glyphScale: 0.92, stroke: 34 })));
 write('web/public/icon-maskable.png', png(512, render(512, { radius: 0, glyphScale: 0.68, stroke: 36 })));
-write('desktop/icon.png', png(256, render(256, appStyle(256))));
+const desktopIcon = (size) => render(size, { ...appStyle(size), desktop: true });
+write('desktop/icon.png', png(256, desktopIcon(256)));
 write(
   'desktop/icon.ico',
-  ico([16, 24, 32, 48, 64, 128, 256].map((size) => ({ size, data: size >= 256 ? png(size, render(size, appStyle(size))) : dib(size, render(size, appStyle(size))) }))),
+  ico([16, 24, 32, 48, 64, 128, 256].map((size) => ({ size, data: size >= 256 ? png(size, desktopIcon(size)) : dib(size, desktopIcon(size)) }))),
 );

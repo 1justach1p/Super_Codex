@@ -169,7 +169,9 @@ function ScheduleEditor({ scheduleId }: { scheduleId?: ID }) {
 
   const trig = buildTrigger(form, hostTz);
   const valid = !('error' in trig);
-  const next = valid ? nextRunOf(trig, existing && JSON.stringify(existing.trigger) === JSON.stringify(trig) ? existing.lastRunAt : undefined, Date.now(), hostTz) : undefined;
+  // The scheduler keeps the previous run as the interval anchor, even after edits.
+  const rearmed = valid && trig.type === 'once' && (existing?.trigger.type !== 'once' || existing.trigger.at !== trig.at);
+  const next = valid ? nextRunOf(trig, rearmed ? undefined : existing?.lastRunAt, Date.now(), hostTz) : undefined;
   // Times entered here are read on the host's clock; name that zone (this device's when the host's is unknown).
   const wallClock = !('error' in trig) && trig.type !== 'interval';
   const shownTz = hostTz ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';

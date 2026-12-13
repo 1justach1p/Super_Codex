@@ -10,6 +10,7 @@ import { Button, EmptyState, IconButton, Spinner } from '../../ui.tsx';
 import { compact, cx } from '../../util.ts';
 import { DiffView, parseDiff } from '../DiffView.tsx';
 import { FileGlyph, StatusLetter, repoPrefix, repoToWs, splitName, statusOf, usePresence } from './common.tsx';
+import { discardDeletesFile } from './files.ts';
 
 export function Counts({ added, removed, binary }: { added: number; removed: number; binary?: boolean }) {
   const t = useT();
@@ -36,12 +37,6 @@ function DiffPane({ ws, path, entry, prefix }: { ws: Workspace; path: string; en
 
   // Only the latest request may fill the pane: an older answer arriving late is dropped.
   const seq = useRef(0);
-  useEffect(
-    () => () => {
-      seq.current++;
-    },
-    [],
-  );
   const load = useCallback(async () => {
     const my = ++seq.current;
     try {
@@ -54,19 +49,14 @@ function DiffPane({ ws, path, entry, prefix }: { ws: Workspace; path: string; en
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [ws.id, path, from]);
+  // Each refresh provides a new entry. The same line counts can describe different edits.
   useEffect(() => {
-    void load();
-  }, [load]);
-
-  // The file keeps changing while the agent works: follow it.
-  const sig = entry ? `${entry.status}|${entry.added}|${entry.removed}` : '';
-  const firstSig = useRef(sig);
-  useEffect(() => {
-    if (sig === firstSig.current) return;
-    firstSig.current = sig;
-    const id = window.setTimeout(() => void load(), 150);
-    return () => window.clearTimeout(id);
-  }, [sig, load]);
+    const id = window.setTimeout(() => void load(), seq.current ? 150 : 0);
+    return () => {
+      seq.current++;
+      window.clearTimeout(id);
+    };
+  }, [entry, load]);
 
   const parsed = useMemo(() => (diff ? parseDiff(diff) : null), [diff]);
   const binary = !!entry?.binary || (!!diff && /^Binary files .* differ$/m.test(diff) && !parsed?.rows.length);
@@ -94,6 +84,7 @@ function DiffPane({ ws, path, entry, prefix }: { ws: Workspace; path: string; en
         </div>
         {entry ? <Counts added={entry.added} removed={entry.removed} binary={entry.binary} /> : null}
         <div className="fv-actions">
+          <IconButton size="sm" icon={RefreshCw} label={t('common.refresh')} onClick={() => void actions.refreshGit(ws.id)} />
           <IconButton size="sm" icon={SquareArrowUpRight} label={t('changes.openFile')} disabled={!wsPath || deleted} onClick={() => wsPath && actions.openFile(wsPath)} />
         </div>
       </div>
@@ -138,15 +129,15 @@ export function ChangesTab({ ws }: { ws: Workspace }) {
   };
 
   const discard = (f: GitFileStatus) => {
-    const { name } = splitName(f.path);
+    const deleting = discardDeletesFile(f.status);
+    const rename = f.status[0] === 'R' && f.renamedFrom;
     actions.confirm({
-      title: t('changes.discardTitle', { name }),
-      // An untracked or newly added (staged) file is deleted by discarding it.
-      message: t(f.status === '??' || f.status.startsWith('A') ? 'changes.discardUntracked' : 'changes.discardText'),
-      confirmLabel: t('changes.discard'),
+      title: t(deleting ? 'files.deleteTitle' : 'changes.discardTitle', { name: f.path }),
+      message: rename ? t('changes.discardRename', { path: rename }) : t(deleting ? 'changes.discardUntracked' : 'changes.discardText'),
+      confirmLabel: t(deleting ? 'common.delete' : 'changes.discard'),
       danger: true,
       onConfirm: async () => {
-        const ok = await run(() => api.gitDiscard(ws.id, f.path));
+        const ok = await run(() => api.gitDiscard(ws.id, f.path, f.status));
         if (ok === undefined) return;
         toast(t('changes.discarded'), 'success', 2000);
         if (useStore.getState().panelDiff === f.path) actions.openDiff(null);
@@ -245,7 +236,7 @@ export function ChangesTab({ ws }: { ws: Workspace }) {
                     <Counts added={f.added} removed={f.removed} binary={f.binary} />
                     <span className="ch-actions" onClick={(e) => e.stopPropagation()}>
                       <IconButton size="sm" icon={SquareArrowUpRight} label={t('changes.openFile')} disabled={!wsPath || st.letter === 'D'} onClick={() => wsPath && actions.openFile(wsPath)} />
-                      <IconButton size="sm" icon={Undo2} label={t('changes.discard')} onClick={() => discard(f)} />
+                      <IconButton size="sm" icon={Undo2} label={t(discardDeletesFile(f.status) ? 'common.delete' : 'changes.discard')} onClick={() => discard(f)} />
                     </span>
                   </span>
                 </div>

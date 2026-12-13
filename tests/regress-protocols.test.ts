@@ -9,7 +9,7 @@ import type { Provider, Settings } from '../shared/types.ts';
 import { ProviderError } from '../server/net.ts';
 import { buildParams, learnFromBeta, toolUseId } from '../server/engines/native/protocols/anthropic.ts';
 import { imageBase64, parseArgs } from '../server/engines/native/protocols/common.ts';
-import { refineGoogleError } from '../server/engines/native/protocols/gemini.ts';
+import { applyPartialArg, refineGoogleError } from '../server/engines/native/protocols/gemini.ts';
 import { streamModel } from '../server/engines/native/protocols/index.ts';
 import type { HistoryMsg, ModelRequest, StreamEvent } from '../server/engines/native/protocols/types.ts';
 import { learnFromBadRequest } from '../server/engines/native/protocols/types.ts';
@@ -24,7 +24,10 @@ let server: http.Server;
 let base = '';
 /** What the next request is answered with: SSE `data:` payloads, written as they are. */
 let reply: string[] = [];
+let jsonReply: string | undefined;
+let holdOpen = false;
 let lastBody: any;
+let lastHeaders: http.IncomingHttpHeaders;
 
 before(async () => {
   server = http.createServer((req, res) => {
@@ -32,9 +35,20 @@ before(async () => {
     req.on('data', (c) => (raw += c));
     req.on('end', () => {
       lastBody = raw ? JSON.parse(raw) : undefined;
+      lastHeaders = req.headers;
+      if (jsonReply !== undefined) {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(jsonReply);
+        jsonReply = undefined;
+        return;
+      }
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      for (const d of reply) res.write(`data: ${d}\n\n`);
-      res.end();
+      for (const d of reply) {
+        if (req.url?.includes('/messages')) res.write(`event: ${JSON.parse(d).type}\n`);
+        res.write(`data: ${d}\n\n`);
+      }
+      if (!holdOpen) res.end();
+      holdOpen = false;
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -61,6 +75,43 @@ async function run(req: ModelRequest): Promise<{ events: StreamEvent[]; done: Ex
 }
 
 const USER: HistoryMsg[] = [{ role: 'user', parts: [{ t: 'text', text: 'hi' }] }];
+const retryableStream = (e: unknown) => e instanceof ProviderError && e.code === 'STREAM' && e.retryable;
+
+const anthropicPartial = [
+  { type: 'message_start', message: { id: 'msg_1', role: 'assistant', type: 'message', model: 'claude-opus-4.6', content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 1 } } },
+  { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } },
+].map((e) => JSON.stringify(e));
+
+test('Anthropic: dotted 4.6 takes adaptive thinking; a truncated SDK stream is retryable', async () => {
+  const req = request('anthropic', 'claude-opus-4.6', USER);
+  req.effort = 'high';
+  req.provider.headers = { 'X-Api-Key': 'relay-key' };
+  reply = anthropicPartial;
+  await assert.rejects(run(req), retryableStream);
+  assert.equal(lastBody.thinking.type, 'adaptive');
+  assert.equal(lastHeaders['x-api-key'], 'relay-key');
+  reply = [];
+  await assert.rejects(run(req), retryableStream);
+});
+
+test('Anthropic: a stalled SDK stream times out without aborting the user turn', async (t) => {
+  const req = request('anthropic', 'claude-sonnet-4.6', USER);
+  reply = anthropicPartial;
+  holdOpen = true;
+  const stream = streamModel(req);
+  assert.deepEqual((await stream.next()).value, { type: 'text', text: 'partial' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const next = stream.next();
+    t.mock.timers.tick(300_001);
+    await assert.rejects(next, (e: unknown) => e instanceof ProviderError && e.code === 'TIMEOUT' && e.retryable);
+    assert.equal(req.signal.aborted, false);
+  } finally {
+    t.mock.timers.reset();
+    await stream.return(undefined);
+  }
+});
 
 test('an image file that is gone is described, not a reason to fail every later request', async () => {
   const gone = path.join(tmp, 'deleted.png');
@@ -176,6 +227,63 @@ test('Gemini: a call whose streamed arguments the output limit cut off does not 
   assert.equal(done.stop, 'max_tokens');
 });
 
+test('Gemini: no executable call from an unfinished argument, missing terminator or filtered response', async () => {
+  const data = (functionCall: unknown, finishReason?: string) => JSON.stringify({ candidates: [{ content: { parts: [{ functionCall }] }, finishReason }] });
+  const start = data({ name: 'write_file', args: { path: 'test' }, willContinue: true });
+  const piece = { jsonPath: '$.content', stringValue: 'prefix', willContinue: true };
+  const complete = { name: 'write_file', args: { path: 'test', content: 'full' } };
+  for (const parts of [
+    [start, data({ partialArgs: [piece], willContinue: true })],
+    [start, data({ partialArgs: [piece] }, 'STOP')],
+    [start, data({ partialArgs: [piece], willContinue: true }), data({}, 'STOP')],
+    [start, data(complete, 'STOP')],
+    [data(complete)],
+    [start, data({ partialArgs: [{ ...piece, jsonPath: '$.bad[invalid].content' }] }, 'STOP')],
+  ]) {
+    reply = parts;
+    await assert.rejects(run(request('gemini', 'gemini-3-pro-preview', USER)), retryableStream);
+  }
+  for (const [reason, stop] of [['SAFETY', 'filtered'], ['MAX_TOKENS', 'max_tokens'], ['STOP', 'tool_calls']]) {
+    reply = [data(complete, reason)];
+    const req = request('gemini', 'gemini-3-pro-preview', USER);
+    req.provider.headers = { Accept: 'text/event-stream' };
+    assert.equal((await run(req)).done.stop, stop);
+    assert.equal(lastHeaders.accept, 'text/event-stream');
+  }
+});
+
+test('Gemini: partial paths are consumed in full and only traverse own object/array entries', () => {
+  const args = {};
+  for (const key of ['$.constructor.prototype', '$.__proto__', '$["__proto__"]', "$.x['prototype']", '$.x[bad]', '$.x[100001]']) {
+    assert.equal(applyPartialArg(args, { jsonPath: `${key}.scTestField`, stringValue: 'bad' }), false);
+  }
+  assert.equal(Object.hasOwn(Object.prototype, 'scTestField'), false);
+  assert.deepEqual(args, {});
+  for (const value of ['two ', 'words']) assert.ok(applyPartialArg(args, { jsonPath: "$.a.b[0]['c d']", stringValue: value }));
+  assert.ok(applyPartialArg(args, { jsonPath: '$.a.b[1]', boolValue: false }));
+  assert.equal(applyPartialArg(args, { jsonPath: '$.a.b.length', numberValue: 0 }), false);
+  assert.deepEqual(args, { a: { b: [{ 'c d': 'two words' }, false] } });
+});
+
+test('Gemini Interactions: text or an apparently complete function is not a completion marker', async () => {
+  const req = request('gemini', 'gemini-4-hydrogen', USER);
+  req.provider.options = { geminiApi: 'interactions' };
+  reply = [JSON.stringify({ event_type: 'step.start', index: 0, step: { type: 'model_output', content: [{ type: 'text', text: 'partial' }] } })];
+  await assert.rejects(run(req), retryableStream);
+  reply.push(JSON.stringify({ event_type: 'step.start', index: 1, step: { type: 'function_call', id: 'c', name: 'read_file', arguments: { path: 'a' } } }));
+  await assert.rejects(run(req), retryableStream);
+  reply.push(JSON.stringify({ event_type: 'interaction.completed', interaction: { status: 'incomplete' } }));
+  assert.equal((await run(req)).done.stop, 'max_tokens');
+});
+
+test('Gemini: zero retry suggestions leave the usual backoff in place', () => {
+  for (const retryDelay of ['0s', '0.000s', '0ms', '0.5s']) {
+    const body = JSON.stringify({ error: { details: [{ '@type': 'google.rpc.RetryInfo', retryDelay }] } });
+    const err = refineGoogleError(new ProviderError('RATE_LIMIT', 'retry', { status: 429, body }));
+    assert.equal(err.retryAfterMs, retryDelay === '0.5s' ? 500 : undefined);
+  }
+});
+
 test('Gemini: no empty text part for an image sent without words; no signature replayed to another model', async () => {
   const img = path.join(tmp, 'shot.png');
   fs.writeFileSync(img, 'png');
@@ -199,6 +307,59 @@ test('Gemini: 499 is retried like a passing fault', () => {
 });
 
 const chunk = (delta: unknown, finish: string | null = null) => JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] });
+
+test('Chat: explicit GPT none and mixed-case header overrides reach the wire once', async () => {
+  const req = request('openai-chat', 'openai/gpt-5.4', USER);
+  req.effort = 'none';
+  req.provider.headers = { Authorization: 'custom', 'Content-Type': 'application/json; charset=utf-8' };
+  reply = [chunk({ content: 'ok' }, 'stop')];
+  await run(req);
+  assert.equal(lastBody.reasoning_effort, 'none');
+  assert.equal(lastHeaders.authorization, 'custom');
+  assert.equal(lastHeaders['content-type'], 'application/json; charset=utf-8');
+});
+
+test('Chat: parallel calls sharing one index stay separate before names and across split arguments', async () => {
+  const delta = (id?: string, name?: string, args?: string) => ({ index: 0, id, function: { name, arguments: args } });
+  reply = [
+    chunk({ tool_calls: [delta('first'), delta('second')] }),
+    chunk({ tool_calls: [delta('first', 'read_file', '{"path":"'), delta('second', 'glob', '{"pattern":"')] }),
+    chunk({ tool_calls: [delta(undefined, undefined, 'a"}'), delta(undefined, undefined, '*.ts"}')] }, 'tool_calls'),
+  ];
+  const { events, done } = await run(request('openai-chat', 'gpt-x', USER));
+  assert.deepEqual(events.filter((e) => e.type === 'tool_start').map((e) => e.id), ['first', 'second']);
+  assert.deepEqual(done.message.parts.map((p) => p.t === 'tool_call' && [p.id, p.name, p.args]), [
+    ['first', 'read_file', { path: 'a' }], ['second', 'glob', { pattern: '*.ts' }],
+  ]);
+  reply[2] = chunk({ tool_calls: [delta(undefined, undefined, 'unknown"}')] }, 'tool_calls');
+  await assert.rejects(run(request('openai-chat', 'gpt-x', USER)), retryableStream);
+});
+
+test('Chat: length and moderation override even well-formed tool calls, in JSON or SSE', async () => {
+  const message = { tool_calls: [{ id: 'c', index: 0, function: { name: 'read_file', arguments: '{"path":"a"}' } }] };
+  for (const [finish, stop] of [['length', 'max_tokens'], ['content_filter', 'filtered']]) {
+    reply = [chunk(message, finish), '[DONE]'];
+    assert.equal((await run(request('openai-chat', 'gpt-x', USER))).done.stop, stop);
+    jsonReply = JSON.stringify({ choices: [{ message, finish_reason: finish }] });
+    assert.equal((await run(request('openai-chat', 'gpt-x', USER))).done.stop, stop);
+  }
+});
+
+test('Responses: non-streaming JSON keeps output/usage and respects incomplete, failed and torn replies', async () => {
+  const req = request('openai-responses', 'gpt-x', USER);
+  const output = [{ type: 'message', content: [{ type: 'output_text', text: 'hello' }] }];
+  jsonReply = JSON.stringify({ status: 'completed', output, usage: { input_tokens: 9, output_tokens: 2 } });
+  const { events, done } = await run(req);
+  assert.equal(done.stop, 'end');
+  assert.deepEqual(events.filter((e) => e.type === 'text').map((e) => e.text), ['hello']);
+  assert.equal(events.find((e) => e.type === 'usage')?.usage.inputTokens, 9);
+  jsonReply = JSON.stringify({ status: 'incomplete', output: [{ type: 'function_call', call_id: 'c', name: 'read_file', arguments: '{}' }] });
+  assert.equal((await run(req)).done.stop, 'max_tokens');
+  jsonReply = JSON.stringify({ status: 'failed', error: { message: 'failed generation' } });
+  await assert.rejects(run(req), /failed generation/);
+  jsonReply = '{"output":[';
+  await assert.rejects(run(req), retryableStream);
+});
 
 test('Chat: a stream cut off without a finish reason or [DONE] is not a complete answer', async () => {
   reply = [chunk({ content: 'The answer is' })];

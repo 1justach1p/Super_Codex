@@ -20,7 +20,7 @@ export function relTime(ts: number, nowMs = Date.now()): string {
   const d = Math.floor(h / 24);
   if (d < 30) return t('time.day', { n: d });
   const mo = Math.floor(d / 30);
-  if (mo < 12) return t('time.month', { n: mo });
+  if (d < 365) return t('time.month', { n: mo });
   return t('time.year', { n: Math.floor(d / 365) });
 }
 

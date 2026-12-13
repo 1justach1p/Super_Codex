@@ -1,6 +1,6 @@
 # Super Codex
 
-Super Codex est un agent de programmation multi-modèles avec la même interface sur ordinateur et sur téléphone. Son moteur intégré accède à GPT, Claude, Gemini, Grok, Kimi, DeepSeek, GLM et à d’autres modèles via une autorisation officielle, une clé API ou un serveur compatible.
+Super Codex est un agent de programmation multi-modèles avec une application Windows native et une interface web facultative pour téléphone, reliées au même service. Son moteur intégré accède à GPT, Claude, Gemini, Grok, Kimi, DeepSeek, GLM et à d’autres modèles via une autorisation officielle, une clé API ou un serveur compatible.
 
 [简体中文](../README.md) · [English](README.en.md)
 
@@ -40,9 +40,9 @@ npm run build
 npm start
 ```
 
-Ouvrez ensuite <http://localhost:4680>. Sous Windows, vous pouvez aussi double-cliquer sur `start.cmd` ou utiliser le raccourci **Super Codex** du Bureau (créé par `npm run shortcut` ; il lance la fenêtre de bureau).
+Sous Windows, `npm start`, `npm run app` et `start.cmd` lancent **Super Codex.exe**. `npm run shortcut` crée ou actualise le raccourci direct vers cet exécutable.
 
-L’application de bureau repose sur Electron ; si aucun exécutable n’est présent dans `node_modules/electron/dist`, lancez une fois `npm run desktop:install`, puis `npm run desktop` ou le raccourci.
+L’application Windows est écrite en C# et WPF. Elle ne nécessite ni Electron, ni WebView2, ni Chromium, ni fenêtre de navigateur. `npm run build:desktop` utilise le compilateur .NET Framework 4.8 du système, sans paquet NuGet. `npm run server` lance uniquement le service, comme `npm start` sous macOS et Linux.
 
 Options utiles : `--port 4700`, `--no-lan` (écoute locale uniquement), `--require-auth` (appairage exigé même en local), `--cert x.pem --key y.pem` (HTTPS), `--data-dir <dossier>`.
 
@@ -159,7 +159,8 @@ Rejouer ces réponses réelles a révélé trois défauts, corrigés : un appel 
 
 - Recherche, filtre par dossier de projet et aperçu avant l’import ; par défaut, chaque conversation rejoint l’espace de travail de son dossier d’origine.
 - Un fichier isolé peut aussi être déposé : un fichier de session Codex ou Claude Code, ou un export de données ChatGPT / Claude.ai (`conversations.json`).
-- **Poursuivre** : une conversation importée de Codex et poursuivie avec le CLI officiel Codex dérive de la session d’origine ; Codex conserve tout son contexte natif et l’original reste intact. Il en va de même pour Claude Code (dans le dossier d’origine). Avec tout autre modèle, les tours précédents sont transmis comme contexte.
+- **Poursuivre** : la conversation reprend à partir de la copie locale figée lors de l’import, y compris avec Codex ou Claude Code. Les messages ajoutés ensuite dans la session d’origine ne sont pas repris. Le contexte transmis est textuel et peut être limité aux échanges récents.
+- Limites : 200 Mio par fichier, 400 Mio après décompression et 32 Mio par document JSON indivisible. Découpez les fichiers plus volumineux.
 - Tout est analysé sur cet ordinateur ; rien n’est envoyé ailleurs et les données des autres agents ne sont jamais modifiées.
 
 ## Objectifs permanents et commandes en arrière-plan
@@ -228,35 +229,22 @@ Les demandes d’approbation apparaissent sur tous les appareils connectés ; n�
 
 La page « Planifications » permet de créer des tâches programmées (toutes les N minutes, chaque jour, chaque semaine, une fois à une date donnée). Chaque déclenchement ouvre une nouvelle session dans l’espace de travail choisi et envoie l’invite enregistrée. Super Codex doit rester en fonctionnement.
 
-## Application de bureau et rendu des polices
+## Fenêtre d’application et zone de saisie
 
-L’application de bureau est une fenêtre Electron sans bordure ; voir [desktop.md](desktop.md). L’interface n’utilise que les polices installées sur le système (aucune police web embarquée) et active par défaut le réglage Chromium nécessaire pour que MacType puisse rendre le texte ; vous pouvez aussi choisir vos propres polices dans « Réglages → Général ».
+L’[application Windows](desktop.md) mémorise sa position et les brouillons. Le menu Super Codex donne accès aux modèles, à l’utilisation, aux imports et à l’accès à distance. Le client natif est disponible en français, anglais et chinois. Menu du profil → Langue, ou Ctrl+, pour la langue, le thème clair/sombre/système et les polices d’interface, de conversation et de code. Le cercle indique le contexte de la conversation ; Utilisation affiche le bilan global.
+
+- Dans une nouvelle session, choisissez le dossier, le worktree et la branche sous la zone de saisie. Le menu du dossier permet ensuite de transférer une conversation.
+- Tapez `/` pour les commandes ou `@` pour les fichiers et conversations. Naviguez avec les flèches, complétez avec Tab, fermez avec Échap. Maj+Tab active ou désactive le mode plan sans modifier les permissions.
+- Dans la zone de saisie, Alt+M ou `/model` ouvre la recherche par modèle et fournisseur. `/model fournisseur/id-modèle` sélectionne un modèle unique ou propose un choix en cas d’ambiguïté.
+- `/compact` résume la conversation. `/autocompact on` et `/autocompact off` règlent le compactage automatique global du moteur intégré.
 
 ## Proxy réseau
 
-Réglages → Général → **Proxy sortant** vaut « Système » par défaut : `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` sont suivies lorsqu’elles sont définies ; sinon (une application lancée depuis un raccourci du bureau ne reçoit pas les variables d’un terminal), c’est le proxy configuré dans le système d’exploitation qui est utilisé (proxy système de Windows, proxy réseau de macOS). Les requêtes du moteur intégré et les clients externes activés empruntent la même route, et la page des réglages affiche l’adresse utilisée. Le réglage système n’est pas interrogé à intervalles réguliers : il est relu chaque fois que quelque chose va partir (un message, un test de fournisseur) et que la dernière lecture date de plus d’une demi-minute ; une application inactive ne fait donc rien en arrière-plan. Chaque fournisseur peut toujours être réglé sur une connexion directe ou sur son propre proxy.
+Réglages → Général → **Proxy sortant** vaut « Système » par défaut : `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` sont suivies lorsqu’elles sont définies ; sinon (une application lancée depuis un raccourci du bureau ne reçoit pas les variables d’un terminal), c’est le proxy configuré dans le système d’exploitation qui est utilisé (proxy système de Windows, proxy réseau de macOS). Les requêtes du moteur intégré et les clients externes activés empruntent la même route, et la page des réglages affiche l’adresse utilisée. Le réglage système n’est pas interrogé à intervalles réguliers : il est relu chaque fois que quelque chose va partir (un message, un test de fournisseur) et que la dernière lecture date de plus d’une demi-minute ; une application inactive ne fait donc rien en arrière-plan. Chaque fournisseur peut toujours être réglé sur une connexion directe ou sur son propre proxy.
 
 ## Empreinte
 
-Par défaut, Super Codex ne fait tourner que lui-même : la fenêtre de bureau (les quatre processus d’Electron) et un processus serveur. Les chiffres ci-dessous viennent d’une machine Windows 10 avec un écran 4K à 200 %, fenêtre ouverte et inactive sur une conversation (`npm run footprint` les mesure sur votre ordinateur) :
-
-| État | Processus | Plage de travail | Mémoire privée |
-|---|---|---|---|
-| Avant, après un clic sur Actualiser dans « Connexion officielle » (tous les CLI restaient lancés) | 21 | 1864 Mo | 2090 Mo |
-| Avant, juste après le démarrage (chaque démarrage lançait le CLI Codex) | 8 | 677 Mo | 397 Mo |
-| Maintenant, fenêtre ouverte | 6 | environ 560 Mo | environ 311 Mo |
-| Maintenant, une minute après la fermeture vers la zone de notification | 5 | environ 439 Mo | environ 266 Mo |
-
-La première ligne est ce qui tournait réellement : un clic sur Actualiser, et les processus de Codex, Gemini CLI, Kimi Code, opencode et Qwen Code restaient pour de bon — environ 1,27 Go de plage de travail à eux seuls. Aucun n’est plus lancé par défaut.
-
-Ce qui a été fait :
-
-- **Aucun client externe n’est lancé par défaut**, et un client activé ne tourne que lorsqu’il sert (voir « Clients externes » plus haut).
-- **Le serveur est construit à l’avance** en JavaScript (`server-dist`) au lieu de convertir deux cents fichiers TypeScript à chaque démarrage ; les paquets dont seuls certains ont besoin — le SDK Anthropic, la bibliothèque du protocole MCP, le dessin du code QR — sont chargés à leur première utilisation. Le processus serveur est passé d’environ 118 Mo à environ 73 Mo de mémoire privée.
-- **La fenêtre est libérée dans la zone de notification** : avec « Fermer vers la zone de notification », une fenêtre masquée depuis une minute est abandonnée (le serveur continue, les téléphones restent connectés) puis recréée à la réouverture, avec vos brouillons et la session en cours.
-- **Rien en arrière-plan au repos** : plus de programme lancé chaque minute pour interroger le proxy système, et aucune animation ne tourne dans une fenêtre inactive.
-
-Le reste tient surtout à Electron / Chromium lui-même (processus de la fenêtre, graphique et réseau ; sur un écran 4K le processus graphique pèse à lui seul environ 100 Mo). Pour descendre plus bas, passez-vous de la fenêtre de bureau : lancez `npm start` et ouvrez <http://localhost:4680> dans un navigateur déjà ouvert — cela n’ajoute qu’un processus serveur.
+La fenêtre communique avec le service Node.js local par HTTP et SSE. Elle arrête uniquement le service qu’elle a démarré. Pour le garder actif, lancez d’abord `npm run server`. `npm run footprint` mesure la consommation et `npm run test:desktop` exécute les tests sur un bureau isolé.
 
 ## Données et sécurité
 
@@ -326,5 +314,5 @@ Pour comprendre un problème de compatibilité avec un relais ou un CLI, les éc
 - Gemini CLI refuse de passer dans ses modes d’approbation automatique dans un dossier auquel il ne fait pas confiance ; il continue alors de demander avant chaque étape, et en « Full access » / « Auto » Super Codex répond pour vous, avec le même résultat.
 - Lorsqu’une conversation se poursuit avec un autre agent sans reprise native possible (entre fournisseurs différents, ou si la session d’origine a disparu), le nouveau modèle reçoit une transcription des tours précédents et non sa propre mémoire ; pour une très longue conversation, seule la partie la plus récente est conservée.
 - Les serveurs MCP distants ne s’authentifient que par en-têtes de requête ; les parcours de connexion OAuth ne sont pas encore pris en charge.
-- La dictée exige un contexte sécurisé (localhost ou HTTPS). La reconnaissance vocale du navigateur est utilisée quand elle existe ; là où elle manque (l’application de bureau, par exemple), l’enregistrement est transcrit par un fournisseur compatible OpenAI configuré (`/audio/transcriptions`), à choisir dans les réglages.
+- La dictée exige un contexte sécurisé (localhost ou HTTPS). La reconnaissance vocale du navigateur est utilisée quand elle existe ; là où elle manque, l’enregistrement est transcrit par un fournisseur compatible OpenAI configuré (`/audio/transcriptions`), à choisir dans les réglages.
 - L’outil Shell n’est pas un terminal interactif complet : l’entrée standard des commandes est fermée ; pour un programme de longue durée, demandez à l’agent de le lancer en arrière-plan.

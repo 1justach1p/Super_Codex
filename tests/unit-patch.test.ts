@@ -37,6 +37,13 @@ test('parsePatch: empty add produces empty content; blank lines inside add are k
   assert.deepEqual(ops[1], { type: 'add', path: 'b.txt', content: 'a\n\nb\n' });
 });
 
+test('parsePatch: section separators are not added to the file, explicit blank lines are', () => {
+  assert.deepEqual(parsePatch(wrap('*** Add File: a\n+one\n+\n\n  \n*** Add File: b\n+two\n\n')), [
+    { type: 'add', path: 'a', content: 'one\n\n' },
+    { type: 'add', path: 'b', content: 'two\n' },
+  ]);
+});
+
 test('parsePatch: @@ anchors, multiple hunks and End of File', () => {
   const ops = parsePatch(wrap(['*** Update File: f.ts', '@@ function foo() {', '-  a', '+  b', '@@ function bar() {', '-  c', '+  d', '*** End of File'].join('\n')));
   const u = ops[0];
@@ -103,6 +110,30 @@ test('applyUpdate: missing anchor is an error', () => {
   assert.throws(() => update('a\nb\n', '@@ nowhere\n-a\n+z'), (e) => e instanceof PatchError && /anchor 'nowhere'/.test(e.message));
 });
 
+test('applyUpdate: every consecutive anchor must match in order, without wrapping before a scope', () => {
+  const orig = 'class A:\n  def save():\n    old\nclass B:\n  def save():\n    old\n';
+  assert.equal(update(orig, '@@ class B:\n@@ def save():\n@@\n-    old\n+    new'), orig.slice(0, -4) + 'new\n');
+  assert.equal(update(orig, '@@ class B:\n@@ def save():\n+    inserted'), orig.slice(0, -8) + '    inserted\n    old\n');
+  assert.throws(() => update(orig, '@@ class C:\n@@ def save():\n-    old\n+    new'), /anchor 'class C:'/);
+  assert.throws(() => update(orig, '@@ class B:\n@@ class A:\n-    old\n+    new'), /anchor 'class A:'/);
+  assert.throws(() => update('old\nfn g()\nother\n', '@@ fn g()\n-old\n+new'), /Could not find/);
+  assert.throws(() => update('old\nfn g()\nother\n', '@@ fn g()\n-other\n+new\n@@\n-old\n+wrong'), /Could not find/);
+  assert.throws(() => update('old\nfn g()\n', '@@ fn g()\n-old\n+new\n*** End of File'), /Could not find/);
+  assert.throws(() => update(orig, '@@ class B:\n+ok\n@@ missing'), /anchor/);
+  assert.equal(update('head\nbody\n\ntail\n', '@@ head\n+here\n\n'), 'head\nhere\nbody\n\ntail\n');
+});
+
+test('applyUpdate: BOM, mixed endings, fuzzy context and no final newline survive line count changes', () => {
+  const orig = '\uFEFFa\r\n\tb  \nc\r\nd\ne\r\nf';
+  assert.equal(update(orig, '@@\n-a\n+A\n+more\n b\n-c\n d\n@@\n-e\n+E'), '\uFEFFA\r\nmore\r\n\tb  \nd\nE\r\nf');
+  assert.equal(update('a\nb\r\nc\n', ' a\n+inserted\n b\n c'), 'a\ninserted\nb\r\nc\n');
+  assert.equal(update('only\r\n', '-only'), '');
+  assert.equal(update('\uFEFFonly\n', '-only'), '\uFEFF');
+  assert.equal(applyUpdate('', [], 'empty'), '');
+  assert.equal(applyUpdate('\uFEFF', [], 'bom'), '\uFEFF');
+  assert.throws(() => update('nonempty\n', '-\n+not an insertion'), PatchError);
+});
+
 test('applyUpdate: pure insertion after an anchor and at end of file', () => {
   assert.equal(update('head\ntail\n', '@@ head\n+inserted'), 'head\ninserted\ntail\n');
   assert.equal(update('a\nb\n', '+appended'), 'a\nb\nappended\n');
@@ -115,10 +146,9 @@ test('applyUpdate: *** End of File matches the last occurrence', () => {
   assert.equal(update(orig, '@@\n x\n-y\n+Z'), 'x\nZ\nx\ny\n');
 });
 
-test('applyUpdate: context tolerates trailing whitespace differences', () => {
-  // Unchanged context lines are rewritten with the patch's text; only the matching and the changed line are asserted.
+test('applyUpdate: context tolerates and preserves trailing whitespace differences', () => {
   const out = update('alpha   \nbeta\n', '@@\n alpha\n-beta\n+BETA').split('\n');
-  assert.equal(out[0].trim(), 'alpha');
+  assert.equal(out[0], 'alpha   ');
   assert.equal(out[1], 'BETA');
 });
 

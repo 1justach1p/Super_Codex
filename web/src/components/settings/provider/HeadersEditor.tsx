@@ -54,6 +54,7 @@ function SecretValue({ value, onChange, label }: { value: string; onChange: (v: 
       {masked ? <KeyRound size={12} strokeWidth={2} aria-hidden /> : null}
       <input
         className="input mono"
+        type="password"
         value={masked ? '' : value}
         placeholder={masked ? t('pv.h.secret') : 'Super Codex'}
         aria-label={label}
@@ -69,6 +70,7 @@ function SecretValue({ value, onChange, label }: { value: string; onChange: (v: 
 export function HeadersEditor({ headers, original, onChange }: { headers: Record<string, string>; original?: Record<string, string>; onChange: (h: Record<string, string>) => void }) {
   const t = useT();
   const entries = Object.entries(headers);
+  const storedSecrets = new Set(Object.entries(original ?? {}).filter(([, v]) => v === MASKED_VALUE).map(([k]) => k.toLowerCase()));
   const add = () => {
     let n = Date.now();
     while (`${HEADER_DRAFT_PREFIX}${n}` in headers) n++;
@@ -87,7 +89,7 @@ export function HeadersEditor({ headers, original, onChange }: { headers: Record
   };
   const setValue = (k: string, v: string) => {
     // Clearing a replaced secret brings the stored value back.
-    const restore = !v && original?.[k] === MASKED_VALUE;
+    const restore = !v && storedSecrets.has(k.trim().toLowerCase());
     onChange({ ...headers, [k]: restore ? MASKED_VALUE : v });
   };
   const remove = (k: string) => {
@@ -113,7 +115,7 @@ export function HeadersEditor({ headers, original, onChange }: { headers: Record
           {entries.map(([k, v]) => (
             <div key={k} className="pv-h-row">
               <NameInput name={k} onRename={(n) => rename(k, n)} readOnly={v === MASKED_VALUE} label={t('pv.h.name')} />
-              {original?.[k] === MASKED_VALUE ? <SecretValue value={v} onChange={(x) => setValue(k, x)} label={t('pv.h.value')} /> : <input className="input mono" value={v} placeholder="Super Codex" aria-label={t('pv.h.value')} spellCheck={false} autoCapitalize="off" autoComplete="off" onChange={(e) => setValue(k, e.target.value)} />}
+              {v === MASKED_VALUE || storedSecrets.has(k.trim().toLowerCase()) ? <SecretValue value={v} onChange={(x) => setValue(k, x)} label={t('pv.h.value')} /> : <input className="input mono" value={v} placeholder="Super Codex" aria-label={t('pv.h.value')} spellCheck={false} autoCapitalize="off" autoComplete="off" onChange={(e) => setValue(k, e.target.value)} />}
               <button type="button" className="icon-btn sm pv-h-remove" title={t('pv.h.remove')} aria-label={t('pv.h.remove')} onClick={() => remove(k)}>
                 <Trash2 size={13} strokeWidth={1.8} />
               </button>

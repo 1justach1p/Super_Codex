@@ -25,7 +25,7 @@ import type {
 import type { McpServerState } from '../../shared/mcp-types.ts';
 import { parseGoalCommand } from '../../shared/goal.ts';
 import { ApiError, api, connectEvents } from './api.ts';
-import type { SendMode } from './api.ts';
+import type { RequestOptions, SendMode } from './api.ts';
 import { currentCss } from './fonts.ts';
 import { detectLocale, setLocale, t } from './i18n/index.ts';
 import { splitQuoted } from './quotes.ts';
@@ -41,7 +41,7 @@ export type SettingsTab = 'general' | 'providers' | 'runtimes' | 'mcp' | 'remote
 export type ModalState =
   | { type: 'settings'; tab?: SettingsTab }
   | { type: 'folder' }
-  | { type: 'commit'; workspaceId: ID }
+  | { type: 'commit'; workspaceId: ID; push?: boolean }
   | { type: 'provider'; providerId?: ID; presetId?: string }
   | { type: 'import' }
   /** Import conversations from other harnesses (Codex, Claude Code…). */
@@ -60,12 +60,14 @@ export interface Toast {
 
 export interface AppState {
   phase: 'loading' | 'pairing' | 'ready';
+  pairingError?: 'pair.invalid' | 'pair.qrExpired' | 'pair.tooMany' | 'pair.failed' | 'err.network' | 'err.timeout';
   /** Live event stream is up. */
   connected: boolean;
   version: string;
   platform: string;
   hostname: string;
   home: string;
+  dataDir?: string;
   local: boolean;
   deviceName?: string;
   settings: Settings | null;
@@ -388,6 +390,7 @@ export async function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
 // ───────────────────────────── live events ─────────────────────────────
 
 let serverId: string | null = null;
+let webBuild: string | undefined;
 let disconnect: (() => void) | null = null;
 
 /**
@@ -399,7 +402,67 @@ const markStale = () => {
   for (const id of Object.keys(get().loaded)) stale.add(id);
 };
 
+// Keep only recently viewed transcripts. Thread metadata and unsent drafts stay
+// available for all live tabs; deleted tabs cannot be resurrected by a late load.
+const recent = new Set<ID>();
+function forgetTranscripts(ids: ID[]): void {
+  if (!ids.length) return;
+  const items = { ...get().items };
+  const loaded = { ...get().loaded };
+  for (const id of ids) {
+    recent.delete(id);
+    stale.delete(id);
+    buffered.delete(id);
+    applied.delete(id);
+    loadSeq.delete(id);
+    loading.delete(id);
+    delete items[id];
+    delete loaded[id];
+  }
+  set({ items, loaded });
+}
+
+function rememberTranscript(id: ID): void {
+  recent.delete(id);
+  recent.add(id);
+  if (recent.size > 8) {
+    const first = [...recent].find((tid) => tid !== activeThreadOf(get())?.id);
+    if (first) forgetTranscripts([first]);
+  }
+}
+
+function hasDraftOwner(id: ID): boolean {
+  return isDraftId(id) ? get().workspaces.some((w) => draftIdOf(w.id) === id) : !!get().threads[id];
+}
+
+function pruneDrafts(): void {
+  const { drafts, quotes } = get();
+  const removed = [...new Set([...Object.keys(drafts), ...Object.keys(quotes)])].filter((id) => !hasDraftOwner(id));
+  if (!removed.length) return;
+  const next = { drafts: { ...drafts }, quotes: { ...quotes } };
+  for (const id of removed) {
+    delete next.drafts[id];
+    delete next.quotes[id];
+  }
+  set(next);
+  save('sc.drafts', next.drafts);
+  save('sc.quotes', next.quotes);
+}
+
+function pairingError(e: unknown, qr = false): AppState['pairingError'] {
+  if (e instanceof ApiError) {
+    if (!e.status) return e.message === 'TIMEOUT' ? 'err.timeout' : 'err.network';
+    if (e.status === 429) return 'pair.tooMany';
+    if (e.status === 401 || e.code === 'BAD_CODE') return qr ? 'pair.qrExpired' : 'pair.invalid';
+  }
+  return 'pair.failed';
+}
+
 function applyBootstrap(b: Bootstrap): void {
+  if ((get().version && get().version !== b.version) || (webBuild && b.webBuild && webBuild !== b.webBuild)) {
+    toast(t('conn.updated'), 'info', 30_000);
+  }
+  webBuild = b.webBuild;
   const sessions: Record<ID, Session> = {};
   for (const se of b.sessions) sessions[se.id] = se;
   const threads: Record<ID, Thread> = {};
@@ -421,10 +484,12 @@ function applyBootstrap(b: Bootstrap): void {
   }
   set({
     phase: 'ready',
+    pairingError: undefined,
     version: b.version,
     platform: b.platform,
     hostname: b.hostname,
     home: b.home,
+    dataDir: b.dataDir,
     local: b.local,
     deviceName: b.deviceName,
     settings: b.settings,
@@ -439,6 +504,8 @@ function applyBootstrap(b: Bootstrap): void {
     activeSessionId: active,
     startWorkspaceId: active ? null : start,
   });
+  forgetTranscripts([...new Set([...Object.keys(get().loaded), ...loading.keys()])].filter((id) => !threads[id]));
+  pruneDrafts();
   if (!active && start) {
     set({ startDraft: makeDraft(get(), start) });
     // The start page shows the branch, and offers a worktree, from the project's Git status.
@@ -465,7 +532,7 @@ export function applyAppearance(s: Settings): void {
   // The conversation may have a face of its own (Claude's "chat font"); otherwise it follows the interface.
   if (s.proseFontFamily?.trim()) root.style.setProperty('--font-prose', currentCss(s.proseFontFamily));
   else root.style.removeProperty('--font-prose');
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? (window.matchMedia(MOBILE_QUERY).matches ? '#1f2120' : '#111313') : '#ffffff');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#191919' : '#ffffff');
 }
 
 function upsertItem(list: Item[], item: Item): Item[] {
@@ -490,6 +557,7 @@ const buffered = new Map<ID, { server: string | null; ev: ThreadEvent }[]>();
 const applied = new Map<ID, { seq: number; server: string | null }>();
 
 function applyThreadEvent(ev: ThreadEvent, server: string | null = serverId): void {
+  if (!get().threads[ev.threadId]) return;
   const waiting = buffered.get(ev.threadId);
   if (waiting) {
     waiting.push({ server, ev });
@@ -540,18 +608,32 @@ function reduceThreadEvent(ev: ThreadEvent): void {
 }
 
 /** The latest load of a thread is over: show its snapshot (if any), then what came meanwhile that it does not include. */
-function settleLoad(threadId: ID, snap: ThreadSnapshot | undefined): void {
+function settleLoad(threadId: ID, snap: ThreadSnapshot | undefined, requested: Thread): void {
   const waiting = buffered.get(threadId) ?? [];
   buffered.delete(threadId);
+  if (!get().threads[threadId]) return;
   if (snap) {
+    rememberTranscript(threadId);
     // Up to date only while the server streams it here; otherwise it is loaded again when shown.
     if (wanted === threadId) stale.delete(threadId);
     else stale.add(threadId);
-    set((s) => ({ items: { ...s.items, [threadId]: snap.items }, loaded: { ...s.loaded, [threadId]: true }, threads: { ...s.threads, [threadId]: snap.thread } }));
+    set((s) => ({ items: { ...s.items, [threadId]: snap.items }, loaded: { ...s.loaded, [threadId]: true }, threads: s.threads[threadId] === requested ? { ...s.threads, [threadId]: snap.thread } : s.threads }));
     if (snap.seq !== undefined) applied.set(threadId, { seq: snap.seq, server: snap.server ?? null });
     else applied.delete(threadId);
   } else if (get().loaded[threadId]) stale.add(threadId);
   for (const x of waiting) applyThreadEvent(x.ev, x.server);
+}
+
+function showAfterDelete(workspaceId: ID | null, kind: SessionKind = 'coding'): void {
+  if (get().view === 'chat') {
+    unguarded(() => actions.showStart(workspaceId, kind));
+    return;
+  }
+  // History, search and plans keep their current view and scroll position.
+  const ws = projectOf(get().workspaces, workspaceId);
+  set({ activeSessionId: null, startWorkspaceId: ws?.id ?? null, startDraft: ws ? makeDraft(get(), ws.id) : null, startKind: kind, startWorktree: null });
+  save('sc.active', null);
+  save('sc.start', ws?.id ?? null);
 }
 
 function applyEvent(ev: ServerEvent): void {
@@ -566,7 +648,10 @@ function applyEvent(ev: ServerEvent): void {
     case 'workspace':
       set((s) => ({ workspaces: ev.op === 'del' ? s.workspaces.filter((w) => w.id !== ev.workspace.id) : [...s.workspaces.filter((w) => w.id !== ev.workspace.id), ev.workspace].sort((a, b) => a.order - b.order) }));
       // (The project is gone: there is nothing to stay on, unsaved edits or not.)
-      if (ev.op === 'del' && get().startWorkspaceId === ev.workspace.id) unguarded(() => actions.showStart(topWorkspaces(get().workspaces)[0]?.id ?? null));
+      if (ev.op === 'del') {
+        pruneDrafts();
+        if (get().startWorkspaceId === ev.workspace.id) showAfterDelete(topWorkspaces(get().workspaces)[0]?.id ?? null);
+      }
       break;
     case 'session': {
       // The conversation in view was deleted: its workspace's start page shows, not some other conversation.
@@ -577,25 +662,23 @@ function applyEvent(ev: ServerEvent): void {
         else sessions[ev.session.id] = ev.session;
         return { sessions };
       });
-      if (shown) unguarded(() => actions.showStart(ev.session.workspaceId, ev.session.kind));
+      if (shown) showAfterDelete(ev.session.workspaceId, ev.session.kind);
       break;
     }
     case 'thread':
       if (ev.op === 'del') {
-        buffered.delete(ev.thread.id);
-        applied.delete(ev.thread.id);
+        forgetTranscripts([ev.thread.id]);
       }
       set((s) => {
         const threads = { ...s.threads };
         if (ev.op === 'del') {
           delete threads[ev.thread.id];
-          const items = { ...s.items };
-          delete items[ev.thread.id];
-          return { threads, items };
+          return { threads };
         }
         threads[ev.thread.id] = ev.thread;
         return { threads };
       });
+      if (ev.op === 'del') pruneDrafts();
       break;
     case 'item':
     case 'item_del':
@@ -692,7 +775,9 @@ function unguarded<T>(fn: () => T): T {
 }
 
 /** Snapshot requests per thread: only the latest one's answer is kept (they can come back out of order). */
-const loadSeq = new Map<ID, number>();
+const loadSeq = new Map<ID, symbol>();
+let initialized = false;
+let navigation = 0;
 const loading = new Map<ID, Promise<void>>();
 
 /** The conversation a start page is creating, so that a second message sent meanwhile goes into it. */
@@ -702,11 +787,14 @@ let starting: { workspaceId: ID; thread: Promise<ID | undefined> } | null = null
 
 export const actions = {
   async init(): Promise<void> {
+    // StrictMode mounts twice in development. Consume the one-time QR only once.
+    if (initialized) return;
+    initialized = true;
     // A QR code carries a one-time pairing token in the URL fragment.
     const m = location.hash.match(/pair=([\w-]+)/);
     if (m) {
       history.replaceState(null, '', location.pathname + location.search);
-      await api.pair({ token: m[1] }).catch(() => {});
+      await api.pair({ token: m[1] }).catch((e) => set({ pairingError: pairingError(e, true) }));
     }
     window.matchMedia(MOBILE_QUERY).addEventListener('change', (e) => set({ isMobile: e.matches, ...(e.matches ? { sidebarOpen: false, panelOpen: false } : { sidebarOpen: load('sc.sidebar', true), panelOpen: load('sc.panel.open', false) }) }));
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
@@ -771,7 +859,7 @@ export const actions = {
     try {
       await api.pair({ code });
     } catch (e) {
-      toast(e instanceof ApiError && e.status === 429 ? t('pair.tooMany') : t('pair.invalid'), 'error');
+      set({ pairingError: pairingError(e) });
       return false;
     }
     set({ phase: 'loading' });
@@ -788,6 +876,7 @@ export const actions = {
   setView(view: View): void {
     // Another view takes the place of the conversation and its panel.
     if (view !== 'chat' && get().view === 'chat' && !mayLeave(() => actions.setView(view))) return;
+    navigation++;
     set({ view, ...(get().isMobile ? { sidebarOpen: false } : {}) });
   },
 
@@ -849,14 +938,17 @@ export const actions = {
   },
 
   async loadThread(threadId: ID, force = false): Promise<void> {
+    const requested = get().threads[threadId];
+    if (!requested) return;
     if (!force && get().loaded[threadId] && !stale.has(threadId)) {
+      rememberTranscript(threadId);
       void syncSubscriptions();
       return;
     }
     // Already on its way (opening a conversation asks twice: openSession and the subscription listener).
     const pending = loading.get(threadId);
     if (pending && !force) return pending;
-    const seq = (loadSeq.get(threadId) ?? 0) + 1;
+    const seq = Symbol();
     loadSeq.set(threadId, seq);
     // What streams in from now on waits for the snapshot, and is applied on top of it where newer.
     if (!buffered.has(threadId)) buffered.set(threadId, []);
@@ -869,7 +961,7 @@ export const actions = {
       } finally {
         // A later request for this thread was made meanwhile: its answer is the one to keep.
         // (Settled even on a failure, so the events held back for it are not held forever.)
-        if (loadSeq.get(threadId) === seq) settleLoad(threadId, snap);
+        if (loadSeq.get(threadId) === seq) settleLoad(threadId, snap, requested);
       }
     })();
     loading.set(threadId, job);
@@ -882,6 +974,7 @@ export const actions = {
 
   async openSession(sessionId: ID, threadId?: ID): Promise<void> {
     if (!get().sessions[sessionId]) return;
+    const visit = ++navigation;
     // Another conversation (or tab) closes the file the panel shows: unsaved edits are asked about first.
     if (!leaving && hasUnsaved() && !(await confirmLeave())) return;
     const se = get().sessions[sessionId];
@@ -890,15 +983,20 @@ export const actions = {
     const isOpen = (id: ID | undefined) => !!id && !!threads[id] && !threads[id].closed;
     // The tab it showed last; with every tab closed, the one it showed last comes back.
     const tid = threadId ?? (isOpen(se.activeThreadId) ? se.activeThreadId : (se.threadIds.find(isOpen) ?? se.activeThreadId ?? se.threadIds[se.threadIds.length - 1]));
+    // Do not navigate optimistically to a closed tab. A rejected update must
+    // leave the previous tab, editor and session selection intact.
+    if (tid && threads[tid]?.closed) {
+      const opened = await run(() => api.updateThread(tid, { closed: false }));
+      if (!opened || visit !== navigation || !get().threads[tid] || !get().sessions[sessionId]) return;
+      set((s) => ({ threads: { ...s.threads, [tid]: { ...s.threads[tid], closed: undefined } }, sessions: { ...s.sessions, [sessionId]: { ...s.sessions[sessionId], activeThreadId: tid } } }));
+    }
+    if (visit !== navigation) return;
     set({ activeSessionId: sessionId, startWorkspaceId: null, view: 'chat', panelFile: null, panelDiff: null, ...(get().isMobile ? { sidebarOpen: false } : {}) });
     save('sc.active', sessionId);
     save('sc.start', null);
-    const reopen = !!tid && !!threads[tid]?.closed;
-    if (tid && (reopen || se.activeThreadId !== tid)) {
-      set((s) => ({ sessions: { ...s.sessions, [sessionId]: { ...(s.sessions[sessionId] ?? se), activeThreadId: tid } }, ...(reopen ? { threads: { ...s.threads, [tid]: { ...s.threads[tid], closed: undefined } } } : {}) }));
-      // Opening a closed tab puts it back on the strip (the server then makes it the active one).
-      if (reopen) void run(() => api.updateThread(tid, { closed: false }));
-      else void api.updateSession(sessionId, { activeThreadId: tid }).catch(() => {});
+    if (tid && !threads[tid]?.closed && se.activeThreadId !== tid) {
+      set((s) => ({ sessions: { ...s.sessions, [sessionId]: { ...s.sessions[sessionId], activeThreadId: tid } } }));
+      void api.updateSession(sessionId, { activeThreadId: tid }).catch(() => {});
     }
     if (tid) await actions.loadThread(tid);
     void actions.refreshGit(se.workspaceId);
@@ -910,6 +1008,7 @@ export const actions = {
    */
   showStart(workspaceId: ID | null, kind: SessionKind = 'coding', from: Thread | undefined = activeThreadOf(get()), worktree?: { base: string } | null): void {
     if (!mayLeave(() => actions.showStart(workspaceId, kind, from, worktree))) return;
+    navigation++;
     const s = get();
     // A worktree has no start page of its own: a new conversation starts from its project.
     const ws = projectOf(s.workspaces, workspaceId);
@@ -987,6 +1086,7 @@ export const actions = {
     const th = await run(() => api.createThread(sid));
     if (!th) return;
     stale.delete(th.id);
+    rememberTranscript(th.id);
     set((s) => ({ threads: { ...s.threads, [th.id]: th }, items: { ...s.items, [th.id]: [] }, loaded: { ...s.loaded, [th.id]: true } }));
     if (draft) actions.restoreDraft(th.id, draft);
     await unguarded(() => actions.openSession(sid, th.id));
@@ -1007,22 +1107,27 @@ export const actions = {
     const se = s.sessions[th.sessionId];
     const items = s.items[threadId];
     const untouched = th.stats.turns === 0 && th.status === 'idle' && !th.queued.length && !items?.length;
-    if (shown(s)) {
+    const visit = navigation;
+    const ok = await run(async () => {
+      if (untouched) await api.deleteThread(threadId);
+      else await api.updateThread(threadId, { closed: true });
+      return true;
+    });
+    if (!ok) return;
+    // An SSE event may already have selected another tab. Never put an old
+    // Thread object back over new stream events, even when the request fails.
+    if (visit === navigation && shown(s) && get().activeSessionId === th.sessionId && get().view === 'chat') {
       const open = se ? openThreadIds(s, se) : [];
       const at = open.indexOf(threadId);
       const next = open[at + 1] ?? open[at - 1];
       unguarded(() => {
-        if (se && next) void actions.openSession(se.id, next);
+        if (se && next && get().threads[next] && !get().threads[next].closed) void actions.openSession(se.id, next);
         else actions.showStart(th.workspaceId, se?.kind ?? 'coding', th);
       });
     }
-    if (untouched) {
-      await run(() => api.deleteThread(threadId));
-      return;
+    if (!untouched && get().threads[threadId] === th) {
+      set((st) => ({ threads: { ...st.threads, [threadId]: { ...th, closed: true } } }));
     }
-    set((st) => ({ threads: { ...st.threads, [threadId]: { ...th, closed: true } } }));
-    const out = await run(() => api.updateThread(threadId, { closed: true }));
-    if (!out) set((st) => ({ threads: { ...st.threads, [threadId]: th } }));
   },
 
   async addWorkspace(path: string, create = false): Promise<Workspace | undefined> {
@@ -1034,13 +1139,7 @@ export const actions = {
     return ws;
   },
 
-  /** Ask for a folder (native dialog in the desktop shell, in-app browser elsewhere) and open it. */
   async pickWorkspace(): Promise<void> {
-    if (window.scDesktop && get().local) {
-      const dir = await window.scDesktop.pickFolder(get().home);
-      if (dir) await actions.addWorkspace(dir);
-      return;
-    }
     set({ modal: { type: 'folder' } });
   },
 
@@ -1055,6 +1154,7 @@ export const actions = {
   },
 
   setDraft(threadId: ID, text: string): void {
+    if (text && !hasDraftOwner(threadId)) return;
     const drafts = { ...get().drafts };
     if (text) drafts[threadId] = text;
     else delete drafts[threadId];
@@ -1063,6 +1163,7 @@ export const actions = {
   },
 
   setQuotes(threadId: ID, list: Quote[], sendNow = false): void {
+    if (list.length && !hasDraftOwner(threadId)) return;
     const quotes = { ...get().quotes };
     if (list.length) quotes[threadId] = list;
     else delete quotes[threadId];
@@ -1171,10 +1272,12 @@ export const actions = {
     }
     // Optimistic: the pickers should feel instant.
     const prev = get().threads[threadId];
-    if (prev) set((s) => ({ threads: { ...s.threads, [threadId]: { ...prev, ...p } as Thread } }));
+    if (!prev) return;
+    const optimistic = { ...prev, ...p } as Thread;
+    set((s) => ({ threads: { ...s.threads, [threadId]: optimistic } }));
     const th = await run(() => api.updateThread(threadId, p));
-    if (th) set((s) => ({ threads: { ...s.threads, [threadId]: th } }));
-    else if (prev) set((s) => ({ threads: { ...s.threads, [threadId]: prev } }));
+    // Neither rollback nor success can undo a newer pick, event or deletion.
+    if (get().threads[threadId] === optimistic) set((s) => ({ threads: { ...s.threads, [threadId]: th ?? prev } }));
   },
 
   async refreshGit(workspaceId: ID): Promise<void> {
@@ -1186,14 +1289,14 @@ export const actions = {
     }
   },
 
-  async updateSettings(p: Partial<Settings>): Promise<void> {
+  async updateSettings(p: Partial<Settings>, opts?: RequestOptions): Promise<void> {
     const prev = get().settings;
     const next = prev ? ({ ...prev, ...p } as Settings) : null;
     if (next) {
       set({ settings: next });
       applyAppearance(next);
     }
-    const s = await run(() => api.updateSettings(p));
+    const s = await run(() => api.updateSettings(p, opts));
     if (s) {
       set({ settings: s });
       applyAppearance(s);

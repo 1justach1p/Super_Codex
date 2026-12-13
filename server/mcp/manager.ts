@@ -50,8 +50,6 @@ const NAME_RE = /^[A-Za-z0-9_-]{1,48}$/;
 const SECRET_KEY_RE = /key|token|secret|passw|auth|cookie|credential/i;
 /** A server that failed to connect is tried again after this long (doubling, up to 10 minutes). */
 const RETRY_BASE_MS = 30_000;
-/** Errors of a call that never reached a live session (see `call`). */
-const SESSION_LOST_RE = /\b404\b|session not found|unknown session|not connected/i;
 const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
 /** File extensions for the image types a tool may return; anything else is stored as `.png`. */
 const IMAGE_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp', 'image/svg+xml': 'svg' };
@@ -101,22 +99,43 @@ export function mcpToolName(server: string, tool: string): string {
   return `${full.slice(0, 55)}_${h.toString(36).padStart(7, '0').slice(-8)}`;
 }
 
+/** Grants use the name seen by the model. Reserve names for disabled tools too,
+ * and prefer literal names before assigning suffixes to cleaned-up aliases. */
+function bindingNames(server: string, tools: RawTool[], taken: Set<string>): Map<string, string> {
+  const names = new Map<string, string>();
+  const needsCleaning = (s: string) => Number(/[^A-Za-z0-9_-]/.test(s));
+  const ordered = [...new Set(tools.map((t) => t.name))];
+  ordered.sort((a, b) => needsCleaning(a) - needsCleaning(b) || (a < b ? -1 : a > b ? 1 : 0));
+  for (const tool of ordered) {
+    const base = mcpToolName(server, tool);
+    let name = base;
+    for (let n = 2; taken.has(name); n++) {
+      const suffix = '_' + n;
+      name = base.slice(0, 64 - suffix.length) + suffix;
+    }
+    taken.add(name);
+    names.set(tool, name);
+  }
+  return names;
+}
+
 function maskSecrets(map: Record<string, string> | undefined): Record<string, string> | undefined {
   if (!map) return undefined;
-  return Object.fromEntries(Object.entries(map).map(([k, v]) => [k, v && SECRET_KEY_RE.test(k) ? MCP_MASK : v]));
+  return Object.fromEntries(Object.entries(map).map(([k, v]) => [k, v ? MCP_MASK : v]));
 }
 
 /** Masked values coming back from a client mean "keep what is stored". */
 function unmask(next: Record<string, string> | undefined, prev: Record<string, string> | undefined): Record<string, string> | undefined {
   if (!next || typeof next !== 'object' || Array.isArray(next)) return undefined;
-  const out: Record<string, string> = {};
+  const entries: [string, string][] = [];
   for (const [k, v] of Object.entries(next)) {
     if (typeof v !== 'string') continue;
     if (v === MCP_MASK) {
-      if (prev?.[k] !== undefined) out[k] = prev[k];
-    } else out[k] = v;
+      if (!prev || !Object.hasOwn(prev, k)) throw new HttpError(400, 'Enter the hidden value again after renaming the key.');
+      entries.push([k, prev[k]]);
+    } else entries.push([k, v]);
   }
-  return Object.keys(out).length ? out : undefined;
+  return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
 const SECRET_PARAM_RE = /([?&])([^=&#]*)=([^&#]*)/g;
@@ -159,16 +178,30 @@ function unmaskUrl(next: string, prev: string | undefined): string {
   return out;
 }
 
-/** Put back the stored arguments a client sent masked (at the same position, else the one stored argument that looks the same). */
+/** An edited argument list must identify each hidden argument unambiguously. */
 function unmaskArgs(next: string[], prev: string[] | undefined): string[] {
   const before = prev ?? [];
   const masked = maskArgs(before);
+  if (next.length === masked.length && next.every((a, i) => a === masked[i])) return [...before];
+  // Inline forms carry their own label. A standalone mask needs its original
+  // flag; a bare token, a repeated label or a second use requires re-entry.
+  const label = (args: string[], i: number) => {
+    if (args[i] !== MCP_MASK) return args[i];
+    return i > 0 && SECRET_FLAG_RE.test(args[i - 1]) ? args[i - 1] : undefined;
+  };
+  const values = new Map<string, string | null>();
+  masked.forEach((a, i) => {
+    if (!a.includes(MCP_MASK)) return;
+    const key = label(masked, i);
+    if (key) values.set(key, values.has(key) ? null : before[i]);
+  });
   return next.map((a, i) => {
     if (!a.includes(MCP_MASK)) return a;
-    if (masked[i] === a) return before[i];
-    const at = masked.flatMap((m, j) => (m === a ? [j] : []));
-    if (at.length === 1) return before[at[0]];
-    throw new HttpError(400, 'A hidden value in the server arguments could not be restored; enter it again.');
+    const key = label(next, i);
+    const value = key && values.get(key);
+    if (!key || value == null) throw new HttpError(400, 'A hidden value in the server arguments could not be restored; enter it again.');
+    values.delete(key);
+    return value;
   });
 }
 
@@ -201,7 +234,7 @@ function cleanSchema(schema: unknown): Record<string, unknown> {
 }
 
 export function normalizeConfig(input: Partial<McpServerConfig>, name: string, prev?: McpServerConfig): McpServerConfig {
-  if (!NAME_RE.test(name)) throw new HttpError(400, 'The server name may only contain letters, digits, “_” and “-” (at most 48 characters).');
+  if (typeof name !== 'string' || !NAME_RE.test(name)) throw new HttpError(400, 'The server name may only contain letters, digits, “_” and “-” (at most 48 characters).');
   const type = input.type === 'http' || input.type === 'sse' ? input.type : input.type === 'stdio' || input.command ? 'stdio' : input.url ? 'http' : undefined;
   if (!type) throw new HttpError(400, 'Give either a command (local server) or a URL (remote server).');
   const cfg: McpServerConfig = { name, type, enabled: typeof input.enabled === 'boolean' ? input.enabled : (prev?.enabled ?? true) };
@@ -235,7 +268,12 @@ export class McpManager {
   private conns = new Map<string, Conn>();
   private readonly store: Store;
   private readonly file: string;
-  private save = debounce(() => writeFileAtomic(this.file, JSON.stringify({ servers: [...this.conns.values()].map((c) => c.cfg) }, null, 1)), 150);
+  /** Preserve entries that cannot be normalized (e.g. a missing URL variable) verbatim, never publish them. */
+  private unavailable: McpServerConfig[] = [];
+  private save = debounce(() => {
+    const servers = [...this.conns.values()].map((c) => c.cfg).concat(this.unavailable);
+    return writeFileAtomic(this.file, JSON.stringify({ servers }, null, 1), 0o600);
+  }, 150);
 
   constructor(store: Store, file = dataDir('mcp.json')) {
     this.store = store;
@@ -244,12 +282,14 @@ export class McpManager {
 
   load(): void {
     const data = readJsonSync<{ servers?: McpServerConfig[] }>(this.file, {});
+    this.unavailable = [];
     for (const raw of data.servers ?? []) {
       try {
         const cfg = normalizeConfig(raw, raw.name);
         this.conns.set(cfg.name, { cfg, state: cfg.enabled ? 'idle' : 'disabled', tools: [], stderr: '', generation: 0 });
-      } catch (e) {
-        console.error('[mcp] ignoring an invalid server entry:', errMessage(e));
+      } catch {
+        this.unavailable.push(raw);
+        console.warn('[mcp] Preserving an unavailable server configuration.');
       }
     }
   }
@@ -272,7 +312,7 @@ export class McpManager {
   }
 
   has(name: string): boolean {
-    return this.conns.has(name);
+    return this.conns.has(name) || this.unavailable.some((raw) => raw?.name === name);
   }
 
   private changed(persist = true): void {
@@ -284,6 +324,7 @@ export class McpManager {
   upsert(name: string, input: Partial<McpServerConfig>): McpServerState {
     const prev = this.conns.get(name);
     const cfg = normalizeConfig(input, name, prev?.cfg);
+    this.unavailable = this.unavailable.filter((raw) => raw?.name !== name);
     if (prev) {
       const same = JSON.stringify({ ...prev.cfg, disabledTools: undefined, enabled: true }) === JSON.stringify({ ...cfg, disabledTools: undefined, enabled: true });
       prev.cfg = cfg;
@@ -306,10 +347,13 @@ export class McpManager {
   }
 
   async remove(name: string): Promise<void> {
+    if (!this.has(name)) return;
+    this.unavailable = this.unavailable.filter((raw) => raw?.name !== name);
     const c = this.conns.get(name);
-    if (!c) return;
-    this.conns.delete(name);
-    await this.disconnect(c);
+    if (c) {
+      this.conns.delete(name);
+      await this.disconnect(c);
+    }
     this.changed();
   }
 
@@ -495,11 +539,11 @@ export class McpManager {
     for (const c of this.conns.values()) {
       if (c.state !== 'ready') continue;
       const off = new Set(c.cfg.disabledTools ?? []);
+      const names = bindingNames(c.cfg.name, c.tools, taken);
       for (const t of c.tools) {
-        if (off.has(t.name)) continue;
-        const name = mcpToolName(c.cfg.name, t.name);
-        if (taken.has(name)) continue;
-        taken.add(name);
+        const name = names.get(t.name);
+        if (!name || off.has(t.name)) continue;
+        names.delete(t.name); // The same tool may appear on two listing pages.
         const server = c.cfg.name;
         const spec: ToolSpec = { name, description: truncateMiddle(`${t.description?.trim() || t.title || t.name} (tool \`${t.name}\` of the MCP server "${server}")`, 1500).text, parameters: t.inputSchema };
         out.push({
@@ -523,25 +567,14 @@ export class McpManager {
     const c = this.conns.get(server);
     if (!c || !c.cfg.enabled) return { output: `The MCP server "${server}" is not available.`, isError: true };
     if (c.state !== 'ready') await this.ensure(c);
+    if (c.cfg.disabledTools?.includes(tool)) return { output: `The MCP tool "${tool}" is disabled.`, isError: true };
     const client = c.client;
     if (!client) return { output: `The MCP server "${server}" is not connected${c.error ? `: ${c.error}` : '.'}`, isError: true };
-    const attempt = (cl: Client) => cl.callTool({ name: tool, arguments: args }, undefined, { signal, timeout: (c.cfg.timeoutSecs ?? DEFAULT_CALL_TIMEOUT_S) * 1000, resetTimeoutOnProgress: true });
     let res: Awaited<ReturnType<Client['callTool']>>;
     try {
-      try {
-        res = await attempt(client);
-      } catch (e) {
-        // The server no longer knows the session (it restarted) or the connection is gone: the call
-        // never ran, so it is made again over a new connection.
-        if (signal?.aborted || !SESSION_LOST_RE.test(errMessage(e))) throw e;
-        if (c.client === client || !c.client) {
-          await this.disconnect(c);
-          c.state = 'idle';
-          await this.ensure(c);
-        }
-        if (!c.client) throw e;
-        res = await attempt(c.client);
-      }
+      // A transport failure cannot tell us whether the server already did the work.
+      // Let the connection lifecycle reconnect for a future call, never replay this one.
+      res = await client.callTool({ name: tool, arguments: args }, undefined, { signal, timeout: (c.cfg.timeoutSecs ?? DEFAULT_CALL_TIMEOUT_S) * 1000, resetTimeoutOnProgress: true });
     } catch (e) {
       if (signal?.aborted) throw e;
       return { output: `The MCP tool call failed: ${errMessage(e)}`, isError: true };

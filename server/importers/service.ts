@@ -9,13 +9,14 @@ import type { Attachment, ID, Item, ModelRef, Session, Thread, Workspace } from 
 import { dataDir, threadDir } from '../paths.ts';
 import type { Runtime } from '../runtime.ts';
 import { emptyStats } from '../store.ts';
-import { HttpError, Semaphore, errMessage, isWindows, newId, now, writeFileAtomic } from '../util.ts';
+import { HttpError, Semaphore, errMessage, newId, now, writeFileAtomic } from '../util.ts';
 import { estimateHistoryTokens, statsFrom, toHistory, toItems } from './convert.ts';
-import { parseUpload } from './files.ts';
 import { ImportIndex } from './index-cache.ts';
 import { ALL_IMPORTERS } from './sources/index.ts';
 import type { Candidate, ImportEnv, Importer, NImage, ParsedConversation, SessionMeta } from './types.ts';
+import { withUpload } from './upload.ts';
 import { existsSync, opaqueId, titleLine, yieldToLoop } from './util.ts';
+import { uploadedConversations } from './worker-client.ts';
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const PREVIEW_ITEMS = 400;
@@ -44,11 +45,15 @@ export function defaultImportEnv(): ImportEnv {
   return { home: os.homedir(), env: { ...process.env } };
 }
 
-/** Case-insensitive key for comparing working folders across platforms. */
-export function cwdKey(p: string): string {
-  let s = p.trim().replace(/[\\/]+$/, '');
-  if (isWindows || /^[A-Za-z]:[\\/]/.test(s)) s = s.replace(/\//g, '\\').toLowerCase();
-  return s;
+/** Match the workspace store's case rules, including Windows paths in copied logs. */
+export function cwdKey(p: string, platform = process.platform): string {
+  const raw = p.trim();
+  if (!raw) return '';
+  const win = platform === 'win32' || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\');
+  const paths = win ? path.win32 : path.posix;
+  const normalized = paths.normalize(raw);
+  const key = normalized.endsWith(paths.sep) && normalized !== paths.parse(normalized).root ? normalized.slice(0, -1) : normalized;
+  return win || platform === 'darwin' ? key.toLowerCase() : key;
 }
 
 const fold = (s: string): string => s.normalize('NFKC').toLowerCase();
@@ -346,21 +351,22 @@ export class ImportService {
   }
 
   /** Import one uploaded log / export file (it may hold several conversations). `signal`: as for `importSessions`. */
-  importFile(name: string, buf: Buffer, opts: { workspaceId?: string; duplicate?: boolean; signal?: AbortSignal } = {}): Promise<ImportSessionsResult> {
+  async importFile(name: string, body: Buffer | AsyncIterable<Buffer>, opts: { workspaceId?: string; duplicate?: boolean; signal?: AbortSignal } = {}): Promise<ImportSessionsResult> {
     const store = this.runtime.store;
     if (opts.workspaceId && !store.workspaces.has(opts.workspaceId)) throw new HttpError(400, 'Workspace not found');
-    if (!buf.length) throw new HttpError(400, 'The file is empty');
-    return this.serial(async () => {
-      const out: ImportSessionsResult = { imported: [], skipped: [], failed: [] };
+    const out: ImportSessionsResult = { imported: [], skipped: [], failed: [] };
+    if (opts.signal?.aborted) return out;
+    // Don't hold the import lock while waiting for the network. Only one parser runs at a time.
+    return withUpload(body, opts.signal, (file) => this.serial(async () => {
       if (opts.signal?.aborted) return out;
-      const parsed = await parseUpload(name, buf);
-      if (!parsed) throw new HttpError(400, 'This file is not a conversation log or export this importer understands.');
       let ws: Workspace | undefined = opts.workspaceId ? store.workspaces.get(opts.workspaceId) : undefined;
-      for (const item of parsed) {
+      if (opts.workspaceId && !ws) throw new HttpError(400, 'Workspace not found');
+      for await (const item of uploadedConversations(name, file, opts.signal)) {
         if (opts.signal?.aborted) break;
         const { source, id } = item;
         try {
-          const conv = await item.conv();
+          if ('error' in item) throw new Error(item.error);
+          const conv = item.value;
           conv.session = { ...conv.session, source, id };
           const prior = this.priorImport(this.importedMap(), source, id, conv.nativeId);
           if (prior && !opts.duplicate) {
@@ -385,7 +391,7 @@ export class ImportService {
         await yieldToLoop();
       }
       return out;
-    });
+    }));
   }
 
   private workspaceFor(conv: ParsedConversation, imp: Importer, target: 'cwd' | 'workspace', workspaceId?: string): Workspace {

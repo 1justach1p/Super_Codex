@@ -489,6 +489,176 @@ test('removing a worktree keeps a snapshot; restoring brings back its commit, ch
   }
 });
 
+test('an interrupted removal is recoverable from disk; retry and startup never erase the remainder', async (t) => {
+  const dir = repo({ 'a.txt': 'base' });
+  const p = store.createWorkspace(dir);
+  try {
+    const { session, thread } = await runtime.createWorktreeSession(p.id, { model: modelRef() });
+    const wt = worktreeOf(session);
+    const root = wt.worktree.root;
+    put(root, { 'a.txt': 'edited', 'new.txt': 'unsaved' });
+    // Simulate a Windows sharing violation after some files (including .git) are gone.
+    const deletion = t.mock.method(runtime.worktrees as unknown as { deleteFolder(root: string): Promise<void> }, 'deleteFolder', async (target: string) => {
+      assert.equal(target, root);
+      const state = JSON.parse(read(dataDir(), 'state.json')) as { workspaces: Workspace[] };
+      const saved = state.workspaces.find((w) => w.id === wt.id)!.worktree!;
+      assert.equal(saved.deletionPending, true);
+      assert.equal(saved.removedWhy, 'archived');
+      assert.equal(saved.snapshot, sh(dir, 'rev-parse', snapshotRef(wt.id)));
+      put(root, { '.git': null, 'a.txt': null, 'new.txt': null, 'held.txt': 'locked' });
+      throw new Error('simulated sharing violation');
+    });
+    await assert.rejects(runtime.removeWorktree(wt.id, 'archived'), /sharing violation/);
+    deletion.mock.restore();
+    const snap = wt.worktree.snapshot;
+    assert.ok(snap);
+    put(root, { 'held.txt': 'later edits' });
+    await runtime.removeWorktree(wt.id);
+    await runtime.tidyWorktrees();
+    assert.equal(read(root, 'held.txt'), 'later edits');
+    assert.equal(sh(dir, 'rev-parse', snapshotRef(wt.id)), snap);
+    await runtime.sendMessage(thread.id, { text: 'not in a partial checkout' });
+    assert.equal((await settled(thread.id)).some((i) => i.type === 'turn_end' && i.error === 'WORKTREE_REMOVED'), true);
+    await runtime.restoreWorktree(wt.id);
+    assert.equal(wt.worktree.deletionPending, undefined);
+    assert.equal(wt.worktree.removedAt, undefined);
+    assert.deepEqual(files(root), { 'a.txt': 'edited', 'new.txt': 'unsaved' });
+    const partial = fs.readdirSync(path.dirname(root)).find((f) => f.startsWith(path.basename(root) + '.partial-'))!;
+    assert.equal(read(path.join(path.dirname(root), partial), 'held.txt'), 'later edits');
+  } finally {
+    await runtime.deleteWorkspace(p.id);
+  }
+});
+
+test('Git refusing removal of a locked worktree leaves its checkout and index intact on recovery', async () => {
+  const dir = repo({ 'a.txt': 'base', '.gitignore': '*.log\n' });
+  const p = store.createWorkspace(dir);
+  const { session } = await runtime.createWorktreeSession(p.id, {});
+  const wt = worktreeOf(session);
+  try {
+    put(wt.path, { 'a.txt': 'staged', 'private.log': 'ignored' });
+    sh(wt.path, 'add', 'a.txt');
+    put(wt.path, { 'a.txt': 'different on disk' });
+    sh(dir, 'worktree', 'lock', wt.path);
+    await assert.rejects(runtime.removeWorktree(wt.id), /lock/i);
+    assert.equal(wt.worktree.deletionPending, true);
+    await runtime.restoreWorktree(wt.id);
+    assert.equal(sh(wt.path, 'show', ':a.txt'), 'staged');
+    assert.equal(read(wt.path, 'a.txt'), 'different on disk');
+    assert.equal(read(wt.path, 'private.log'), 'ignored');
+    assert.equal(wt.worktree.deletionPending, undefined);
+  } finally {
+    sh(dir, 'worktree', 'unlock', wt.path);
+    await runtime.deleteWorkspace(p.id);
+  }
+});
+
+test('failed checkpoint persistence leaves the entire worktree usable and the next removal re-snapshots', async (t) => {
+  const p = store.createWorkspace(repo({ 'a.txt': 'base' }));
+  try {
+    const { session } = await runtime.createWorktreeSession(p.id, {});
+    const wt = worktreeOf(session);
+    put(wt.path, { 'a.txt': 'before' });
+    const checkpoint = t.mock.method(store, 'checkpointWorkspace', async () => { throw new Error('disk full'); });
+    await assert.rejects(runtime.removeWorktree(wt.id), /disk full/);
+    checkpoint.mock.restore();
+    assert.equal(wt.worktree.removedAt, undefined);
+    assert.equal(read(wt.path, 'a.txt'), 'before');
+    put(wt.path, { 'a.txt': 'after' });
+    await runtime.removeWorktree(wt.id);
+    await runtime.restoreWorktree(wt.id);
+    assert.equal(read(wt.path, 'a.txt'), 'after');
+  } finally {
+    await runtime.deleteWorkspace(p.id);
+  }
+});
+
+test('restoring through a linked worktree home keeps the live checkout and resolves a linked project subdirectory', async (t) => {
+  const dir = repo({ 'src/a.txt': 'base' });
+  const real = fs.mkdtempSync(path.join(tmp, 'real-home-'));
+  const alias = real + '-link';
+  const src = real + '-src';
+  fs.symlinkSync(real, alias, 'junction');
+  fs.symlinkSync(path.join(dir, 'src'), src, 'junction');
+  t.mock.method(runtime.worktrees, 'home', () => alias);
+  const p = store.createWorkspace(src);
+  try {
+    const { session } = await runtime.createWorktreeSession(p.id, {});
+    const wt = worktreeOf(session);
+    assert.equal(wt.path, path.join(wt.worktree.root, 'src'));
+    put(wt.path, { 'work.txt': 'never committed' });
+    runtime.worktrees.markMissing(wt);
+    await runtime.restoreWorktree(wt.id);
+    assert.equal(read(wt.path, 'work.txt'), 'never committed');
+    assert.equal(wt.worktree.removedAt, undefined);
+    assert.equal(worktreeCount(dir), 2);
+    await runtime.removeWorktree(wt.id);
+    await runtime.restoreWorktree(wt.id);
+    assert.equal(read(wt.path, 'work.txt'), 'never committed');
+  } finally {
+    await runtime.deleteWorkspace(p.id);
+  }
+});
+
+test('a cleaned worktree cannot be handed back or reused; another offline checkout remains registered', async () => {
+  const dir = repo({ 'a.txt': 'base' });
+  const p = store.createWorkspace(dir);
+  const offline = path.join(path.dirname(dir), 'offline');
+  sh(dir, 'worktree', 'add', '--detach', offline, 'HEAD');
+  fs.renameSync(offline, offline + '-unmounted');
+  try {
+    const { session } = await runtime.createWorktreeSession(p.id, {});
+    const wt = worktreeOf(session);
+    put(wt.path, { 'new.txt': 'only copy' });
+    await runtime.worktrees.remove(wt, 'limit');
+    const snap = wt.worktree.snapshot;
+    assert.equal(worktreeCount(dir), 2);
+    await assert.rejects(runtime.handOff(session.id, 'local'), { code: 'WORKTREE_GONE' });
+    await assert.rejects(runtime.worktrees.create(p, { carry: 'move', reuse: wt }), { code: 'WORKTREE_GONE' });
+    assert.equal(session.workspaceId, wt.id);
+    assert.equal(sh(dir, 'rev-parse', snapshotRef(wt.id)), snap);
+    assert.equal(exists(dir, 'new.txt'), false);
+    await runtime.restoreWorktree(wt.id);
+    await runtime.handOff(session.id, 'local');
+    assert.equal(read(dir, 'new.txt'), 'only copy');
+    assert.equal(worktreeCount(dir), 2);
+  } finally {
+    await runtime.deleteWorkspace(p.id);
+  }
+});
+
+test('a replacement folder is not disposable, even when restoring or tidying a removed worktree', async () => {
+  const p = store.createWorkspace(repo({ 'a.txt': 'base' }));
+  const { session } = await runtime.createWorktreeSession(p.id, {});
+  const wt = worktreeOf(session);
+  await runtime.removeWorktree(wt.id);
+  put(wt.path, { 'keep': 'unrelated' });
+  try {
+    await runtime.tidyWorktrees();
+    await assert.rejects(runtime.restoreWorktree(wt.id), { code: 'WORKTREE_NOT_OURS' });
+  } finally {
+    await runtime.deleteWorkspace(p.id);
+  }
+  assert.equal(read(wt.path, 'keep'), 'unrelated');
+});
+
+test('the snapshot ref left by an older interrupted removal is recovered instead of starting from base', async () => {
+  const p = store.createWorkspace(repo({ 'a.txt': 'base' }));
+  try {
+    const { session } = await runtime.createWorktreeSession(p.id, {});
+    const wt = worktreeOf(session);
+    put(wt.path, { 'a.txt': 'unsaved' });
+    await runtime.worktrees.snapshot(wt);
+    assert.equal(wt.worktree.snapshot, undefined);
+    fs.renameSync(wt.path, wt.path + '-gone');
+    await assert.rejects(runtime.handOff(session.id, 'local'), { code: 'WORKTREE_GONE' });
+    await runtime.restoreWorktree(wt.id);
+    assert.equal(read(wt.path, 'a.txt'), 'unsaved');
+  } finally {
+    await runtime.deleteWorkspace(p.id);
+  }
+});
+
 test('Create branch here: the worktree leaves its detached HEAD and keeps its changes', async () => {
   const dir = repo({ 'a.txt': 'one\n' });
   const p = store.createWorkspace(dir);

@@ -8,6 +8,7 @@ import { ApiError, api } from '../../api.ts';
 import { intlLocale, t as tr, useT } from '../../i18n/index.ts';
 import { toast, useStore } from '../../store.ts';
 import { cx, copyText, familyOf, uid } from '../../util.ts';
+import { proxyField } from './proxy.ts';
 
 // Small building blocks shared by the settings dialogs.
 
@@ -77,8 +78,7 @@ export function useRuntimesOn(): string[] {
 const NO_RUNTIMES: string[] = [];
 
 export function openUrl(url: string): void {
-  if (window.scDesktop) window.scDesktop.openExternal(url);
-  else window.open(url, '_blank', 'noopener,noreferrer');
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 /** Protocol / runtime badge shown next to a provider's name. */
@@ -359,7 +359,7 @@ export function CommitInput(props: {
   onCommit: (v: string) => void;
   placeholder?: string;
   mono?: boolean;
-  type?: 'text' | 'url' | 'number';
+  type?: 'text' | 'url' | 'number' | 'proxy';
   inputMode?: 'text' | 'numeric' | 'decimal' | 'url';
   className?: string;
   style?: CSSProperties;
@@ -377,10 +377,12 @@ export function CommitInput(props: {
     <input
       className={cx('input', props.mono && 'mono', props.className)}
       style={props.style}
-      type={props.type === 'number' ? 'text' : (props.type ?? 'text')}
-      inputMode={props.inputMode ?? (props.type === 'number' ? 'decimal' : undefined)}
-      value={local}
-      placeholder={props.placeholder}
+      {...(props.type === 'proxy' ? proxyField(local) : {
+        type: props.type === 'number' ? 'text' : (props.type ?? 'text'),
+        inputMode: props.inputMode ?? (props.type === 'number' ? 'decimal' : undefined),
+        value: local,
+        placeholder: props.placeholder,
+      })}
       disabled={props.disabled}
       aria-label={props.ariaLabel}
       spellCheck={props.spellCheck ?? false}
@@ -396,7 +398,7 @@ export function CommitInput(props: {
         setLocal(props.value);
       }}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' && !e.nativeEvent.isComposing) (e.target as HTMLInputElement).blur();
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.currentTarget.blur();
       }}
     />
   );
@@ -490,9 +492,10 @@ interface Pair {
   id: string;
   k: string;
   v: string;
+  maskedName?: string;
 }
 
-const pairsOf = (value: Record<string, string>): Pair[] => Object.entries(value).map(([k, v]) => ({ id: uid('kv'), k, v }));
+const pairsOf = (value: Record<string, string>): Pair[] => Object.entries(value).map(([k, v]) => ({ id: uid('kv'), k, v, maskedName: v === MASK ? k : undefined }));
 
 function recordOf(rows: Pair[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -522,7 +525,21 @@ export function KeyValueRows({ value, onChange, keyPlaceholder, valuePlaceholder
       {rows.map((r) => (
         <div key={r.id} className="st-kv-row">
           <input className="input mono" value={r.k} placeholder={keyPlaceholder} disabled={readOnly} readOnly={r.v === MASK} spellCheck={false} autoCapitalize="off" aria-label={keyPlaceholder} onChange={(e) => commit(rows.map((x) => (x.id === r.id ? { ...x, k: e.target.value } : x)))} />
-          <input className="input mono" value={r.v} placeholder={valuePlaceholder} disabled={readOnly} spellCheck={false} autoCapitalize="off" aria-label={valuePlaceholder} onChange={(e) => commit(rows.map((x) => (x.id === r.id ? { ...x, v: e.target.value } : x)))} />
+          <input
+            className="input mono"
+            type={r.maskedName ? 'password' : 'text'}
+            value={r.v === MASK ? '' : r.v}
+            placeholder={r.v === MASK ? MASK : valuePlaceholder}
+            disabled={readOnly}
+            spellCheck={false}
+            autoComplete="off"
+            autoCapitalize="off"
+            aria-label={valuePlaceholder}
+            onChange={(e) => {
+              const v = e.currentTarget.value || (r.maskedName === r.k ? MASK : '');
+              commit(rows.map((x) => (x.id === r.id ? { ...x, v } : x)));
+            }}
+          />
           {readOnly ? null : (
             <button type="button" className="icon-btn sm" title={t('common.remove')} aria-label={t('common.remove')} onClick={() => commit(rows.filter((x) => x.id !== r.id))}>
               <X size={13} strokeWidth={1.9} />

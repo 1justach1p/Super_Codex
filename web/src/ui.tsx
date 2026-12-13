@@ -132,6 +132,9 @@ export function EmptyState({ icon: I, title, text, children }: { icon?: LucideIc
 /** Layers that close on Escape (menus, dialogs), latest on top: one press closes only the top one. */
 const escapeLayers: object[] = [];
 
+// WebKit sometimes sends the Enter that commits an IME candidate after compositionend.
+export const isComposing = (event: KeyboardEvent): boolean => event.isComposing || event.keyCode === 229;
+
 export function useEscape(active: boolean, onEscape: () => void): void {
   useEffect(() => {
     if (!active) return;
@@ -141,7 +144,7 @@ export function useEscape(active: boolean, onEscape: () => void): void {
       if (e.key !== 'Escape' || escapeLayers[escapeLayers.length - 1] !== layer) return;
       // Escape that cancels an input method's composition (Chinese, Japanese…) belongs to the field:
       // it must not close the box (and throw away what is written in it).
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isComposing(e)) return;
       e.stopPropagation();
       onEscape();
     };
@@ -401,8 +404,11 @@ export function ConfirmModal() {
   const modal = useStore((s) => s.modal);
   const [busy, setBusy] = useState(false);
   if (modal?.type !== 'confirm') return null;
-  const close = () => actions.modal(null);
+  const close = () => {
+    if (useStore.getState().modal === modal) actions.modal(null);
+  };
   const cancel = () => {
+    if (busy || useStore.getState().modal !== modal) return;
     modal.onCancel?.();
     close();
   };
@@ -413,7 +419,7 @@ export function ConfirmModal() {
       width={modal.cancelLabel ? 460 : 420}
       footer={
         <>
-          <Button onClick={cancel}>{modal.cancelLabel ?? t('common.cancel')}</Button>
+          <Button disabled={busy} onClick={cancel}>{modal.cancelLabel ?? t('common.cancel')}</Button>
           <Button
             variant={modal.danger ? 'danger' : 'primary'}
             busy={busy}
@@ -451,7 +457,9 @@ export function PromptModal() {
     if (active) setValue(active.value ?? '');
   }, [active]);
   if (!active) return null;
-  const close = () => actions.modal(null);
+  const close = () => {
+    if (useStore.getState().modal === active) actions.modal(null);
+  };
   const submit = async () => {
     // (Enter can be pressed again while the first submission is under way.)
     if (!value.trim() || busy) return;
@@ -468,11 +476,11 @@ export function PromptModal() {
   return (
     <Modal
       title={active.title}
-      onClose={close}
+      onClose={() => !busy && close()}
       width={active.multiline ? 520 : 420}
       footer={
         <>
-          <Button onClick={close}>{t('common.cancel')}</Button>
+          <Button disabled={busy} onClick={close}>{t('common.cancel')}</Button>
           <Button variant="primary" busy={busy} disabled={!value.trim()} onClick={submit}>
             {active.confirmLabel ?? t('common.ok')}
           </Button>
@@ -489,10 +497,10 @@ export function PromptModal() {
             placeholder={active.placeholder}
             onChange={(e) => setValue(e.target.value)}
             // Enter starts a new line; Ctrl/⌘+Enter saves.
-            onKeyDown={(e) => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && void submit()}
+            onKeyDown={(e) => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !isComposing(e.nativeEvent) && void submit()}
           />
         ) : (
-          <input className="input" autoFocus value={value} placeholder={active.placeholder} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && void submit()} />
+          <input className="input" autoFocus value={value} placeholder={active.placeholder} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !isComposing(e.nativeEvent) && void submit()} />
         )}
       </Field>
     </Modal>

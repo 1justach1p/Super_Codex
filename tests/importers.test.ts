@@ -17,7 +17,7 @@ import { Runtime } from '../server/runtime.ts';
 import { Store } from '../server/store.ts';
 import { UsageLog } from '../server/usage.ts';
 import { checkHistory, toHistory, toItems } from '../server/importers/convert.ts';
-import { editDiff, patchDiffs } from '../server/importers/describe.ts';
+import { changeDiffs, editDiff, patchDiffs, unifiedToDiff } from '../server/importers/describe.ts';
 import { parseUpload } from '../server/importers/files.ts';
 import { registerImportRoutes } from '../server/importers/routes.ts';
 import { ImportService, cwdKey } from '../server/importers/service.ts';
@@ -480,8 +480,11 @@ test('gemini cli, kimi code, opencode, dsh, copilot, pi, qwen, grok parse into r
 });
 
 test('index cache: metadata is reused until the file changes, and persisted', async () => {
+  // Earlier scans may or may not have hit the index's 1-second debounce on this machine.
+  // Start deterministically cold for this parser version, then exercise both cache layers.
+  await svc.flush();
   let reads = 0;
-  const counting = (imp: Importer): Importer => ({ ...imp, meta: (e, c) => (reads++, imp.meta(e, c)) });
+  const counting = (imp: Importer): Importer => ({ ...imp, version: imp.version + 1, meta: (e, c) => (reads++, imp.meta(e, c)) });
   const imps = svc.importers.map(counting);
   const a = new ImportService(runtime, { env, importers: imps });
   await a.scan(imps[0], true);
@@ -587,6 +590,10 @@ test('every listed conversation of every source imports with valid history', asy
 });
 
 test('diff helpers build unified diffs from patches and edits', () => {
+  const hunk = '@@ -1 +1 @@\n--- heading\n+++ replacement\n';
+  const imported = changeDiffs({ 't.md': { type: 'update', unified_diff: hunk }, 'new.txt': { type: 'add', content: '+++ first\n--- second' } });
+  assert.deepEqual(imported.map((d) => [d.added, d.removed]), [[1, 1], [2, 0]]);
+  assert.equal(unifiedToDiff('t.md', hunk).removed, 1);
   const d = patchDiffs(PATCH);
   assert.equal(d.length, 2);
   assert.match(d[0].diff, /^--- a\.txt\n\+\+\+ a\.txt\n@@ -1,2 \+1,2 @@/);

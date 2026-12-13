@@ -13,7 +13,7 @@ import { Store } from '../server/store.ts';
 // before the importer is first called, and the secrets-bearing environment variables are cleared so the
 // "environment" candidates do not depend on the machine running the tests.
 const SAVED: Record<string, string | undefined> = {};
-const ENV_KEYS = ['USERPROFILE', 'HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'MOONSHOT_API_KEY', 'KIMI_API_KEY', 'OPENROUTER_API_KEY', 'DSH_TEST_KEY'];
+const ENV_KEYS = ['USERPROFILE', 'HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'MOONSHOT_API_KEY', 'KIMI_API_KEY', 'OPENROUTER_API_KEY', 'DSH_TEST_KEY'];
 
 let tmp: string;
 let home: string;
@@ -143,6 +143,49 @@ test('no database: nothing found, only environment candidates are offered', () =
   assert.equal(withEnv.candidates[0].baseUrl, 'https://openrouter.ai/api/v1');
   assert.equal(withEnv.candidates[0].hasKey, true);
   assert.ok(!JSON.stringify(withEnv).includes('ENVSECRET'));
+});
+
+test('environment: Anthropic and Gemini keys follow their own configured base URLs, including the Google key alias', () => {
+  process.env.ANTHROPIC_API_KEY = 'anthropic-test-key';
+  process.env.GOOGLE_API_KEY = 'google-test-key';
+  process.env.ANTHROPIC_BASE_URL = '   ';
+  const defaults = previewImport(reg).candidates;
+  assert.deepEqual(defaults.map((c) => c.baseUrl), ['https://api.anthropic.com', 'https://generativelanguage.googleapis.com']);
+  process.env.ANTHROPIC_BASE_URL = '  https://relay.example/anthropic  ';
+  process.env.GOOGLE_GEMINI_BASE_URL = 'https://relay.example/google';
+  const preview = previewImport(reg).candidates;
+  assert.deepEqual(preview.map((c) => c.baseUrl), ['https://relay.example/anthropic', 'https://relay.example/google']);
+  assert.deepEqual(applyImport(reg, defaults.map((c) => c.key)), [], 'stale selections do not match the new endpoints');
+  const made = applyImport(reg, preview.map((c) => c.key));
+  assert.deepEqual(made.map((p) => [p.type, p.baseUrl, p.apiKey]), [
+    ['anthropic', preview[0].baseUrl, 'anthropic-test-key'],
+    ['gemini', preview[1].baseUrl, 'google-test-key'],
+  ]);
+});
+
+test('Claude import keeps routing prefixes distinct, strips only [1M] and carries token limits, not tokens', () => {
+  const env = {
+    ANTHROPIC_BASE_URL: 'https://claude.example', ANTHROPIC_AUTH_TOKEN: 'SECRET',
+    ANTHROPIC_MODEL: 'anthropic/claude-sonnet-4[1m]', ANTHROPIC_DEFAULT_SONNET_MODEL: 'other/claude-sonnet-4',
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8192', MAX_THINKING_TOKENS: '4096',
+    SESSION_TOKEN: 'SECRET', API_TOKENS: 'SECRET',
+  };
+  makeDb([{ id: 'one', app: 'claude', name: 'Routed', config: { env }, meta: { claudeDesktopModelRoutes: {
+    alias: { model: 'anthropic/claude-sonnet-4', labelOverride: 'Sonnet' },
+    other: { model: 'third/claude-sonnet-4[1M]' },
+  } } }]);
+  const [c] = previewImport(reg).candidates;
+  assert.doesNotMatch(JSON.stringify(c), /SECRET/);
+  assert.deepEqual(c.models.map((m) => m.id), ['anthropic/claude-sonnet-4', 'other/claude-sonnet-4', 'third/claude-sonnet-4']);
+  assert.equal(c.models[0].name, 'Sonnet');
+  assert.equal(c.models[2].contextWindow, 1_000_000);
+  const [p] = applyImport(reg, [c.key]);
+  assert.equal(p.defaultModel, 'anthropic/claude-sonnet-4');
+  assert.equal(p.models[0].contextWindow, 1_000_000);
+  assert.equal(p.env?.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '8192');
+  assert.equal(p.env?.MAX_THINKING_TOKENS, '4096');
+  assert.equal(p.env?.ANTHROPIC_AUTH_TOKEN, undefined);
+  assert.equal(p.apiKey, 'SECRET');
 });
 
 test('previewImport maps every app type, skips official/broken/unknown rows and never returns key material', () => {
@@ -467,6 +510,32 @@ test('an entry brought in earlier that no longer says what CC Switch says can be
   );
   assert.equal(updated.apiKey, 'sk-a-SECRET');
   assert.equal(previewImport(reg).candidates[0].differs, undefined);
+});
+
+test('reimport and refresh keep only genuine model edits and preserve custom models', async () => {
+  const profile = (output: number): Row => ({
+    id: 'op', app: 'opencode', name: 'Relay',
+    config: { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'https://relay.example' }, models: {
+      'relay-model': { name: 'Catalogue', limit: { context: 64000, output } },
+      'second-model': { limit: { context: 32000 } },
+    } },
+  });
+  makeDb([profile(4096)]);
+  const [{ key }] = previewImport(reg).candidates;
+  const [p] = applyImport(reg, [key]);
+  reg.update(p.id, { models: [{ ...p.models[0], name: 'Mine', hidden: true }, p.models[1], { id: 'custom-model', custom: true }] });
+  assert.equal(previewImport(reg).candidates[0].differs, undefined, 'local overrides alone do not request a reimport');
+  makeDb([profile(8192)]);
+  const [updated] = applyImport(reg, [key]);
+  assert.equal(updated.models[0].maxOutput, 8192);
+  assert.deepEqual(updated.models[0].edited, ['name']);
+  assert.equal(updated.models[1].edited, undefined);
+  assert.deepEqual(applyImport(reg, [key]), [], 'a second import is a no-op');
+  reg.setLister(async () => [{ id: 'relay-model', name: 'Fresh', contextWindow: 128000, maxOutput: 16384 }]);
+  const refreshed = await reg.refreshModels(p.id);
+  assert.deepEqual(refreshed.models.map((m) => m.id), ['relay-model', 'custom-model']);
+  const [m] = refreshed.models;
+  assert.deepEqual([m.name, m.hidden, m.contextWindow, m.maxOutput], ['Mine', true, 128000, 16384]);
 });
 
 test('an entry made by hand for the same endpoint is never changed by an import', () => {

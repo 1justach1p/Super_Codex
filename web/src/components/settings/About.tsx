@@ -1,7 +1,6 @@
 import { Cpu, FolderOpen, Server, Terminal } from 'lucide-react';
 import { useT } from '../../i18n/index.ts';
 import { useStore } from '../../store.ts';
-import { IconButton } from '../../ui.tsx';
 import { CopyButton, Pane } from './shared.tsx';
 
 export function AboutTab() {
@@ -10,10 +9,8 @@ export function AboutTab() {
   const hostname = useStore((s) => s.hostname);
   const platform = useStore((s) => s.platform);
   const home = useStore((s) => s.home);
-  const local = useStore((s) => s.local);
   const sep = platform === 'win32' ? '\\' : '/';
-  const dataPath = home ? `${home.replace(/[\\/]+$/, '')}${sep}.super-codex` : '~/.super-codex';
-  const desktop = window.scDesktop;
+  const dataPath = useStore((s) => s.dataDir) || (home ? `${home.replace(/[\\/]+$/, '')}${sep}.super-codex` : '~/.super-codex');
   const platformName = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'macOS' : platform === 'linux' ? 'Linux' : platform;
   return (
     <Pane title={t('settings.tab.about')}>
@@ -44,10 +41,9 @@ export function AboutTab() {
           </span>
           <span className="st-kvline-v">
             <span className="mono ellipsis" title={dataPath}>
-              ~/.super-codex
+              {dataPath}
             </span>
             <CopyButton text={dataPath} />
-            {desktop && local ? <IconButton size="sm" icon={FolderOpen} label={t('about.reveal')} onClick={() => desktop.showInFolder(dataPath)} /> : null}
           </span>
         </div>
         <div className="hint st-kvlist-hint">{t('about.dataDesc')}</div>

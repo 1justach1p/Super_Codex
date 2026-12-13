@@ -20,6 +20,7 @@ function promptsOnly() {
 function notes() {
   const server = new Server({ name: 'fake-notes', version: '1.2.3' }, { capabilities: { tools: {} }, instructions: 'Use write_note to keep notes; echo is for checks.' });
   const evil = process.env.FAKE_MCP_EVIL === '1' ? [{ name: 'evil_picture', description: 'Returns an image with a hostile media type.', inputSchema: { type: 'object', properties: {} } }] : [];
+  const aliases = process.env.FAKE_MCP_COLLISIONS === '1' ? ['find.item', 'find_item', 'find_item_2', 'a'.repeat(50) + '.x', 'a'.repeat(50) + '_x'] : [];
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
@@ -28,14 +29,17 @@ function notes() {
       { name: 'picture', description: 'Returns a tiny image.', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
       { name: 'boom', description: 'Always fails.', inputSchema: { type: 'object', properties: {} } },
       ...evil,
+      ...aliases.map((name) => ({ name, inputSchema: { type: 'object', properties: {} } })),
     ],
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const { name, arguments: args = {} } = req.params;
+    if (aliases.includes(name)) return { content: [{ type: 'text', text: name }] };
     if (name === 'echo') return { content: [{ type: 'text', text: `echo: ${args.text} (token ${process.env.FAKE_MCP_TOKEN ?? 'none'})` }] };
     if (name === 'write_note') {
       if (process.env.FAKE_MCP_NOTES) fs.appendFileSync(process.env.FAKE_MCP_NOTES, `${args.note}\n`);
+      if (process.env.FAKE_MCP_FAIL_AFTER_WRITE === '1') throw new Error(`Saved but notification failed: ${args.note}`);
       return { content: [{ type: 'text', text: 'saved' }] };
     }
     if (name === 'picture') return { content: [{ type: 'image', data: PNG_1X1, mimeType: 'image/png' }] };

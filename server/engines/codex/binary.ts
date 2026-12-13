@@ -63,7 +63,7 @@ export function locateCodex(settings: Settings, override = process.env[CODEX_BIN
   return onPath ? { cli: onPath } : {};
 }
 
-const versions = new Map<string, string | undefined>();
+const versions = new Map<string, Promise<string | undefined>>();
 
 export async function codexVersion(cli: ResolvedCli, env?: NodeJS.ProcessEnv): Promise<string | undefined> {
   let stamp = '';
@@ -73,11 +73,16 @@ export async function codexVersion(cli: ResolvedCli, env?: NodeJS.ProcessEnv): P
     /* not a plain file (cmd shim…) */
   }
   const key = `${cli.resolved}|${stamp}`;
-  if (versions.has(key)) return versions.get(key);
-  const r = await runCli(cli, ['--version'], { timeoutMs: 20_000, env });
-  const m = `${r.out}\n${r.err}`.match(/(\d+\.\d+\.\d+[\w.+-]*)/);
-  if (m) versions.set(key, m[1]);
-  return m?.[1];
+  const cached = versions.get(key);
+  if (cached) return cached;
+  // Share concurrent probes, including a completed probe with unrecognised output. Do
+  // retry a failed spawn or timeout: it need not mean the binary has no version.
+  const probe = runCli(cli, ['--version'], { timeoutMs: 20_000, env }).then((r) => {
+    if (r.code === null) versions.delete(key);
+    return `${r.out}\n${r.err}`.match(/(\d+\.\d+\.\d+[\w.+-]*)/)?.[1];
+  });
+  versions.set(key, probe);
+  return probe;
 }
 
 /** The directory Codex keeps its login, config and sessions in. */
@@ -93,6 +98,9 @@ export function codexHome(settings: Settings): string {
  * The file is only inspected for these keys; nothing in it is modified or logged.
  */
 export interface UserConfigFacts {
+  profile?: string;
+  profileKeys?: string[];
+  shellExclude?: string[];
   modelProvider?: string;
   model?: string;
   hasCatalog: boolean;
@@ -109,6 +117,15 @@ export function inspectUserConfig(home: string): UserConfigFacts {
     const profiles = cfg.profiles && typeof cfg.profiles === 'object' ? (cfg.profiles as Record<string, Record<string, unknown>>) : {};
     const prof = typeof cfg.profile === 'string' && profiles[cfg.profile] && typeof profiles[cfg.profile] === 'object' ? profiles[cfg.profile] : {};
     const get = (k: string): unknown => (prof[k] !== undefined ? prof[k] : cfg[k]);
+    if (typeof cfg.profile === 'string' && Object.keys(prof).length) {
+      facts.profile = cfg.profile;
+      facts.profileKeys = Object.keys(prof);
+    }
+    const exclude = (policy: unknown): string[] => {
+      const value = (policy as { exclude?: unknown })?.exclude;
+      return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+    };
+    facts.shellExclude = [...exclude(cfg.shell_environment_policy), ...exclude(prof.shell_environment_policy)];
     const catalog = get('model_catalog_json');
     facts.hasCatalog = typeof catalog === 'string' && catalog.length > 0;
     facts.hasContextWindow = get('model_context_window') !== undefined;
